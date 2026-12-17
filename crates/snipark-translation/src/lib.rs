@@ -354,23 +354,68 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn translates_against_local_mock_openai_endpoint() {
+    async fn spawn_mock_http_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let body = r#"{"choices":[{"message":{"content":"你好，Snipark"}}]}"#;
+            // Drain full HTTP headers + Content-Length body before responding/closing
+            // so Windows Winsock never emits TCP RST (WSAECONNABORTED / os error 10053)
+            // due to unread request body bytes remaining in the receive buffer.
+            let mut req_buf = Vec::with_capacity(2048);
+            let mut chunk = [0u8; 1024];
+            let mut header_end: Option<usize> = None;
+            let mut content_length: usize = 0;
+            loop {
+                let n = match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                req_buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = val.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    header_end = Some(end);
+                }
+                if let Some(end) = header_end
+                    && req_buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            let _ = sock.shutdown().await;
         });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn translates_against_local_mock_openai_endpoint() {
+        let (addr, server) = spawn_mock_http_server(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"你好，Snipark"}}]}"#,
+        )
+        .await;
 
         let translator = OpenAiCompatibleTranslator::new();
         let settings = TranslationSettings {
@@ -399,18 +444,7 @@ mod tests {
     #[tokio::test]
     async fn maps_http_error_statuses_correctly() {
         async fn serve_status(status_line: &'static str, body: &'static str) -> TranslationError {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
+            let (addr, server) = spawn_mock_http_server(status_line, "text/plain", body).await;
 
             let translator = OpenAiCompatibleTranslator::new();
             let settings = TranslationSettings {
