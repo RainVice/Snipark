@@ -6,13 +6,16 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, Entity, Point as GpuiPoint, Size as GpuiSize,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, prelude::*, px,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, KeyBinding, Point as GpuiPoint,
+    QuitMode, Size as GpuiSize, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, actions, prelude::*, px,
 };
+
+actions!(snipark, [DismissPanel]);
 
 use snipark_application::{
     ClipboardService, PasteResult, TargetWindowContext, TranslationSession, TranslationViewState,
-    compute_panel_bounds, compute_preview_bounds,
+    compute_panel_bounds, compute_preview_bounds, positioner::resolve_display_for_panel,
 };
 use snipark_domain::{
     AppSettings, Category, CategoryFilter, ContentKind, Entry, EntryId, IngestOutcome,
@@ -22,7 +25,7 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction, TrayStatus,
-    configure_floating_window,
+    configure_floating_window, display_id_from_work_area, position_floating_window,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
@@ -656,6 +659,10 @@ impl SniparkAppController {
         open_panel_on_start: bool,
         cx: &mut App,
     ) {
+        // Keep background tray + hotkey + clipboard listener alive indefinitely when all windows close
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.bind_keys([KeyBinding::new("escape", DismissPanel, None)]);
+
         let workspace = cx.new(|_| WorkspaceModel::new(service.clone(), runtime, data_dir));
 
         let (initial_locale, initial_status, initial_bindings) = {
@@ -877,57 +884,68 @@ pub fn open_or_toggle_panel(
     }
 
     // D03: Capture target app context & caret/cursor BEFORE opening our window!
-    let (panel_bounds, preview_anchor) = workspace.update(cx, |ws, _| {
-        let platform = ws.service.platform();
-        ws.target_context = platform.capture_target_context();
-        let displays = platform.current_displays();
-        let (caret, cursor) = platform.caret_or_cursor_anchor();
+    let (panel_bounds, preview_anchor, target_display_id, target_scale) =
+        workspace.update(cx, |ws, _| {
+            let platform = ws.service.platform();
+            ws.target_context = platform.capture_target_context();
+            let displays = platform.current_displays();
+            let (caret, cursor) = platform.caret_or_cursor_anchor();
 
-        // Reset session filters on reopen (07-product.md)
-        ws.search_query.clear();
-        ws.source_filter = SourceFilter::All;
-        ws.translation.reset_for_panel_open();
-        ws.large_preview = false;
-        ws.last_open_instant = Some(Instant::now());
+            // Reset session filters on reopen (07-product.md)
+            ws.search_query.clear();
+            ws.source_filter = SourceFilter::All;
+            ws.translation.reset_for_panel_open();
+            ws.large_preview = false;
+            ws.last_open_instant = Some(Instant::now());
 
-        if let Some(cat) = forced_category {
-            ws.category = cat;
-        } else if ws.settings.remember_last_category
-            && let Some(last_id) = ws.settings.last_category_id.clone()
-        {
-            ws.category = SystemCategory::from_id(&last_id)
-                .map(CategoryFilter::System)
-                .unwrap_or(CategoryFilter::Custom(last_id));
-        } else {
-            ws.category = CategoryFilter::System(SystemCategory::All);
-        }
+            if let Some(cat) = forced_category {
+                ws.category = cat;
+            } else if ws.settings.remember_last_category
+                && let Some(last_id) = ws.settings.last_category_id.clone()
+            {
+                ws.category = SystemCategory::from_id(&last_id)
+                    .map(CategoryFilter::System)
+                    .unwrap_or(CategoryFilter::Custom(last_id));
+            } else {
+                ws.category = CategoryFilter::System(SystemCategory::All);
+            }
 
-        ws.reload_data(false);
+            ws.reload_data(false);
 
-        let panel_rect = compute_panel_bounds(
-            ws.settings.placement,
-            Size {
-                width: ws.settings.panel_width,
-                height: ws.settings.panel_height,
-            },
-            caret,
-            cursor,
-            ws.settings.last_window_pos,
-            &displays,
-        );
-        ws.panel_bounds = panel_rect;
+            let target_disp = resolve_display_for_panel(
+                ws.settings.placement,
+                caret,
+                cursor,
+                ws.settings.last_window_pos,
+                &displays,
+            );
+            let display_id = display_id_from_work_area(&target_disp.id).map(DisplayId::new);
+            let scale = target_disp.scale_factor;
 
-        let preview_anchor = compute_preview_bounds(
-            panel_rect,
-            100.0,
-            ws.settings.preview_width,
-            340.0,
-            ws.settings.preview_mode,
-            &displays,
-        );
-        ws.preview_side = preview_anchor.side;
-        (panel_rect, preview_anchor)
-    });
+            let panel_rect = compute_panel_bounds(
+                ws.settings.placement,
+                Size {
+                    width: ws.settings.panel_width,
+                    height: ws.settings.panel_height,
+                },
+                caret,
+                cursor,
+                ws.settings.last_window_pos,
+                &displays,
+            );
+            ws.panel_bounds = panel_rect;
+
+            let preview_anchor = compute_preview_bounds(
+                panel_rect,
+                100.0,
+                ws.settings.preview_width,
+                340.0,
+                ws.settings.preview_mode,
+                &displays,
+            );
+            ws.preview_side = preview_anchor.side;
+            (panel_rect, preview_anchor, display_id, scale)
+        });
 
     if is_open {
         return;
@@ -944,6 +962,7 @@ pub fn open_or_toggle_panel(
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id: target_display_id,
             titlebar: None,
             focus: true,
             show: true,
@@ -957,7 +976,10 @@ pub fn open_or_toggle_panel(
         move |window, cx| {
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 configure_floating_window(raw.as_raw(), false);
+                position_floating_window(raw.as_raw(), panel_bounds, target_scale);
             }
+            // Explicitly activate native window so Windows breaks Foreground Lock and routes keyboard/Esc immediately
+            window.activate_window();
             let handle = window.window_handle();
             ws_main.update(cx, |ws, _| {
                 ws.panel_window = Some(handle);
@@ -980,6 +1002,7 @@ pub fn open_or_toggle_panel(
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bubble_bounds)),
+                display_id: target_display_id,
                 titlebar: None,
                 focus: false,
                 show: true,
@@ -993,6 +1016,7 @@ pub fn open_or_toggle_panel(
             move |window, cx| {
                 if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                     configure_floating_window(raw.as_raw(), true);
+                    position_floating_window(raw.as_raw(), pb, target_scale);
                 }
                 let handle = window.window_handle();
                 ws_bubble.update(cx, |ws, _| {
@@ -1049,7 +1073,7 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         }
     }
 
-    let bounds = Bounds::centered(None, gpui::size(px(760.0), px(540.0)), cx);
+    let bounds = Bounds::centered(None, gpui::size(px(780.0), px(540.0)), cx);
     let ws_clone = workspace.clone();
     let title = t(workspace.read(cx).locale, TextKey::SettingsTitle);
 

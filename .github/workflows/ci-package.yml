@@ -11,10 +11,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  APP_VERSION: "0.1.0"
 
 jobs:
   windows-build-and-package:
-    name: Windows (x86_64) Verify & Package
+    name: Windows (x86_64) Verify & Installer
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -40,30 +41,74 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --release --locked
 
-      - name: Package Windows portable archive
+      - name: Build Windows installer (.exe) via Inno Setup
         shell: pwsh
         run: |
-          $pkgDir = "dist/Snipark-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
-          Copy-Item "target/release/snipark.exe" "$pkgDir/snipark.exe"
-          Copy-Item "LICENSE" "$pkgDir/LICENSE"
-          Copy-Item "README.md" "$pkgDir/README.md"
-          @"
-          Snipark v0.1.0 (Windows x86_64 — Unsigned CI Build)
-          Run snipark.exe to start Snipark in the system tray.
-          Default global hotkey: Ctrl + ` (Backquote).
-          "@ | Set-Content -Encoding UTF8 "$pkgDir/NOTICE.txt"
+          $ErrorActionPreference = "Stop"
 
-          Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist/Snipark-0.1.0-windows-x86_64.zip" -Force
-          $hash = (Get-FileHash "dist/Snipark-0.1.0-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  Snipark-0.1.0-windows-x86_64.zip" | Set-Content -Encoding ASCII "dist/SHA256SUMS-windows.txt"
+          $exePath = "target/release/snipark.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Release binary not found at $exePath"
+          }
+          $exeBytes = (Get-Item $exePath).Length
+          $exeMB = [math]::Round($exeBytes / 1MB, 2)
+          Write-Host "snipark.exe size: $exeMB MB ($exeBytes bytes)"
 
-      - name: Upload Windows artifact (no release published)
+          function Find-Iscc {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 7\ISCC.exe"
+            )
+            foreach ($path in $candidates) {
+              if ($path -and (Test-Path $path)) { return $path }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not found on runner; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "Unable to locate Inno Setup compiler (ISCC.exe)"
+          }
+          Write-Host "Using Inno Setup compiler: $iscc"
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          & $iscc "/DAppVersion=$env:APP_VERSION" "installer\snipark.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupName = "Snipark-$env:APP_VERSION-x86_64-Setup.exe"
+          $setupPath = "dist/$setupName"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected installer not produced at $setupPath"
+          }
+          $setupBytes = (Get-Item $setupPath).Length
+          $setupMB = [math]::Round($setupBytes / 1MB, 2)
+          Write-Host "$setupName size: $setupMB MB ($setupBytes bytes)"
+
+          $hash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $setupName" | Set-Content -Encoding ASCII "dist/SHA256SUMS-windows.txt"
+
+          @(
+            "### Windows x86_64 Build Sizes"
+            "- ``snipark.exe``: **$exeMB MB** ($exeBytes bytes)"
+            "- ``$setupName``: **$setupMB MB** ($setupBytes bytes)"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+
+      - name: Upload Windows installer artifact (no release published)
         uses: actions/upload-artifact@v4
         with:
-          name: Snipark-windows-x86_64
+          name: Snipark-windows-x86_64-installer
           path: |
-            dist/Snipark-0.1.0-windows-x86_64.zip
+            dist/Snipark-0.1.0-x86_64-Setup.exe
             dist/SHA256SUMS-windows.txt
           retention-days: 90
 
@@ -97,15 +142,20 @@ jobs:
       - name: Assemble Snipark.app, DMG, and ZIP
         run: |
           set -euo pipefail
+          BIN="target/release/snipark"
+          BIN_BYTES=$(stat -f%z "$BIN")
+          BIN_MB=$(awk "BEGIN { printf \"%.2f\", $BIN_BYTES / 1048576 }")
+          echo "snipark binary size: ${BIN_MB} MB (${BIN_BYTES} bytes)"
+
           APP="dist/Snipark.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/release/snipark "$APP/Contents/MacOS/snipark"
+          cp "$BIN" "$APP/Contents/MacOS/snipark"
           chmod +x "$APP/Contents/MacOS/snipark"
 
-          python3 scripts/gen_macos_icon.py dist/AppIcon.iconset
+          python3 scripts/gen_icons.py --iconset dist/AppIcon.iconset
           iconutil -c icns dist/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 
-          cat > "$APP/Contents/Info.plist" << 'EOF'
+          cat > "$APP/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -117,9 +167,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>io.github.rainvice.snipark</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${APP_VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${APP_VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>snipark</string>
             <key>CFBundlePackageType</key>
@@ -138,13 +188,26 @@ jobs:
 
           codesign --force --deep --sign - "$APP"
 
+          DMG="Snipark-${APP_VERSION}-macos-arm64.dmg"
+          ZIP="Snipark-${APP_VERSION}-macos-arm64.zip"
+
           mkdir -p dist/dmg-stage
           cp -R "$APP" dist/dmg-stage/
           ln -s /Applications dist/dmg-stage/Applications
-          hdiutil create -volname "Snipark" -srcfolder dist/dmg-stage -ov -format UDZO dist/Snipark-0.1.0-macos-arm64.dmg
+          hdiutil create -volname "Snipark" -srcfolder dist/dmg-stage -ov -format UDZO "dist/${DMG}"
 
-          (cd dist && zip -r -y Snipark-0.1.0-macos-arm64.zip Snipark.app)
-          (cd dist && shasum -a 256 Snipark-0.1.0-macos-arm64.dmg Snipark-0.1.0-macos-arm64.zip > SHA256SUMS-macos.txt)
+          (cd dist && zip -r -y "${ZIP}" Snipark.app)
+          (cd dist && shasum -a 256 "${DMG}" "${ZIP}" > SHA256SUMS-macos.txt)
+
+          DMG_BYTES=$(stat -f%z "dist/${DMG}")
+          DMG_MB=$(awk "BEGIN { printf \"%.2f\", $DMG_BYTES / 1048576 }")
+          echo "${DMG} size: ${DMG_MB} MB (${DMG_BYTES} bytes)"
+
+          {
+            echo "### macOS arm64 Build Sizes"
+            echo "- \`snipark\`: **${BIN_MB} MB** (${BIN_BYTES} bytes)"
+            echo "- \`${DMG}\`: **${DMG_MB} MB** (${DMG_BYTES} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS artifact (no release published)
         uses: actions/upload-artifact@v4

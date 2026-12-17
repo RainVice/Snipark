@@ -14,7 +14,7 @@ use snipark_platform::{
 use snipark_storage::{
     MemorySecretStore, OsKeyringSecretStore, SecretStore, Storage, is_os_keyring_available,
 };
-use snipark_ui::SniparkAppController;
+use snipark_ui::{SniparkAppController, SniparkAssets};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -58,7 +58,6 @@ fn main() {
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .enable_all()
         .build()
     {
         Ok(rt) => rt,
@@ -79,20 +78,25 @@ fn main() {
     let service_for_run = service.clone();
     let stop_for_run = stop_flag.clone();
 
-    gpui_platform::application().run(move |cx| {
-        // P07: Hide Dock icon on macOS once NSApplication has initialized
-        configure_accessory_app();
+    // P07: `QuitMode::Explicit` prevents GPUI from auto-exiting on Windows/Linux when the
+    // last floating popup closes (`gpui-0.3.0/src/app.rs:3584-3592`); only tray Quit exits.
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .with_assets(SniparkAssets)
+        .run(move |cx| {
+            // P07: Hide Dock icon on macOS once NSApplication has initialized
+            configure_accessory_app();
 
-        SniparkAppController::bootstrap(
-            service_for_run,
-            rt_handle,
-            data_dir,
-            rx,
-            stop_for_run,
-            open_on_start,
-            cx,
-        );
-    });
+            SniparkAppController::bootstrap(
+                service_for_run,
+                rt_handle,
+                data_dir,
+                rx,
+                stop_for_run,
+                open_on_start,
+                cx,
+            );
+        });
 
     // Clean orderly shutdown (07-product.md)
     stop_flag.store(true, Ordering::Relaxed);

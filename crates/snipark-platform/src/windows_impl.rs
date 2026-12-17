@@ -11,9 +11,15 @@ use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -23,7 +29,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayUnaccessData,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegSetValueExW,
@@ -31,6 +40,11 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation2, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+    IUIAutomationTextRange, TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_CONTROL, VK_V,
@@ -40,12 +54,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
     GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{BOOL, PWSTR, w};
 
+use snipark_application::positioner::{physical_point_to_logical, physical_rect_to_logical};
 use snipark_application::{
     ClipboardWritePayload, ClipboardWriteReceipt, PasteResult, PlatformClipboardBridge,
     TargetWindowContext,
@@ -186,6 +201,25 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
             let ptr = (&mut displays as *mut Vec<DisplayWorkArea>) as isize;
             let _ = EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr));
         }
+
+        // On mixed-DPI multi-monitor layouts, GPUI's per-monitor logical spaces (`phys / scale`)
+        // can numerically overlap. Prioritize the monitor physically containing the active cursor
+        // at index 0 so `positioner::resolve_display_for_panel` deterministically picks it.
+        let mut cursor_pt = POINT::default();
+        // SAFETY: Read-only cursor position and monitor lookup.
+        if unsafe { GetCursorPos(&mut cursor_pt) }.is_ok() {
+            // SAFETY: Pure read-only monitor handle lookup for valid cursor coordinates.
+            let active_mon = unsafe { MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST) };
+            if !active_mon.is_invalid() {
+                let target_id = format_hmonitor_id(active_mon);
+                if let Some(idx) = displays.iter().position(|d| d.id == target_id)
+                    && idx != 0
+                {
+                    displays.swap(0, idx);
+                }
+            }
+        }
+
         if displays.is_empty() {
             displays.push(DisplayWorkArea {
                 id: "primary".into(),
@@ -198,54 +232,31 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
     }
 
     fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>) {
-        // SAFETY: Standard read-only Win32 GUI thread & cursor queries.
-        unsafe {
-            let cursor = {
-                let mut pt = POINT::default();
-                if GetCursorPos(&mut pt).is_ok() {
-                    Some(Point {
-                        x: pt.x as f32,
-                        y: pt.y as f32,
-                    })
-                } else {
-                    None
-                }
-            };
-
-            let fg = GetForegroundWindow();
-            let caret = if !fg.0.is_null() {
-                let tid = GetWindowThreadProcessId(fg, None);
-                let mut info = GUITHREADINFO {
-                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndCaret.0.is_null() {
-                    let mut tl = POINT {
-                        x: info.rcCaret.left,
-                        y: info.rcCaret.top,
-                    };
-                    let mut br = POINT {
-                        x: info.rcCaret.right,
-                        y: info.rcCaret.bottom,
-                    };
-                    if ClientToScreen(info.hwndCaret, &mut tl).as_bool()
-                        && ClientToScreen(info.hwndCaret, &mut br).as_bool()
-                    {
-                        let w = (br.x - tl.x).max(2) as f32;
-                        let h = (br.y - tl.y).max(16) as f32;
-                        Some(Rect::new(tl.x as f32, tl.y as f32, w, h))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+        // SAFETY: Read-only Win32 cursor query; converted to logical DIPs using the cursor monitor's DPI.
+        let cursor = unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let scale = scale_factor_for_physical_point(pt);
+                Some(physical_point_to_logical(pt.x as f32, pt.y as f32, scale))
             } else {
                 None
-            };
+            }
+        };
 
-            (caret, cursor)
-        }
+        // Prefer UI Automation TextPattern2/TextPattern caret (works in Chrome, Edge, VS Code,
+        // Win11 Notepad, Office), then fall back to strict Win32 `GetGUIThreadInfo` caret.
+        let caret = query_uia_caret_rect_physical()
+            .or_else(query_gui_thread_caret_rect_physical)
+            .map(|(left, top, right, bottom)| {
+                let anchor_pt = POINT {
+                    x: left.round() as i32,
+                    y: top.round() as i32,
+                };
+                let scale = scale_factor_for_physical_point(anchor_pt);
+                physical_rect_to_logical(left, top, right, bottom, scale)
+            });
+
+        (caret, cursor)
     }
 
     fn apply_launch_at_login(&self, enabled: bool) -> Result<(), String> {
@@ -288,11 +299,28 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Valid Win32 HWND provided by GPUI; sets tool-window + topmost style without stealing focus.
+    // SAFETY: Valid Win32 HWND provided by GPUI; applies tool-window + topmost style and
+    // Windows 11 native DWM rounded corners (gracefully ignored on Windows 10).
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next_style = ex_style | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_TOPMOST.0 as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner_pref).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let border_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast(),
+            std::mem::size_of_val(&border_color) as u32,
+        );
+
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -300,8 +328,30 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+    }
+}
+
+pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scale_factor: f32) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let x = (logical_bounds.origin.x * scale).round() as i32;
+    let y = (logical_bounds.origin.y * scale).round() as i32;
+    let w = (logical_bounds.size.width * scale).round().max(1.0) as i32;
+    let h = (logical_bounds.size.height * scale).round().max(1.0) as i32;
+
+    // SAFETY: Valid Win32 HWND provided by GPUI; positions using virtual-screen physical pixels
+    // without stealing activation (bypasses `SetWindowPlacement` workspace-coordinate offset).
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
 }
 
@@ -696,6 +746,198 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
+fn format_hmonitor_id(hmonitor: HMONITOR) -> String {
+    format!("hmonitor:{}", hmonitor.0 as usize as u64)
+}
+
+fn scale_factor_for_monitor(hmonitor: HMONITOR) -> f32 {
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: Read-only per-monitor effective DPI query.
+    let ok = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if ok.is_ok() && dpi_x > 0 {
+        dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32
+    } else {
+        1.0
+    }
+}
+
+fn scale_factor_for_physical_point(pt: POINT) -> f32 {
+    // SAFETY: Pure read-only monitor handle lookup for valid physical screen coordinates.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        1.0
+    } else {
+        scale_factor_for_monitor(hmon)
+    }
+}
+
+struct SafeArrayGuard(*mut SAFEARRAY);
+
+impl Drop for SafeArrayGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an owned SAFEARRAY returned by UIA `GetBoundingRectangles`.
+            let _ = unsafe { SafeArrayDestroy(self.0) };
+        }
+    }
+}
+
+fn read_first_rect_from_safearray(psa: *mut SAFEARRAY) -> Option<(f32, f32, f32, f32)> {
+    if psa.is_null() {
+        return None;
+    }
+    let _guard = SafeArrayGuard(psa);
+    // SAFETY: `psa` is a valid non-null SAFEARRAY owned by `_guard` until drop.
+    let lbound = unsafe { SafeArrayGetLBound(psa, 1) }.ok()?;
+    // SAFETY: `psa` is a valid non-null SAFEARRAY owned by `_guard` until drop.
+    let ubound = unsafe { SafeArrayGetUBound(psa, 1) }.ok()?;
+    let count = ubound.checked_sub(lbound)?.checked_add(1)?;
+    if count < 4 || count % 4 != 0 {
+        return None;
+    }
+
+    let mut data_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: Locks `psa`'s contiguous `f64` buffer until paired `SafeArrayUnaccessData` below.
+    unsafe { SafeArrayAccessData(psa, &mut data_ptr) }.ok()?;
+    let rect = if !data_ptr.is_null() {
+        // SAFETY: `count >= 4` elements of `f64` (`[left, top, width, height]`) are locked.
+        let slice = unsafe { std::slice::from_raw_parts(data_ptr.cast::<f64>(), count as usize) };
+        let (left, top, width, height) = (slice[0], slice[1], slice[2], slice[3]);
+        if left.is_finite()
+            && top.is_finite()
+            && width.is_finite()
+            && height.is_finite()
+            && width >= 0.0
+            && height >= 0.0
+            && (width >= 1.0 || height >= 1.0)
+        {
+            Some((
+                left as f32,
+                top as f32,
+                (left + width.max(2.0)) as f32,
+                (top + height.max(16.0)) as f32,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: Always paired with the successful `SafeArrayAccessData` call above.
+    let _ = unsafe { SafeArrayUnaccessData(psa) };
+    rect
+}
+
+fn extract_uia_range_rect_physical(range: &IUIAutomationTextRange) -> Option<(f32, f32, f32, f32)> {
+    // SAFETY: `range` is a valid COM `IUIAutomationTextRange` interface pointer.
+    if let Ok(psa) = unsafe { range.GetBoundingRectangles() }
+        && let Some(rect) = read_first_rect_from_safearray(psa)
+    {
+        return Some(rect);
+    }
+
+    // Collapsed caret ranges at end-of-line often return an empty rect array until expanded
+    // to the enclosing character unit.
+    // SAFETY: `range` is a valid COM `IUIAutomationTextRange` interface pointer.
+    let cloned = unsafe { range.Clone() }.ok()?;
+    // SAFETY: `cloned` is an owned COM `IUIAutomationTextRange`.
+    let _ = unsafe { cloned.ExpandToEnclosingUnit(TextUnit_Character) };
+    // SAFETY: `cloned` is an owned COM `IUIAutomationTextRange`.
+    let psa = unsafe { cloned.GetBoundingRectangles() }.ok()?;
+    read_first_rect_from_safearray(psa)
+}
+
+/// Queries the focused text caret via Windows UI Automation (`TextPattern2::GetCaretRange`,
+/// falling back to `TextPattern::GetSelection`) with a strict 50ms timeout so hung foreground
+/// apps never stall the UI thread.
+fn query_uia_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
+    // SAFETY: GPUI initializes OLE/COM on the main UI thread; if called on an uninitialized
+    // thread `CoCreateInstance` simply returns `CO_E_NOTINITIALIZED` and falls back cleanly.
+    let automation: IUIAutomation2 =
+        unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: Bound COM cross-process timeouts to 50ms.
+    let _ = unsafe { automation.SetConnectionTimeout(50) };
+    // SAFETY: Bound COM cross-process timeouts to 50ms.
+    let _ = unsafe { automation.SetTransactionTimeout(50) };
+
+    // SAFETY: Read-only UIA query of the currently focused UI element.
+    let focused = unsafe { automation.GetFocusedElement() }.ok()?;
+
+    // SAFETY: Query optional `IUIAutomationTextPattern2` on the focused element.
+    if let Ok(pattern2) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut is_active = BOOL(0);
+        // SAFETY: `is_active` is a valid out-pointer on the stack.
+        if let Ok(range) = unsafe { pattern2.GetCaretRange(&mut is_active) }
+            && is_active.as_bool()
+            && let Some(rect) = extract_uia_range_rect_physical(&range)
+        {
+            return Some(rect);
+        }
+    }
+
+    // SAFETY: Query optional `IUIAutomationTextPattern` selection on the focused element.
+    if let Ok(pattern) =
+        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+        && let Ok(selection) = unsafe { pattern.GetSelection() }
+        && unsafe { selection.Length() }.unwrap_or(0) > 0
+        && let Ok(range) = unsafe { selection.GetElement(0) }
+    {
+        return extract_uia_range_rect_physical(&range);
+    }
+
+    None
+}
+
+/// Fallback Win32 `GetGUIThreadInfo` caret query with strict non-zero `rcCaret` validation so
+/// Chrome/Electron/VS Code/WeChat bogus `(0,0,0,0)` caret rects never pin the panel to window (0,0).
+fn query_gui_thread_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
+    // SAFETY: Read-only foreground window and GUI thread caret query.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_err() || info.hwndCaret.0.is_null() {
+            return None;
+        }
+        let rc = info.rcCaret;
+        let is_all_zero = rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0;
+        let has_extent = rc.right > rc.left || rc.bottom > rc.top;
+        if is_all_zero || !has_extent {
+            return None;
+        }
+
+        let mut tl = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        let mut br = POINT {
+            x: rc.right,
+            y: rc.bottom,
+        };
+        if ClientToScreen(info.hwndCaret, &mut tl).as_bool()
+            && ClientToScreen(info.hwndCaret, &mut br).as_bool()
+        {
+            let right = br.x.max(tl.x + 2) as f32;
+            let bottom = br.y.max(tl.y + 16) as f32;
+            Some((tl.x as f32, tl.y as f32, right, bottom))
+        } else {
+            None
+        }
+    }
+}
+
 unsafe extern "system" fn monitor_enum_proc(
     hmonitor: HMONITOR,
     _hdc: HDC,
@@ -708,18 +950,21 @@ unsafe extern "system" fn monitor_enum_proc(
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info.cbSize` is initialized and `hmonitor` is provided by `EnumDisplayMonitors`.
     if unsafe { GetMonitorInfoW(hmonitor, &mut info) }.as_bool() {
         let rc = info.rcWork;
         let is_primary = (info.dwFlags & 1) != 0;
+        let scale_factor = scale_factor_for_monitor(hmonitor);
         displays.push(DisplayWorkArea {
-            id: format!("mon-{}", displays.len()),
-            work_area: Rect::new(
+            id: format_hmonitor_id(hmonitor),
+            work_area: physical_rect_to_logical(
                 rc.left as f32,
                 rc.top as f32,
-                (rc.right - rc.left) as f32,
-                (rc.bottom - rc.top) as f32,
+                rc.right as f32,
+                rc.bottom as f32,
+                scale_factor,
             ),
-            scale_factor: 1.0,
+            scale_factor,
             is_primary,
         });
     }

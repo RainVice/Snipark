@@ -1,0 +1,247 @@
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Hsla, Result, SharedString, Svg, prelude::*, px, svg};
+
+/// Crisp 16×16 vector icons (1.5px rounded stroke) embedded directly in memory.
+/// Rendered via GPUI's native `usvg` alpha-mask pipeline and tinted with `text_color`,
+/// ensuring razor-sharp HiDPI rendering across 1×–3× displays with zero disk I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    // Top bar & chrome
+    Search,
+    Close,
+    Filter,
+    ChevronDown,
+    Pin,
+    PinFilled,
+    Settings,
+    Check,
+    Plus,
+    Trash,
+
+    // Content & category types
+    Layers,
+    FileText,
+    Code,
+    Link,
+    Image,
+    File,
+
+    // Entry & preview badges/actions
+    Star,
+    StarFilled,
+    Lock,
+    ShieldAlert,
+    Sparkles,
+    Copy,
+    ArrowLeft,
+    Refresh,
+    Pause,
+    Play,
+    AlertTriangle,
+    Globe,
+    Clipboard,
+
+    // Settings sidebar tabs
+    Sliders,
+    AppWindow,
+    Eye,
+    Tag,
+    Clock,
+    Shield,
+    Keyboard,
+    Languages,
+    HardDrive,
+}
+
+impl Icon {
+    pub const ALL: &'static [Self] = &[
+        Self::Search,
+        Self::Close,
+        Self::Filter,
+        Self::ChevronDown,
+        Self::Pin,
+        Self::PinFilled,
+        Self::Settings,
+        Self::Check,
+        Self::Plus,
+        Self::Trash,
+        Self::Layers,
+        Self::FileText,
+        Self::Code,
+        Self::Link,
+        Self::Image,
+        Self::File,
+        Self::Star,
+        Self::StarFilled,
+        Self::Lock,
+        Self::ShieldAlert,
+        Self::Sparkles,
+        Self::Copy,
+        Self::ArrowLeft,
+        Self::Refresh,
+        Self::Pause,
+        Self::Play,
+        Self::AlertTriangle,
+        Self::Globe,
+        Self::Clipboard,
+        Self::Sliders,
+        Self::AppWindow,
+        Self::Eye,
+        Self::Tag,
+        Self::Clock,
+        Self::Shield,
+        Self::Keyboard,
+        Self::Languages,
+        Self::HardDrive,
+    ];
+
+    pub const fn asset_path(self) -> &'static str {
+        match self {
+            Self::Search => "icons/search.svg",
+            Self::Close => "icons/close.svg",
+            Self::Filter => "icons/filter.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
+            Self::Pin => "icons/pin.svg",
+            Self::PinFilled => "icons/pin-filled.svg",
+            Self::Settings => "icons/settings.svg",
+            Self::Check => "icons/check.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Trash => "icons/trash.svg",
+            Self::Layers => "icons/layers.svg",
+            Self::FileText => "icons/file-text.svg",
+            Self::Code => "icons/code.svg",
+            Self::Link => "icons/link.svg",
+            Self::Image => "icons/image.svg",
+            Self::File => "icons/file.svg",
+            Self::Star => "icons/star.svg",
+            Self::StarFilled => "icons/star-filled.svg",
+            Self::Lock => "icons/lock.svg",
+            Self::ShieldAlert => "icons/shield-alert.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::Copy => "icons/copy.svg",
+            Self::ArrowLeft => "icons/arrow-left.svg",
+            Self::Refresh => "icons/refresh.svg",
+            Self::Pause => "icons/pause.svg",
+            Self::Play => "icons/play.svg",
+            Self::AlertTriangle => "icons/alert-triangle.svg",
+            Self::Globe => "icons/globe.svg",
+            Self::Clipboard => "icons/clipboard.svg",
+            Self::Sliders => "icons/sliders.svg",
+            Self::AppWindow => "icons/app-window.svg",
+            Self::Eye => "icons/eye.svg",
+            Self::Tag => "icons/tag.svg",
+            Self::Clock => "icons/clock.svg",
+            Self::Shield => "icons/shield.svg",
+            Self::Keyboard => "icons/keyboard.svg",
+            Self::Languages => "icons/languages.svg",
+            Self::HardDrive => "icons/hard-drive.svg",
+        }
+    }
+
+    pub const fn svg_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Search => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.2" cy="7.2" r="4.7"/><path d="M13.8 13.8L10.6 10.6"/></svg>"##,
+            Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>"##,
+            Self::Filter => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 3.2h11.6L9.4 8.4v4l-2.8 1.2V8.4L2.2 3.2z"/></svg>"##,
+            Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>"##,
+            Self::Pin => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 2.6l3.8 3.8-1.1 1.1-1.3-.3-2.5 2.5.4 1.9-1.1 1.1-2.6-2.6L2.4 13.6l3.5-2.8-2.6-2.6 1.1-1.1 1.9.4 2.5-2.5-.3-1.3 1.1-1.1z"/></svg>"##,
+            Self::PinFilled => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000" stroke="#000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 2.6l3.8 3.8-1.1 1.1-1.3-.3-2.5 2.5.4 1.9-1.1 1.1-2.6-2.6L2.4 13.6l3.5-2.8-2.6-2.6 1.1-1.1 1.9.4 2.5-2.5-.3-1.3 1.1-1.1z"/></svg>"##,
+            Self::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M13 8a5 5 0 0 0-.1-.9l1.3-1-1.2-2.1-1.5.5a5 5 0 0 0-1.6-.9L9.6 2H7.2l-.3 1.6a5 5 0 0 0-1.6.9l-1.5-.5-1.2 2.1 1.3 1a5 5 0 0 0 0 1.8l-1.3 1 1.2 2.1 1.5-.5a5 5 0 0 0 1.6.9l.3 1.6h2.4l.3-1.6a5 5 0 0 0 1.6-.9l1.5.5 1.2-2.1-1.3-1c.1-.3.1-.6.1-.9z"/></svg>"##,
+            Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4l3.1 3.2 6.5-6.8"/></svg>"##,
+            Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>"##,
+            Self::Trash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.4h10.4M6 4.4V3.1c0-.5.4-.9.9-.9h2.2c.5 0 .9.4.9.9v1.3M4.2 4.4l.6 8.3c.1.6.5 1.1 1.2 1.1h4c.7 0 1.1-.5 1.2-1.1l.6-8.3"/><path d="M6.7 7.1v4.2M9.3 7.1v4.2"/></svg>"##,
+            Self::Layers => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2L2.2 5.4 8 8.6l5.8-3.2L8 2.2z"/><path d="M2.2 8.2L8 11.4l5.8-3.2M2.2 10.9L8 14.1l5.8-3.2"/></svg>"##,
+            Self::FileText => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 2.2H4.5c-.7 0-1.3.6-1.3 1.3v9c0 .7.6 1.3 1.3 1.3h7c.7 0 1.3-.6 1.3-1.3V5.6L9.4 2.2z"/><path d="M9.4 2.2v3.4h3.4M5.6 8.2h4.8M5.6 10.8h3.2"/></svg>"##,
+            Self::Code => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 4.4L2 8l3.4 3.6M10.6 4.4L14 8l-3.4 3.6M9.1 3.2L6.9 12.8"/></svg>"##,
+            Self::Link => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3.1 3.1 0 0 0 4.4 0l1.8-1.8a3.1 3.1 0 0 0-4.4-4.4L7.5 4.1"/><path d="M9.2 6.8a3.1 3.1 0 0 0-4.4 0L3 8.6A3.1 3.1 0 0 0 7.4 13l1.1-1.1"/></svg>"##,
+            Self::Image => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.8"/><circle cx="5.8" cy="6.2" r="1.1"/><path d="M13.8 10.4l-2.9-2.8-5.4 5.6"/></svg>"##,
+            Self::File => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 4.6c0-.7.6-1.3 1.3-1.3h3l1.4 1.6h4.6c.7 0 1.3.6 1.3 1.3v5.4c0 .7-.6 1.3-1.3 1.3h-9c-.7 0-1.3-.6-1.3-1.3V4.6z"/></svg>"##,
+            Self::Star => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.1l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 2 .7-4.1-3-2.9 4.1-.6L8 2.1z"/></svg>"##,
+            Self::StarFilled => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000" stroke="#000" stroke-width="1.1" stroke-linejoin="round"><path d="M8 2.1l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.4l-3.6 2 .7-4.1-3-2.9 4.1-.6L8 2.1z"/></svg>"##,
+            Self::Lock => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="7.2" width="9.2" height="6.4" rx="1.4"/><path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 5.2 0v2.1"/></svg>"##,
+            Self::ShieldAlert => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4.1v3.7c0 3.1 2.1 5.3 5 6.2 2.9-.9 5-3.1 5-6.2V4.1L8 2z"/><path d="M8 5.6v2.8M8 10.6h.01"/></svg>"##,
+            Self::Sparkles => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 2.2l1.1 3.3 3.3 1.1-3.3 1.1-1.1 3.3-1.1-3.3-3.3-1.1 3.3-1.1 1.1-3.3z"/><path d="M12.2 9.4l.6 1.7 1.7.6-1.7.6-.6 1.7-.6-1.7-1.7-.6 1.7-.6.6-1.7z"/></svg>"##,
+            Self::Copy => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="7.8" height="7.8" rx="1.4"/><path d="M3.9 10.4H3.6c-.7 0-1.3-.6-1.3-1.3V3.6c0-.7.6-1.3 1.3-1.3h5.5c.7 0 1.3.6 1.3 1.3v.3"/></svg>"##,
+            Self::ArrowLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 8H3.4M7.2 4.2L3.4 8l3.8 3.8"/></svg>"##,
+            Self::Refresh => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 4.8A5.6 5.6 0 0 0 3.2 6M2.8 11.2a5.6 5.6 0 0 0 10-1.2"/><path d="M13.4 2.6v2.6h-2.6M2.6 13.4v-2.6h2.6"/></svg>"##,
+            Self::Pause => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.65" stroke-linecap="round"><path d="M5.8 3.4v9.2M10.2 3.4v9.2"/></svg>"##,
+            Self::Play => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000" stroke="#000" stroke-width="1.2" stroke-linejoin="round"><path d="M4.6 3.2l8 4.8-8 4.8V3.2z"/></svg>"##,
+            Self::AlertTriangle => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.1 2.7L2.1 11.8c-.4.7.1 1.5.9 1.5h10c.8 0 1.3-.8.9-1.5L8.9 2.7c-.4-.7-1.4-.7-1.8 0z"/><path d="M8 6.2v3M8 11.2h.01"/></svg>"##,
+            Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M2.4 8h11.2M8 2.4c1.6 1.6 2.3 3.6 2.3 5.6s-.7 4-2.3 5.6C6.4 12 5.7 10 5.7 8s.7-4 2.3-5.6z"/></svg>"##,
+            Self::Clipboard => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="5.4" y="2" width="5.2" height="2.4" rx=".8"/><path d="M5.4 3.2H4.2c-.7 0-1.3.6-1.3 1.3v8c0 .7.6 1.3 1.3 1.3h7.6c.7 0 1.3-.6 1.3-1.3v-8c0-.7-.6-1.3-1.3-1.3h-1.2"/><path d="M5.6 7.8h4.8M5.6 10.4h3.4"/></svg>"##,
+            Self::Sliders => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.4h3M8.5 4.4h5M2.5 8h7M12.5 8h1M2.5 11.6h4.2M9.7 11.6h3.8"/><circle cx="7" cy="4.4" r="1.4"/><circle cx="11" cy="8" r="1.4"/><circle cx="8.2" cy="11.6" r="1.4"/></svg>"##,
+            Self::AppWindow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.1" y="2.8" width="11.8" height="10.4" rx="1.8"/><path d="M2.1 6.2h11.8M4.6 4.5h.01M6.8 4.5h.01"/></svg>"##,
+            Self::Eye => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>"##,
+            Self::Tag => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 2.4H3.6c-.7 0-1.2.5-1.2 1.2v4.2c0 .3.1.6.4.9l5 5c.5.5 1.3.5 1.8 0l3.7-3.7c.5-.5.5-1.3 0-1.8l-5-5a1.2 1.2 0 0 0-.5-.8z"/><circle cx="5.4" cy="5.4" r=".8" fill="#000"/></svg>"##,
+            Self::Clock => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.4 1.4"/></svg>"##,
+            Self::Shield => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4.1v3.7c0 3.1 2.1 5.3 5 6.2 2.9-.9 5-3.1 5-6.2V4.1L8 2z"/></svg>"##,
+            Self::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3.6" width="12.4" height="8.8" rx="1.6"/><path d="M4.5 6.4h.01M7 6.4h.01M9.5 6.4h.01M11.6 6.4h.01M4.5 8.6h.01M11.6 8.6h.01M6.4 10h3.2"/></svg>"##,
+            Self::Languages => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 4.2h6.8M5.8 2.4v1.8M7.6 4.2c-.6 2.5-2.1 4.6-4.6 5.9M4.2 6.4c.8 1.3 2 2.5 3.6 3.3"/><path d="M8.6 13.6l2.5-6.4 2.5 6.4M9.4 11.4h3.4"/></svg>"##,
+            Self::HardDrive => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 9.2l1.7-5.4c.2-.6.7-1 1.4-1h5c.7 0 1.2.4 1.4 1l1.7 5.4"/><rect x="2.2" y="9.2" width="11.6" height="4.2" rx="1.3"/><path d="M10.8 11.3h.01M8.6 11.3h.01"/></svg>"##,
+        }
+    }
+}
+
+/// Renders a crisp, theme-tinted SVG icon at the given logical pixel size.
+pub fn icon(kind: Icon, size_px: f32, color: Hsla) -> Svg {
+    svg()
+        .data(kind.svg_bytes())
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+}
+
+/// In-memory GPUI `AssetSource` exposing all embedded Snipark vector icons.
+/// Can optionally be passed to `gpui_platform::application().with_assets(SniparkAssets)`
+/// while `icon(...)` also works directly via GPUI's built-in `svg().data(...)`.
+pub struct SniparkAssets;
+
+impl AssetSource for SniparkAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let found = Icon::ALL
+            .iter()
+            .find(|ic| ic.asset_path() == path)
+            .map(|ic| Cow::Borrowed(ic.svg_bytes()));
+        Ok(found)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let items = Icon::ALL
+            .iter()
+            .filter(|ic| path.is_empty() || ic.asset_path().starts_with(path))
+            .map(|ic| SharedString::from(ic.asset_path()))
+            .collect();
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_icons_have_valid_svg_markup_and_unique_paths() {
+        let mut paths = std::collections::HashSet::new();
+        for &ic in Icon::ALL {
+            let p = ic.asset_path();
+            assert!(paths.insert(p), "duplicate icon path: {p}");
+            let s = std::str::from_utf8(ic.svg_bytes()).expect("valid utf8 svg");
+            assert!(s.starts_with("<svg ") && s.ends_with("</svg>"));
+            assert!(s.contains("viewBox=\"0 0 16 16\""));
+        }
+    }
+
+    #[test]
+    fn asset_source_loads_every_icon() {
+        let assets = SniparkAssets;
+        for &ic in Icon::ALL {
+            let loaded = assets.load(ic.asset_path()).expect("load ok");
+            assert!(loaded.is_some(), "missing asset {}", ic.asset_path());
+        }
+        assert_eq!(
+            assets.list("icons/").expect("list ok").len(),
+            Icon::ALL.len()
+        );
+    }
+}

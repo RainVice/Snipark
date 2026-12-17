@@ -7,6 +7,59 @@ pub const SCREEN_MARGIN_PX: f32 = 12.0;
 pub const CARET_GAP_PX: f32 = 8.0;
 pub const PREVIEW_GAP_PX: f32 = 8.0;
 
+/// Returns `true` when `rect` represents a genuine text caret rectangle rather than a
+/// degenerate/empty placeholder (e.g. Win32 `GetGUIThreadInfo` returning `(0,0,0,0)` on
+/// Chrome, Electron, VS Code, or WeChat).
+///
+/// A valid text caret may be a 0px- or 1px-wide vertical bar (`width == 0, height > 0`),
+/// or a block caret (`width > 0, height > 0`), so both dimensions must be finite, non-negative,
+/// and at least one dimension must be strictly positive (`>= 1.0`).
+pub fn is_valid_caret_rect(rect: Rect) -> bool {
+    let finite = rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite();
+    if !finite || rect.size.width < 0.0 || rect.size.height < 0.0 {
+        return false;
+    }
+    rect.size.width >= 1.0 || rect.size.height >= 1.0
+}
+
+/// Converts a physical-pixel point into GPUI logical DIPs using the monitor's DPI scale factor.
+pub fn physical_point_to_logical(x: f32, y: f32, scale_factor: f32) -> Point {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    Point {
+        x: x / scale,
+        y: y / scale,
+    }
+}
+
+/// Converts physical-pixel edges `(left, top, right, bottom)` into a GPUI logical `Rect`
+/// matching `gpui_platform_windows::WindowsDisplay::visible_bounds`.
+pub fn physical_rect_to_logical(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    scale_factor: f32,
+) -> Rect {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    Rect::new(
+        left / scale,
+        top / scale,
+        (right - left).max(0.0) / scale,
+        (bottom - top).max(0.0) / scale,
+    )
+}
+
 fn find_display_for_point(displays: &[DisplayWorkArea], point: Option<Point>) -> DisplayWorkArea {
     if let Some(p) = point
         && let Some(found) = displays.iter().find(|d| d.work_area.contains_point(p))
@@ -26,18 +79,18 @@ fn find_display_for_point(displays: &[DisplayWorkArea], point: Option<Point>) ->
         })
 }
 
-/// Computes the exact logical coordinates for the main Snipark panel BEFORE showing it
-/// (zero flash-to-center, full negative-coordinate & multi-monitor work-area support).
-pub fn compute_panel_bounds(
+/// Resolves the exact target [`DisplayWorkArea`] that [`compute_panel_bounds`] will anchor onto,
+/// so the UI layer can pass GPUI's `WindowOptions::display_id` and per-monitor `scale_factor`.
+pub fn resolve_display_for_panel(
     mode: PanelPlacementMode,
-    desired_size: Size,
     caret_rect: Option<Rect>,
     cursor_pos: Option<Point>,
     last_pos: Option<(f32, f32)>,
     displays: &[DisplayWorkArea],
-) -> Rect {
+) -> DisplayWorkArea {
+    let valid_caret = caret_rect.filter(|r| is_valid_caret_rect(*r));
     let anchor_point = match mode {
-        PanelPlacementMode::CaretFirst => caret_rect
+        PanelPlacementMode::CaretFirst => valid_caret
             .map(|r| Point {
                 x: r.left(),
                 y: r.bottom(),
@@ -48,8 +101,21 @@ pub fn compute_panel_bounds(
         PanelPlacementMode::RememberLast => last_pos.map(|(x, y)| Point { x, y }).or(cursor_pos),
         PanelPlacementMode::Fixed { x, y } => Some(Point { x, y }),
     };
+    find_display_for_point(displays, anchor_point)
+}
 
-    let display = find_display_for_point(displays, anchor_point);
+/// Computes the exact logical coordinates for the main Snipark panel BEFORE showing it
+/// (zero flash-to-center, full negative-coordinate & multi-monitor work-area support).
+pub fn compute_panel_bounds(
+    mode: PanelPlacementMode,
+    desired_size: Size,
+    caret_rect: Option<Rect>,
+    cursor_pos: Option<Point>,
+    last_pos: Option<(f32, f32)>,
+    displays: &[DisplayWorkArea],
+) -> Rect {
+    let valid_caret = caret_rect.filter(|r| is_valid_caret_rect(*r));
+    let display = resolve_display_for_panel(mode, valid_caret, cursor_pos, last_pos, displays);
     let work = display.work_area;
 
     let max_w = (work.size.width - SCREEN_MARGIN_PX * 2.0).max(280.0);
@@ -83,7 +149,7 @@ pub fn compute_panel_bounds(
         PanelPlacementMode::CaretFirst | PanelPlacementMode::MouseCursor => {
             let anchor_rect = match mode {
                 PanelPlacementMode::CaretFirst => {
-                    caret_rect.or_else(|| cursor_pos.map(|p| Rect::new(p.x, p.y, 1.0, 1.0)))
+                    valid_caret.or_else(|| cursor_pos.map(|p| Rect::new(p.x, p.y, 1.0, 1.0)))
                 }
                 _ => cursor_pos.map(|p| Rect::new(p.x, p.y, 1.0, 1.0)),
             };
@@ -312,5 +378,95 @@ mod tests {
         );
         assert_eq!(preview.side, PlacementSide::Embedded);
         assert!(preview.bounds.is_none());
+    }
+
+    #[test]
+    fn converts_physical_coords_to_logical_dips_across_scales() {
+        // 150% DPI on 2560x1440 monitor with 60px taskbar -> work area 2560x1380 physical
+        let work = physical_rect_to_logical(0.0, 0.0, 2560.0, 1380.0, 1.5);
+        assert!((work.size.width - (2560.0 / 1.5)).abs() < 0.01);
+        assert!((work.size.height - (1380.0 / 1.5)).abs() < 0.01);
+
+        // Cursor at physical (1800, 900) on 150% -> logical (1200, 600)
+        let cursor = physical_point_to_logical(1800.0, 900.0, 1.5);
+        assert!((cursor.x - 1200.0).abs() < 0.01);
+        assert!((cursor.y - 600.0).abs() < 0.01);
+
+        // 200% DPI negative secondary monitor (-3840..0)
+        let left_work = physical_rect_to_logical(-3840.0, 0.0, 0.0, 2080.0, 2.0);
+        assert_eq!(left_work.origin.x, -1920.0);
+        assert_eq!(left_work.size.width, 1920.0);
+        assert_eq!(left_work.size.height, 1040.0);
+
+        // Degenerate zero/NaN scale safely defaults to 1.0
+        let fallback = physical_point_to_logical(300.0, 200.0, 0.0);
+        assert_eq!(fallback.x, 300.0);
+        assert_eq!(fallback.y, 200.0);
+    }
+
+    #[test]
+    fn rejects_zero_rect_and_degenerate_carets_and_falls_back_to_cursor() {
+        assert!(!is_valid_caret_rect(Rect::new(0.0, 0.0, 0.0, 0.0)));
+        assert!(!is_valid_caret_rect(Rect::new(120.0, 80.0, 0.0, 0.0)));
+        assert!(!is_valid_caret_rect(Rect::new(100.0, 100.0, -2.0, 16.0)));
+        assert!(!is_valid_caret_rect(Rect::new(f32::NAN, 100.0, 2.0, 16.0)));
+        // Vertical 0px-wide bar caret with real height is valid
+        assert!(is_valid_caret_rect(Rect::new(500.0, 300.0, 0.0, 18.0)));
+        assert!(is_valid_caret_rect(Rect::new(500.0, 300.0, 2.0, 20.0)));
+
+        let displays = vec![DisplayWorkArea {
+            id: "hmonitor:100".into(),
+            work_area: physical_rect_to_logical(0.0, 0.0, 1920.0, 1040.0, 1.25),
+            scale_factor: 1.25,
+            is_primary: true,
+        }];
+        let cursor = physical_point_to_logical(1000.0, 400.0, 1.25); // logical (800, 320)
+        let panel = Size {
+            width: 480.0,
+            height: 420.0,
+        };
+
+        // Bogus (0,0,0,0) caret must NOT pin panel to (0,0) — must anchor to mouse cursor (800, 320)!
+        let placed = compute_panel_bounds(
+            PanelPlacementMode::CaretFirst,
+            panel,
+            Some(Rect::new(0.0, 0.0, 0.0, 0.0)),
+            Some(cursor),
+            None,
+            &displays,
+        );
+        assert_eq!(placed.origin.x, cursor.x);
+        assert_eq!(placed.origin.y, cursor.y + 1.0 + CARET_GAP_PX);
+    }
+
+    #[test]
+    fn mixed_dpi_multi_monitor_resolves_active_monitor_when_ordered_first() {
+        // Monitor 2 (3840x2160 @ 200% starting at phys x=1920 -> GPUI logical x=960..2880)
+        // ordered first because cursor physically lies on Monitor 2.
+        let displays = vec![
+            DisplayWorkArea {
+                id: "hmonitor:2".into(),
+                work_area: physical_rect_to_logical(1920.0, 0.0, 5760.0, 2080.0, 2.0),
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+            DisplayWorkArea {
+                id: "hmonitor:1".into(),
+                work_area: physical_rect_to_logical(0.0, 0.0, 1920.0, 1040.0, 1.0),
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ];
+        // Physical cursor (2400, 500) on Monitor 2 -> logical (1200, 250) (overlaps Mon 1's 0..1920!)
+        let cursor = physical_point_to_logical(2400.0, 500.0, 2.0);
+        let resolved = resolve_display_for_panel(
+            PanelPlacementMode::MouseCursor,
+            None,
+            Some(cursor),
+            None,
+            &displays,
+        );
+        assert_eq!(resolved.id, "hmonitor:2");
+        assert_eq!(resolved.scale_factor, 2.0);
     }
 }

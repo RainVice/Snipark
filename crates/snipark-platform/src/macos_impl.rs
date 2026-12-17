@@ -256,6 +256,7 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
         );
         window.setLevel(NSPOPUP_MENU_WINDOW_LEVEL);
         window.setHidesOnDeactivate(false);
+        window.setHasShadow(true);
     }
 }
 

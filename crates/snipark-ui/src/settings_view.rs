@@ -13,10 +13,11 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_storage::ClearRange;
 
+use crate::icons::{Icon, icon};
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
-use crate::theme::{RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
-use crate::workspace::WorkspaceModel;
+use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
+use crate::workspace::{DismissPanel, WorkspaceModel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -57,9 +58,23 @@ impl SettingsTab {
             Self::Storage => TextKey::SettingsTabStorage,
         }
     }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::General => Icon::Sliders,
+            Self::Window => Icon::AppWindow,
+            Self::Preview => Icon::Eye,
+            Self::Categories => Icon::Tag,
+            Self::History => Icon::Clock,
+            Self::Privacy => Icon::Shield,
+            Self::Hotkeys => Icon::Keyboard,
+            Self::Translation => Icon::Languages,
+            Self::Storage => Icon::HardDrive,
+        }
+    }
 }
 
-/// Tabbed Preferences Window covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
+/// Tabbed Preferences Window (`780 × 540`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
 /// Intentionally contains zero unshipped Sync or Screenshot stubs.
 pub struct SettingsWindowView {
     workspace: Entity<WorkspaceModel>,
@@ -122,7 +137,30 @@ impl SettingsWindowView {
         });
         let api_key_input = cx.new(|cx| TextInput::new("sk-...", true, tm, cx));
 
-        let ws_obs = cx.observe(&workspace, |_, _, cx| cx.notify());
+        let nc = new_cat_input.clone();
+        let bl = blacklist_input.clone();
+        let ep = endpoint_input.clone();
+        let md = model_input.clone();
+        let ak = api_key_input.clone();
+        let ws_obs = cx.observe(&workspace, move |_, ws_ent, cx| {
+            let (loc, theme_mode) = {
+                let ws = ws_ent.read(cx);
+                (ws.locale, ws.settings.theme)
+            };
+            nc.update(cx, |i, cx| {
+                i.set_placeholder(t(loc, TextKey::CatNamePlaceholder), cx);
+                i.set_theme_mode(theme_mode, cx);
+            });
+            bl.update(cx, |i, cx| {
+                i.set_placeholder(t(loc, TextKey::SettingBlacklistPlaceholder), cx);
+                i.set_theme_mode(theme_mode, cx);
+            });
+            ep.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
+            md.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
+            ak.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
+            cx.notify();
+        });
+
         let ws_close = workspace.clone();
         window.on_window_should_close(cx, move |_, cx| {
             ws_close.update(cx, |ws, _| {
@@ -130,6 +168,8 @@ impl SettingsWindowView {
             });
             true
         });
+
+        window.focus(&focus_handle, cx);
 
         Self {
             workspace,
@@ -149,15 +189,50 @@ impl SettingsWindowView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn is_any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
+        self.new_cat_input.read(cx).is_composing_ime()
+            || self.blacklist_input.read(cx).is_composing_ime()
+            || self.endpoint_input.read(cx).is_composing_ime()
+            || self.model_input.read(cx).is_composing_ime()
+            || self.api_key_input.read(cx).is_composing_ime()
+    }
+
+    fn on_dismiss_action(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_any_input_composing_ime(cx) {
+            cx.propagate();
+            return;
+        }
+        if self.recording_command.is_some() {
+            self.recording_command = None;
+            cx.notify();
+            return;
+        }
+        self.workspace.update(cx, |ws, _| {
+            ws.settings_window = None;
+        });
+        window.remove_window();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_any_input_composing_ime(cx) {
+            return;
+        }
+        let ks = &event.keystroke;
         let Some(cmd) = self.recording_command.clone() else {
+            if ks.key == "escape" {
+                self.workspace.update(cx, |ws, _| {
+                    ws.settings_window = None;
+                });
+                window.remove_window();
+                cx.stop_propagation();
+            }
             return;
         };
 
-        let ks = &event.keystroke;
         if ks.key == "escape" {
             self.recording_command = None;
             cx.notify();
+            cx.stop_propagation();
             return;
         }
         if matches!(
@@ -212,6 +287,7 @@ impl SettingsWindowView {
             }
         }
         cx.notify();
+        cx.stop_propagation();
     }
 
     fn render_tab_content(
@@ -249,91 +325,105 @@ impl SettingsWindowView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(setting_group(
+            .child(setting_card(
                 theme,
-                t(locale, TextKey::SettingLanguage),
-                div().flex().flex_wrap().gap(px(8.0)).children(
-                    [
-                        (LanguageSetting::System, TextKey::SettingLanguageSystem),
-                        (LanguageSetting::ZhCn, TextKey::SettingLanguageZhCn),
-                        (LanguageSetting::EnUs, TextKey::SettingLanguageEnUs),
-                    ]
-                    .into_iter()
-                    .map(move |(val, key)| {
-                        let active = settings.language == val;
-                        let ws_c = ws_lang.clone();
-                        pill_button(
-                            format!("lang-{val:?}"),
-                            t(locale, key),
-                            active,
+                vec![
+                    card_control_row(
+                        theme,
+                        t(locale, TextKey::SettingLanguage),
+                        segmented_control(
                             theme,
-                            move |cx| {
-                                ws_c.update(cx, |ws, cx| {
-                                    let mut next = ws.settings.clone();
-                                    next.language = val;
-                                    ws.apply_settings(next, false, cx);
-                                });
-                            },
-                        )
-                    }),
-                ),
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingTheme),
-                div().flex().flex_wrap().gap(px(8.0)).children(
-                    [
-                        (ThemeMode::System, TextKey::SettingThemeSystem),
-                        (ThemeMode::Light, TextKey::SettingThemeLight),
-                        (ThemeMode::Dark, TextKey::SettingThemeDark),
-                    ]
-                    .into_iter()
-                    .map(move |(val, key)| {
-                        let active = settings.theme == val;
-                        let ws_c = ws_theme.clone();
-                        pill_button(
-                            format!("theme-{val:?}"),
-                            t(locale, key),
-                            active,
+                            [
+                                (LanguageSetting::System, TextKey::SettingLanguageSystem),
+                                (LanguageSetting::ZhCn, TextKey::SettingLanguageZhCn),
+                                (LanguageSetting::EnUs, TextKey::SettingLanguageEnUs),
+                            ]
+                            .into_iter()
+                            .map(move |(val, key)| {
+                                let active = settings.language == val;
+                                let ws_c = ws_lang.clone();
+                                segment_item(
+                                    format!("lang-{val:?}"),
+                                    t(locale, key).to_string(),
+                                    active,
+                                    theme,
+                                    move |cx| {
+                                        ws_c.update(cx, |ws, cx| {
+                                            let mut next = ws.settings.clone();
+                                            next.language = val;
+                                            ws.apply_settings(next, false, cx);
+                                        });
+                                    },
+                                )
+                            })
+                            .collect(),
+                        ),
+                    ),
+                    card_control_row(
+                        theme,
+                        t(locale, TextKey::SettingTheme),
+                        segmented_control(
                             theme,
-                            move |cx| {
-                                ws_c.update(cx, |ws, cx| {
-                                    let mut next = ws.settings.clone();
-                                    next.theme = val;
-                                    ws.apply_settings(next, false, cx);
-                                });
-                            },
-                        )
-                    }),
-                ),
+                            [
+                                (ThemeMode::System, TextKey::SettingThemeSystem),
+                                (ThemeMode::Light, TextKey::SettingThemeLight),
+                                (ThemeMode::Dark, TextKey::SettingThemeDark),
+                            ]
+                            .into_iter()
+                            .map(move |(val, key)| {
+                                let active = settings.theme == val;
+                                let ws_c = ws_theme.clone();
+                                segment_item(
+                                    format!("theme-{val:?}"),
+                                    t(locale, key).to_string(),
+                                    active,
+                                    theme,
+                                    move |cx| {
+                                        ws_c.update(cx, |ws, cx| {
+                                            let mut next = ws.settings.clone();
+                                            next.theme = val;
+                                            ws.apply_settings(next, false, cx);
+                                        });
+                                    },
+                                )
+                            })
+                            .collect(),
+                        ),
+                    ),
+                ],
             ))
-            .child(toggle_row(
-                "toggle-launch-login",
-                t(locale, TextKey::SettingLaunchAtLogin),
-                None,
-                settings.launch_at_login,
+            .child(setting_card(
                 theme,
-                move |cx| {
-                    ws_login.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.launch_at_login = !next.launch_at_login;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
-            ))
-            .child(toggle_row(
-                "toggle-remember-cat",
-                t(locale, TextKey::SettingRememberLastCategory),
-                None,
-                settings.remember_last_category,
-                theme,
-                move |cx| {
-                    ws_cat.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.remember_last_category = !next.remember_last_category;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
+                vec![
+                    toggle_card_row(
+                        "toggle-launch-login",
+                        t(locale, TextKey::SettingLaunchAtLogin),
+                        None,
+                        settings.launch_at_login,
+                        theme,
+                        move |cx| {
+                            ws_login.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.launch_at_login = !next.launch_at_login;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                    toggle_card_row(
+                        "toggle-remember-cat",
+                        t(locale, TextKey::SettingRememberLastCategory),
+                        None,
+                        settings.remember_last_category,
+                        theme,
+                        move |cx| {
+                            ws_cat.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.remember_last_category = !next.remember_last_category;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                ],
             ))
             .into_any_element()
     }
@@ -366,31 +456,38 @@ impl SettingsWindowView {
             ),
         ];
 
-        setting_group(
-            theme,
-            t(locale, TextKey::SettingPlacementMode),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .children(opts.into_iter().enumerate().map(move |(i, (mode, key))| {
-                    let active = current == mode;
-                    let ws_c = ws.clone();
-                    pill_button(
-                        format!("place-{i}"),
-                        t(locale, key),
-                        active,
-                        theme,
-                        move |cx| {
-                            ws_c.update(cx, |ws, cx| {
-                                let mut next = ws.settings.clone();
-                                next.placement = mode;
-                                ws.apply_settings(next, false, cx);
-                            });
-                        },
-                    )
-                })),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_label(
+                theme,
+                t(locale, TextKey::SettingPlacementMode),
+            ))
+            .child(setting_card(
+                theme,
+                opts.into_iter()
+                    .enumerate()
+                    .map(move |(i, (mode, key))| {
+                        let active = current == mode;
+                        let ws_c = ws.clone();
+                        radio_card_row(
+                            format!("place-{i}"),
+                            t(locale, key),
+                            active,
+                            theme,
+                            move |cx| {
+                                ws_c.update(cx, |ws, cx| {
+                                    let mut next = ws.settings.clone();
+                                    next.placement = mode;
+                                    ws.apply_settings(next, false, cx);
+                                });
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+            .into_any_element()
     }
 
     fn render_preview(
@@ -417,31 +514,35 @@ impl SettingsWindowView {
             ),
         ];
 
-        setting_group(
-            theme,
-            t(locale, TextKey::SettingPreviewMode),
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .children(opts.into_iter().enumerate().map(move |(i, (mode, key))| {
-                    let active = current == mode;
-                    let ws_c = ws.clone();
-                    pill_button(
-                        format!("prev-{i}"),
-                        t(locale, key),
-                        active,
-                        theme,
-                        move |cx| {
-                            ws_c.update(cx, |ws, cx| {
-                                let mut next = ws.settings.clone();
-                                next.preview_mode = mode;
-                                ws.apply_settings(next, false, cx);
-                            });
-                        },
-                    )
-                })),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_label(theme, t(locale, TextKey::SettingPreviewMode)))
+            .child(setting_card(
+                theme,
+                opts.into_iter()
+                    .enumerate()
+                    .map(move |(i, (mode, key))| {
+                        let active = current == mode;
+                        let ws_c = ws.clone();
+                        radio_card_row(
+                            format!("prev-{i}"),
+                            t(locale, key),
+                            active,
+                            theme,
+                            move |cx| {
+                                ws_c.update(cx, |ws, cx| {
+                                    let mut next = ws.settings.clone();
+                                    next.preview_mode = mode;
+                                    ws.apply_settings(next, false, cx);
+                                });
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+            .into_any_element()
     }
 
     fn render_categories(
@@ -456,21 +557,28 @@ impl SettingsWindowView {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap(px(8.0))
                     .child(div().flex_1().child(self.new_cat_input.clone()))
                     .child(
                         div()
                             .id("settings-add-cat")
                             .cursor_pointer()
+                            .flex_shrink_0()
+                            .h(px(32.0))
                             .px(px(12.0))
-                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.accent)
+                            .hover(|s| s.opacity(0.92))
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_on_accent)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -491,65 +599,77 @@ impl SettingsWindowView {
                                     }
                                 }),
                             )
+                            .child(icon(Icon::Plus, 13.0, theme.text_on_accent))
                             .child(t(locale, TextKey::CatAddCustom)),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(theme.text_tertiary)
                     .child(t(locale, TextKey::CatDeleteConfirm)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(cats.into_iter().map(move |cat| {
-                        let ws_c = ws_del.clone();
-                        let cid = cat.id.clone();
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(theme.input_bg)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .size(px(8.0))
-                                            .rounded_full()
-                                            .bg(theme.parse_hex_or_accent(&cat.color_hex)),
-                                    )
-                                    .child(div().text_size(px(13.0)).child(cat.name)),
-                            )
-                            .child(
-                                div()
-                                    .id(gpui::SharedString::from(format!("del-cat-{}", cat.id)))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(RADIUS_CHIP))
-                                    .bg(theme.danger_soft)
-                                    .text_size(px(11.0))
-                                    .text_color(theme.danger)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        ws_c.update(cx, |ws, cx| {
-                                            let _ = ws.service.delete_category(&cid);
-                                            ws.reload_data(true);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(t(locale, TextKey::CmdDelete)),
-                            )
-                    })),
-            )
+            .when(!cats.is_empty(), |el| {
+                el.child(setting_card(
+                    theme,
+                    cats.into_iter()
+                        .map(move |cat| {
+                            let ws_c = ws_del.clone();
+                            let cid = cat.id.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(9.0))
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(theme.parse_hex_or_accent(&cat.color_hex)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .child(cat.name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!("del-cat-{}", cat.id)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_CHIP))
+                                        .bg(theme.danger_soft)
+                                        .hover(|s| s.opacity(0.88))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.danger)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            ws_c.update(cx, |ws, cx| {
+                                                let _ = ws.service.delete_category(&cid);
+                                                ws.reload_data(true);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(icon(Icon::Trash, 11.5, theme.danger))
+                                        .child(t(locale, TextKey::CmdDelete)),
+                                )
+                                .into_any_element()
+                        })
+                        .collect(),
+                ))
+            })
             .into_any_element()
     }
 
@@ -564,9 +684,9 @@ impl SettingsWindowView {
         let limits = self.draft_limits.clone();
 
         let day_choices: [(Option<u32>, String); 4] = [
-            (Some(7), "7d".into()),
-            (Some(30), "30d".into()),
-            (Some(90), "90d".into()),
+            (Some(7), "7".into()),
+            (Some(30), "30".into()),
+            (Some(90), "90".into()),
             (None, t(locale, TextKey::SettingUnlimited).into()),
         ];
         let count_choices: [(Option<u32>, String); 4] = [
@@ -582,154 +702,145 @@ impl SettingsWindowView {
             (None, t(locale, TextKey::SettingUnlimited).into()),
         ];
 
+        fn build_limit_segments<T: Copy + PartialEq + 'static>(
+            prefix: &'static str,
+            choices: [(Option<T>, String); 4],
+            current: Option<T>,
+            theme: ThemeTokens,
+            cx: &mut Context<SettingsWindowView>,
+            apply: fn(&mut RetentionLimits, Option<T>),
+        ) -> Vec<AnyElement> {
+            choices
+                .into_iter()
+                .enumerate()
+                .map(|(i, (val, lbl))| {
+                    let active = current == val;
+                    div()
+                        .id(gpui::SharedString::from(format!("{prefix}-{i}")))
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            theme.panel_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .when(active, |el| el.shadow(theme.control_lift_shadow()))
+                        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                        .text_size(px(12.0))
+                        .font_weight(if active {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                apply(&mut this.draft_limits, val);
+                                this.pending_prune_count = this
+                                    .workspace
+                                    .read(cx)
+                                    .service
+                                    .preview_retention_prune(&this.draft_limits)
+                                    .ok();
+                                cx.notify();
+                            }),
+                        )
+                        .child(lbl)
+                        .into_any_element()
+                })
+                .collect()
+        }
+
+        let day_segments = build_limit_segments(
+            "days",
+            day_choices,
+            limits.retention_days,
+            theme,
+            cx,
+            |l, v| l.retention_days = v,
+        );
+        let count_segments = build_limit_segments(
+            "maxe",
+            count_choices,
+            limits.max_entries,
+            theme,
+            cx,
+            |l, v| l.max_entries = v,
+        );
+        let cap_segments = build_limit_segments(
+            "cap",
+            cap_choices,
+            limits.max_total_bytes,
+            theme,
+            cx,
+            |l, v| l.max_total_bytes = v,
+        );
+
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(toggle_row(
-                "toggle-dedup",
-                t(locale, TextKey::SettingDeduplicate),
-                None,
-                dedup,
+            .gap(px(16.0))
+            .child(setting_card(
                 theme,
-                move |cx| {
-                    ws_dedup.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.deduplicate = !next.deduplicate;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
+                vec![toggle_card_row(
+                    "toggle-dedup",
+                    t(locale, TextKey::SettingDeduplicate),
+                    None,
+                    dedup,
+                    theme,
+                    move |cx| {
+                        ws_dedup.update(cx, |ws, cx| {
+                            let mut next = ws.settings.clone();
+                            next.deduplicate = !next.deduplicate;
+                            ws.apply_settings(next, false, cx);
+                        });
+                    },
+                )],
             ))
-            .child(setting_group(
+            .child(setting_card(
                 theme,
-                t(locale, TextKey::SettingRetentionDays),
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .children(day_choices.into_iter().enumerate().map(|(i, (val, lbl))| {
-                        let active = limits.retention_days == val;
-                        div()
-                            .id(gpui::SharedString::from(format!("days-{i}")))
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(if active { theme.accent } else { theme.input_bg })
-                            .text_size(px(12.0))
-                            .text_color(if active {
-                                theme.text_on_accent
-                            } else {
-                                theme.text_primary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.draft_limits.retention_days = val;
-                                    this.pending_prune_count = this
-                                        .workspace
-                                        .read(cx)
-                                        .service
-                                        .preview_retention_prune(&this.draft_limits)
-                                        .ok();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(lbl)
-                    })),
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingMaxEntries),
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .children(
-                        count_choices
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (val, lbl))| {
-                                let active = limits.max_entries == val;
-                                div()
-                                    .id(gpui::SharedString::from(format!("maxe-{i}")))
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .bg(if active { theme.accent } else { theme.input_bg })
-                                    .text_size(px(12.0))
-                                    .text_color(if active {
-                                        theme.text_on_accent
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.draft_limits.max_entries = val;
-                                            this.pending_prune_count = this
-                                                .workspace
-                                                .read(cx)
-                                                .service
-                                                .preview_retention_prune(&this.draft_limits)
-                                                .ok();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(lbl)
-                            }),
+                vec![
+                    card_control_row(
+                        theme,
+                        t(locale, TextKey::SettingRetentionDays),
+                        segmented_control(theme, day_segments),
                     ),
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingMaxTotalMb),
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .children(cap_choices.into_iter().enumerate().map(|(i, (val, lbl))| {
-                        let active = limits.max_total_bytes == val;
-                        div()
-                            .id(gpui::SharedString::from(format!("cap-{i}")))
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(if active { theme.accent } else { theme.input_bg })
-                            .text_size(px(12.0))
-                            .text_color(if active {
-                                theme.text_on_accent
-                            } else {
-                                theme.text_primary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.draft_limits.max_total_bytes = val;
-                                    this.pending_prune_count = this
-                                        .workspace
-                                        .read(cx)
-                                        .service
-                                        .preview_retention_prune(&this.draft_limits)
-                                        .ok();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(lbl)
-                    })),
+                    card_control_row(
+                        theme,
+                        t(locale, TextKey::SettingMaxEntries),
+                        segmented_control(theme, count_segments),
+                    ),
+                    card_control_row(
+                        theme,
+                        t(locale, TextKey::SettingMaxTotalMb),
+                        segmented_control(theme, cap_segments),
+                    ),
+                ],
             ))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
                             .id("apply-history-limits")
                             .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(14.0))
+                            .py(px(7.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.accent)
+                            .hover(|s| s.opacity(0.92))
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_on_accent)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -768,10 +879,10 @@ impl SettingsWindowView {
                         )
                     }),
             )
-            // Quick clear buttons with explicit impact preview (08-settings.md)
+            // Quick clear actions with explicit impact preview (08-settings.md)
             .child(
                 div()
-                    .pt(px(8.0))
+                    .pt(px(12.0))
                     .border_t_1()
                     .border_color(theme.divider)
                     .flex()
@@ -789,11 +900,18 @@ impl SettingsWindowView {
                             div()
                                 .id(gpui::SharedString::from(format!("clear-range-{i}")))
                                 .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .px(px(10.0))
-                                .py(px(5.0))
+                                .py(px(6.0))
                                 .rounded(px(RADIUS_ROW))
                                 .bg(theme.danger_soft)
+                                .border_1()
+                                .border_color(theme.danger.opacity(0.22))
+                                .hover(|s| s.opacity(0.88))
                                 .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.danger)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -808,6 +926,7 @@ impl SettingsWindowView {
                                         cx.notify();
                                     }),
                                 )
+                                .child(icon(Icon::Trash, 12.0, theme.danger))
                                 .child(t(locale, key))
                         }),
                     ),
@@ -815,15 +934,18 @@ impl SettingsWindowView {
             .when_some(self.pending_clear_confirm, |el, (range, cnt)| {
                 el.child(
                     div()
-                        .p(px(10.0))
+                        .p(px(12.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.danger_soft)
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.28))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(
                             div()
+                                .flex_1()
                                 .text_size(px(12.0))
                                 .text_color(theme.danger)
                                 .child(t_args(
@@ -836,11 +958,13 @@ impl SettingsWindowView {
                             div()
                                 .id("confirm-clear-range")
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .px(px(10.0))
-                                .py(px(4.0))
+                                .py(px(5.0))
                                 .rounded(px(RADIUS_CHIP))
                                 .bg(theme.danger)
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.text_on_accent)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -875,56 +999,72 @@ impl SettingsWindowView {
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(toggle_row(
-                "toggle-skip-sensitive",
-                t(locale, TextKey::SettingSkipSensitive),
-                Some(t(locale, TextKey::SettingSkipSensitiveDesc)),
-                privacy.skip_sensitive_content,
+            .gap(px(16.0))
+            .child(setting_card(
                 theme,
-                move |cx| {
-                    ws_sens.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.privacy.skip_sensitive_content = !next.privacy.skip_sensitive_content;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
+                vec![
+                    toggle_card_row(
+                        "toggle-skip-sensitive",
+                        t(locale, TextKey::SettingSkipSensitive),
+                        Some(t(locale, TextKey::SettingSkipSensitiveDesc)),
+                        privacy.skip_sensitive_content,
+                        theme,
+                        move |cx| {
+                            ws_sens.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.privacy.skip_sensitive_content =
+                                    !next.privacy.skip_sensitive_content;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                    toggle_card_row(
+                        "toggle-hide-preview",
+                        t(locale, TextKey::SettingHidePreview),
+                        None,
+                        privacy.hide_preview_content,
+                        theme,
+                        move |cx| {
+                            ws_hide.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.privacy.hide_preview_content =
+                                    !next.privacy.hide_preview_content;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                ],
             ))
-            .child(toggle_row(
-                "toggle-hide-preview",
-                t(locale, TextKey::SettingHidePreview),
-                None,
-                privacy.hide_preview_content,
-                theme,
-                move |cx| {
-                    ws_hide.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.privacy.hide_preview_content = !next.privacy.hide_preview_content;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingBlacklistTitle),
+            .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .child(section_label(
+                        theme,
+                        t(locale, TextKey::SettingBlacklistTitle),
+                    ))
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap(px(8.0))
                             .child(div().flex_1().child(self.blacklist_input.clone()))
                             .child(
                                 div()
                                     .id("btn-add-blacklist")
                                     .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .h(px(32.0))
                                     .px(px(12.0))
-                                    .py(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .rounded(px(RADIUS_ROW))
                                     .bg(theme.accent)
+                                    .hover(|s| s.opacity(0.92))
                                     .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_on_accent)
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -942,16 +1082,25 @@ impl SettingsWindowView {
                                             }
                                         }),
                                     )
+                                    .child(icon(Icon::Plus, 13.0, theme.text_on_accent))
                                     .child(t(locale, TextKey::SettingBlacklistAdd)),
                             ),
                     )
                     .child(if privacy.app_blacklist.is_empty() {
                         div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(RADIUS_CARD))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
                             .text_size(px(12.0))
                             .text_color(theme.text_tertiary)
                             .child(t(locale, TextKey::SettingBlacklistEmpty))
+                            .into_any_element()
                     } else {
-                        div().flex().flex_col().gap(px(4.0)).children(
+                        setting_card(
+                            theme,
                             privacy
                                 .app_blacklist
                                 .into_iter()
@@ -963,16 +1112,23 @@ impl SettingsWindowView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(RADIUS_ROW))
-                                        .bg(theme.input_bg)
-                                        .child(div().text_size(px(12.0)).child(app))
+                                        .px(px(14.0))
+                                        .py(px(9.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_primary)
+                                                .child(app),
+                                        )
                                         .child(
                                             div()
                                                 .id(gpui::SharedString::from(format!("rm-bl-{i}")))
                                                 .cursor_pointer()
-                                                .text_size(px(11.0))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(RADIUS_CHIP))
+                                                .bg(theme.danger_soft)
+                                                .text_size(px(11.5))
                                                 .text_color(theme.danger)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
@@ -988,10 +1144,12 @@ impl SettingsWindowView {
                                                 )
                                                 .child(t(locale, TextKey::SettingBlacklistRemove)),
                                         )
-                                }),
+                                        .into_any_element()
+                                })
+                                .collect(),
                         )
                     }),
-            ))
+            )
             .into_any_element()
     }
 
@@ -1005,113 +1163,181 @@ impl SettingsWindowView {
         let is_macos = profile.platform == "macos";
         let recording = self.recording_command.clone();
 
-        let editable_cmds = [
-            (CommandId::TogglePanel, t(locale, TextKey::TrayOpenPanel)),
-            (CommandId::PasteSelected, t(locale, TextKey::CmdPaste)),
-            (CommandId::PastePlainText, t(locale, TextKey::CmdPastePlain)),
-            (CommandId::CopySelected, t(locale, TextKey::CmdCopy)),
+        let render_hk_row = |id: String, cmd: CommandId, label: String| {
+            let current_chord = profile
+                .bindings
+                .iter()
+                .find(|b| b.command == cmd)
+                .and_then(|b| b.chords.first())
+                .map(|c| c.display_label(is_macos))
+                .unwrap_or_else(|| "—".into());
+            let is_rec = recording.as_ref() == Some(&cmd);
+            let cmd_clone = cmd.clone();
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme.text_primary)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(RADIUS_CHIP))
+                                .bg(if is_rec {
+                                    theme.accent_soft
+                                } else {
+                                    theme.keycap_bg
+                                })
+                                .border_1()
+                                .border_color(if is_rec {
+                                    theme.accent
+                                } else {
+                                    theme.keycap_border
+                                })
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if is_rec {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(if is_rec {
+                                    t(locale, TextKey::SettingHotkeysRecording).to_string()
+                                } else {
+                                    current_chord
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(id))
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_CHIP))
+                                .bg(theme.chip_bg)
+                                .border_1()
+                                .border_color(theme.divider)
+                                .hover(|s| s.bg(theme.row_hover_bg))
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.recording_command = Some(cmd_clone.clone());
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(t(locale, TextKey::SettingHotkeysRecord)),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let translate_lbl = t_args(locale, TextKey::FooterTranslate, &[("key", "")])
+            .trim()
+            .to_string();
+
+        let global_rows = vec![render_hk_row(
+            "rec-hk-global-0".into(),
+            CommandId::TogglePanel,
+            t(locale, TextKey::TrayOpenPanel).to_string(),
+        )];
+
+        let panel_cmds = [
             (
-                CommandId::TranslateToggle,
-                t(locale, TextKey::FooterTranslate),
+                CommandId::PasteSelected,
+                t(locale, TextKey::CmdPaste).to_string(),
             ),
-            (CommandId::AssignCategory, t(locale, TextKey::CatManage)),
-            (CommandId::TogglePin, t(locale, TextKey::CmdPin)),
-            (CommandId::ToggleFavorite, t(locale, TextKey::CmdFavorite)),
+            (
+                CommandId::PastePlainText,
+                t(locale, TextKey::CmdPastePlain).to_string(),
+            ),
+            (
+                CommandId::CopySelected,
+                t(locale, TextKey::CmdCopy).to_string(),
+            ),
+            (CommandId::TranslateToggle, translate_lbl),
+            (
+                CommandId::AssignCategory,
+                t(locale, TextKey::CatManage).to_string(),
+            ),
+            (CommandId::TogglePin, t(locale, TextKey::CmdPin).to_string()),
+            (
+                CommandId::ToggleFavorite,
+                t(locale, TextKey::CmdFavorite).to_string(),
+            ),
         ];
+
+        let panel_rows: Vec<AnyElement> = panel_cmds
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cmd, lbl))| render_hk_row(format!("rec-hk-panel-{i}"), cmd, lbl))
+            .collect();
 
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .children(
-                editable_cmds
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (cmd, label))| {
-                        let current_chord = profile
-                            .bindings
-                            .iter()
-                            .find(|b| b.command == cmd)
-                            .and_then(|b| b.chords.first())
-                            .map(|c| c.display_label(is_macos))
-                            .unwrap_or_else(|| "—".into());
-                        let is_rec = recording.as_ref() == Some(&cmd);
-                        let cmd_clone = cmd.clone();
-
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(theme.input_bg)
-                            .child(div().text_size(px(12.0)).child(label))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(RADIUS_CHIP))
-                                            .bg(theme.panel_bg)
-                                            .border_1()
-                                            .border_color(if is_rec {
-                                                theme.accent
-                                            } else {
-                                                theme.border
-                                            })
-                                            .font_family("monospace")
-                                            .text_size(px(11.0))
-                                            .child(if is_rec {
-                                                t(locale, TextKey::SettingHotkeysRecording)
-                                                    .to_string()
-                                            } else {
-                                                current_chord
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(gpui::SharedString::from(format!("rec-hk-{i}")))
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(RADIUS_CHIP))
-                                            .bg(theme.chip_bg)
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.recording_command =
-                                                        Some(cmd_clone.clone());
-                                                    window.focus(&this.focus_handle, cx);
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(t(locale, TextKey::SettingHotkeysRecord)),
-                                    ),
-                            )
-                    }),
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_label(
+                        theme,
+                        t(locale, TextKey::SettingHotkeysGlobal),
+                    ))
+                    .child(setting_card(theme, global_rows)),
             )
             .child(
                 div()
-                    .pt(px(8.0))
                     .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_label(
+                        theme,
+                        t(locale, TextKey::SettingHotkeysPanel),
+                    ))
+                    .child(setting_card(theme, panel_rows)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
                     .gap(px(8.0))
                     .child(
                         div()
                             .id("hk-reset-all")
                             .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(11.0))
+                            .py(px(6.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
-                            .text_color(theme.text_secondary)
+                            .text_color(theme.text_primary)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1127,31 +1353,41 @@ impl SettingsWindowView {
                                     });
                                 }),
                             )
+                            .child(icon(Icon::Refresh, 12.0, theme.text_secondary))
                             .child(t(locale, TextKey::SettingHotkeysResetAll)),
                     )
                     .child(
                         div()
                             .id("hk-export")
                             .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .px(px(11.0))
+                            .py(px(6.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
-                            .text_color(theme.text_secondary)
+                            .text_color(theme.text_primary)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    let (data_dir, prof) = {
+                                    let (data_dir, prof, loc) = {
                                         let ws = this.workspace.read(cx);
-                                        (ws.data_dir.clone(), ws.keybindings.clone())
+                                        (ws.data_dir.clone(), ws.keybindings.clone(), ws.locale)
                                     };
                                     let path = data_dir.join("keybindings-export.json");
                                     if let Ok(json) = serde_json::to_string_pretty(&prof)
                                         && fs::write(&path, json).is_ok()
                                     {
-                                        this.status_banner =
-                                            Some((format!("Saved: {}", path.display()), false));
+                                        this.status_banner = Some((
+                                            format!(
+                                                "{} ({})",
+                                                t(loc, TextKey::ToastSaved),
+                                                path.display()
+                                            ),
+                                            false,
+                                        ));
                                         cx.notify();
                                     }
                                 }),
@@ -1189,109 +1425,131 @@ impl SettingsWindowView {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(toggle_row(
-                "toggle-trans-enable",
-                t(locale, TextKey::SettingTranslationEnable),
-                None,
-                ts.enabled,
+            .gap(px(16.0))
+            .child(setting_card(
                 theme,
-                move |cx| {
-                    ws_en.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.translation.enabled = !next.translation.enabled;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
-            ))
-            .child(toggle_row(
-                "toggle-trans-offline",
-                t(locale, TextKey::SettingTranslationOfflineOnly),
-                None,
-                ts.offline_only,
-                theme,
-                move |cx| {
-                    ws_off.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.translation.offline_only = !next.translation.offline_only;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
-            ))
-            .child(toggle_row(
-                "toggle-trans-sensitive",
-                t(locale, TextKey::SettingTranslationSensitiveConfirm),
-                None,
-                ts.require_sensitive_confirm,
-                theme,
-                move |cx| {
-                    ws_sens.update(cx, |ws, cx| {
-                        let mut next = ws.settings.clone();
-                        next.translation.require_sensitive_confirm =
-                            !next.translation.require_sensitive_confirm;
-                        ws.apply_settings(next, false, cx);
-                    });
-                },
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingTranslationTargetLang),
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(langs.into_iter().enumerate().map(move |(i, (lang, lbl))| {
-                        let active = ts.target_language == lang;
-                        let ws_c = ws_lang.clone();
-                        pill_button(format!("tlang-{i}"), lbl, active, theme, move |cx| {
-                            ws_c.update(cx, |ws, cx| {
+                vec![
+                    toggle_card_row(
+                        "toggle-trans-enable",
+                        t(locale, TextKey::SettingTranslationEnable),
+                        None,
+                        ts.enabled,
+                        theme,
+                        move |cx| {
+                            ws_en.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
-                                next.translation.target_language = lang;
+                                next.translation.enabled = !next.translation.enabled;
                                 ws.apply_settings(next, false, cx);
                             });
-                        })
-                    })),
+                        },
+                    ),
+                    toggle_card_row(
+                        "toggle-trans-offline",
+                        t(locale, TextKey::SettingTranslationOfflineOnly),
+                        None,
+                        ts.offline_only,
+                        theme,
+                        move |cx| {
+                            ws_off.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.translation.offline_only = !next.translation.offline_only;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                    toggle_card_row(
+                        "toggle-trans-sensitive",
+                        t(locale, TextKey::SettingTranslationSensitiveConfirm),
+                        None,
+                        ts.require_sensitive_confirm,
+                        theme,
+                        move |cx| {
+                            ws_sens.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.translation.require_sensitive_confirm =
+                                    !next.translation.require_sensitive_confirm;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    ),
+                ],
             ))
-            .child(setting_group(
+            .child(setting_card(
                 theme,
-                t(locale, TextKey::SettingTranslationEndpoint),
-                self.endpoint_input.clone(),
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingTranslationModel),
-                self.model_input.clone(),
-            ))
-            .child(setting_group(
-                theme,
-                t(locale, TextKey::SettingTranslationApiKey),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(self.api_key_input.clone())
-                    .when(has_key, |el| {
-                        el.child(
+                vec![
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .p(px(14.0))
+                        .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(theme.success)
-                                .child(t(locale, TextKey::SettingTranslationApiKeySaved)),
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child(t(locale, TextKey::SettingTranslationTargetLang)),
                         )
-                    }),
+                        .child(segmented_control(
+                            theme,
+                            langs
+                                .into_iter()
+                                .enumerate()
+                                .map(move |(i, (lang, lbl))| {
+                                    let active = ts.target_language == lang;
+                                    let ws_c = ws_lang.clone();
+                                    segment_item(
+                                        format!("tlang-{i}"),
+                                        lbl.to_string(),
+                                        active,
+                                        theme,
+                                        move |cx| {
+                                            ws_c.update(cx, |ws, cx| {
+                                                let mut next = ws.settings.clone();
+                                                next.translation.target_language = lang;
+                                                ws.apply_settings(next, false, cx);
+                                            });
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        ))
+                        .into_any_element(),
+                    form_field_row(
+                        theme,
+                        t(locale, TextKey::SettingTranslationEndpoint),
+                        self.endpoint_input.clone(),
+                        None,
+                    ),
+                    form_field_row(
+                        theme,
+                        t(locale, TextKey::SettingTranslationModel),
+                        self.model_input.clone(),
+                        None,
+                    ),
+                    form_field_row(
+                        theme,
+                        t(locale, TextKey::SettingTranslationApiKey),
+                        self.api_key_input.clone(),
+                        has_key.then(|| t(locale, TextKey::SettingTranslationApiKeySaved)),
+                    ),
+                ],
             ))
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
                             .id("btn-save-translation")
                             .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(14.0))
+                            .py(px(7.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.accent)
+                            .hover(|s| s.opacity(0.92))
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_on_accent)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1319,16 +1577,22 @@ impl SettingsWindowView {
                                     cx.notify();
                                 }),
                             )
-                            .child(t(locale, TextKey::ToastSaved)),
+                            .child(t(locale, TextKey::SettingSave)),
                     )
                     .child(
                         div()
                             .id("btn-test-translation")
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .px(px(12.0))
-                            .py(px(6.0))
+                            .py(px(7.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .on_mouse_down(
@@ -1371,6 +1635,7 @@ impl SettingsWindowView {
                                     .detach();
                                 }),
                             )
+                            .child(icon(Icon::Globe, 12.5, theme.text_secondary))
                             .child(t(locale, TextKey::SettingTranslationTestBtn)),
                     ),
             )
@@ -1395,25 +1660,29 @@ impl SettingsWindowView {
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(stat_row(
+            .gap(px(16.0))
+            .child(setting_card(
                 theme,
-                t(locale, TextKey::SettingStorageEntryCount),
-                stats.entry_count.to_string(),
-            ))
-            .child(stat_row(
-                theme,
-                t(locale, TextKey::SettingStorageDbSize),
-                format_bytes(stats.db_bytes),
-            ))
-            .child(stat_row(
-                theme,
-                t(locale, TextKey::SettingStorageAttachSize),
-                format_bytes(stats.attachments_bytes),
+                vec![
+                    stat_card_row(
+                        theme,
+                        t(locale, TextKey::SettingStorageEntryCount),
+                        stats.entry_count.to_string(),
+                    ),
+                    stat_card_row(
+                        theme,
+                        t(locale, TextKey::SettingStorageDbSize),
+                        format_bytes(stats.db_bytes),
+                    ),
+                    stat_card_row(
+                        theme,
+                        t(locale, TextKey::SettingStorageAttachSize),
+                        format_bytes(stats.attachments_bytes),
+                    ),
+                ],
             ))
             .child(
                 div()
-                    .pt(px(8.0))
                     .flex()
                     .flex_wrap()
                     .gap(px(8.0))
@@ -1421,37 +1690,54 @@ impl SettingsWindowView {
                         div()
                             .id("btn-vacuum-cache")
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .px(px(12.0))
-                            .py(px(6.0))
+                            .py(px(7.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    let loc = this.workspace.read(cx).locale;
                                     if let Ok(cleaned) =
                                         this.workspace.read(cx).service.vacuum_and_clean()
                                     {
                                         this.status_banner = Some((
-                                            format!("Cleaned {}", format_bytes(cleaned)),
+                                            format!(
+                                                "{}: {}",
+                                                t(loc, TextKey::SettingStorageCleanCache),
+                                                format_bytes(cleaned)
+                                            ),
                                             false,
                                         ));
                                         cx.notify();
                                     }
                                 }),
                             )
+                            .child(icon(Icon::Refresh, 12.5, theme.text_secondary))
                             .child(t(locale, TextKey::SettingStorageCleanCache)),
                     )
                     .child(
                         div()
                             .id("btn-export-diag")
                             .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(14.0))
+                            .py(px(7.0))
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.accent)
+                            .hover(|s| s.opacity(0.92))
                             .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_on_accent)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1478,6 +1764,7 @@ impl SettingsWindowView {
                                     }
                                 }),
                             )
+                            .child(icon(Icon::HardDrive, 12.5, theme.text_on_accent))
                             .child(t(locale, TextKey::SettingStorageExportDiag)),
                     ),
             )
@@ -1508,35 +1795,58 @@ impl Render for SettingsWindowView {
             .flex()
             .bg(theme.panel_bg)
             .text_color(theme.text_primary)
+            .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
-            // Left vertical nav rail (same canvas tone + hairline divider per interface-design)
+            // Linear / macOS-grade left navigation sidebar with crisp SVG icons
             .child(
                 div()
-                    .w(px(176.0))
+                    .w(px(204.0))
                     .flex_shrink_0()
                     .h_full()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .p(px(12.0))
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .bg(theme.sidebar_bg)
                     .border_r_1()
                     .border_color(theme.divider)
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
                             .px(px(8.0))
-                            .pb(px(10.0))
-                            .text_size(px(14.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(t(locale, TextKey::SettingsTitle)),
+                            .pb(px(14.0))
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(Icon::Clipboard, 13.5, theme.text_on_accent)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .truncate()
+                                    .child(t(locale, TextKey::AppName)),
+                            ),
                     )
                     .children(SettingsTab::ALL.into_iter().map(|tab| {
                         let active = self.active_tab == tab;
                         div()
                             .id(gpui::SharedString::from(format!("stab-{tab:?}")))
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
                             .px(px(10.0))
-                            .py(px(7.0))
+                            .py(px(7.5))
                             .rounded(px(RADIUS_ROW))
                             .bg(if active {
                                 theme.row_selected_bg
@@ -1551,7 +1861,7 @@ impl Render for SettingsWindowView {
                                 gpui::FontWeight::NORMAL
                             })
                             .text_color(if active {
-                                theme.accent
+                                theme.text_primary
                             } else {
                                 theme.text_secondary
                             })
@@ -1564,40 +1874,84 @@ impl Render for SettingsWindowView {
                                     cx.notify();
                                 }),
                             )
-                            .child(t(locale, tab.title_key()))
+                            .child(icon(
+                                tab.icon(),
+                                14.5,
+                                if active {
+                                    theme.accent
+                                } else {
+                                    theme.text_tertiary
+                                },
+                            ))
+                            .child(div().truncate().child(t(locale, tab.title_key())))
                     })),
             )
-            // Right content workspace
+            // Right content workspace with generous spatial rhythm
             .child(
                 div()
                     .id("settings-content-scroll")
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .p(px(20.0))
+                    .gap(px(18.0))
+                    .p(px(24.0))
                     .child(
                         div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(t(locale, self.active_tab.title_key())),
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(icon(self.active_tab.icon(), 18.0, theme.accent))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(t(locale, self.active_tab.title_key())),
+                            ),
                     )
                     .when_some(banner, |el, (msg, is_err)| {
                         el.child(
                             div()
-                                .p(px(10.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(12.0))
+                                .py(px(9.0))
                                 .rounded(px(RADIUS_ROW))
                                 .bg(if is_err {
                                     theme.danger_soft
                                 } else {
                                     theme.success_soft
                                 })
-                                .text_size(px(12.0))
-                                .text_color(if is_err { theme.danger } else { theme.success })
-                                .child(msg),
+                                .border_1()
+                                .border_color(if is_err {
+                                    theme.danger.opacity(0.25)
+                                } else {
+                                    theme.success.opacity(0.25)
+                                })
+                                .child(icon(
+                                    if is_err {
+                                        Icon::AlertTriangle
+                                    } else {
+                                        Icon::Check
+                                    },
+                                    13.5,
+                                    if is_err { theme.danger } else { theme.success },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .text_color(if is_err {
+                                            theme.danger
+                                        } else {
+                                            theme.success
+                                        })
+                                        .child(msg),
+                                ),
                         )
                     })
                     .child(content),
@@ -1605,23 +1959,112 @@ impl Render for SettingsWindowView {
     }
 }
 
-fn setting_group(theme: ThemeTokens, label: &'static str, body: impl IntoElement) -> AnyElement {
+fn section_label(theme: ThemeTokens, label: &'static str) -> AnyElement {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_secondary)
-                .child(label),
-        )
-        .child(body)
+        .px(px(2.0))
+        .text_size(px(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .child(label)
         .into_any_element()
 }
 
-fn pill_button(
+/// Grouped setting card with crisp 1px internal dividers between rows (never nested).
+fn setting_card(theme: ThemeTokens, rows: Vec<AnyElement>) -> AnyElement {
+    let mut container = div()
+        .rounded(px(RADIUS_CARD))
+        .bg(theme.card_bg)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_col()
+        .overflow_hidden();
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            container = container.child(div().h(px(1.0)).w_full().bg(theme.divider));
+        }
+        container = container.child(row);
+    }
+    container.into_any_element()
+}
+
+fn card_control_row(
+    theme: ThemeTokens,
+    label: &'static str,
+    control: impl IntoElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(label),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+fn segmented_control(theme: ThemeTokens, items: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(px(8.0))
+        .bg(theme.input_bg)
+        .border_1()
+        .border_color(theme.divider)
+        .children(items)
+        .into_any_element()
+}
+
+fn segment_item(
+    id: String,
+    label: String,
+    active: bool,
+    theme: ThemeTokens,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(gpui::SharedString::from(id))
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            theme.panel_bg
+        } else {
+            gpui::transparent_black()
+        })
+        .when(active, |el| el.shadow(theme.control_lift_shadow()))
+        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+        .text_size(px(12.0))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if active {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
+        .child(label)
+        .into_any_element()
+}
+
+fn radio_card_row(
     id: String,
     label: &'static str,
     active: bool,
@@ -1631,24 +2074,53 @@ fn pill_button(
     div()
         .id(gpui::SharedString::from(id))
         .cursor_pointer()
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(RADIUS_ROW))
-        .bg(if active { theme.accent } else { theme.input_bg })
-        .border_1()
-        .border_color(if active { theme.accent } else { theme.border })
-        .text_size(px(12.0))
-        .text_color(if active {
-            theme.text_on_accent
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .bg(if active {
+            theme.row_selected_bg.opacity(0.55)
         } else {
-            theme.text_primary
+            gpui::transparent_black()
         })
+        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
-        .child(label)
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(theme.text_primary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(18.0))
+                .rounded_full()
+                .bg(if active {
+                    theme.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.border })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(active, |el| {
+                    el.child(icon(Icon::Check, 11.0, theme.text_on_accent))
+                }),
+        )
         .into_any_element()
 }
 
-fn toggle_row(
+fn toggle_card_row(
     id: &'static str,
     label: &'static str,
     description: Option<&'static str>,
@@ -1662,30 +2134,30 @@ fn toggle_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .p(px(10.0))
-        .rounded(px(RADIUS_ROW))
-        .bg(theme.input_bg)
-        .border_1()
-        .border_color(theme.divider)
+        .gap(px(14.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .hover(|s| s.bg(theme.row_hover_bg))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| on_toggle(cx))
         .child(
             div()
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(3.0))
                 .child(
                     div()
                         .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .child(label),
                 )
                 .when_some(description, |el, desc| {
                     el.child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(theme.text_tertiary)
                             .child(desc),
                     )
                 }),
@@ -1693,8 +2165,8 @@ fn toggle_row(
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(36.0))
-                .h(px(20.0))
+                .w(px(38.0))
+                .h(px(22.0))
                 .rounded_full()
                 .p(px(2.0))
                 .flex()
@@ -1704,22 +2176,61 @@ fn toggle_row(
                 .bg(if checked {
                     theme.accent
                 } else {
-                    theme.text_muted
+                    theme.toggle_track_off
                 })
-                .child(div().size(px(16.0)).rounded_full().bg(gpui::white())),
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded_full()
+                        .bg(gpui::white())
+                        .shadow(theme.control_lift_shadow()),
+                ),
         )
         .into_any_element()
 }
 
-fn stat_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyElement {
+fn form_field_row(
+    theme: ThemeTokens,
+    label: &'static str,
+    input: Entity<TextInput>,
+    success_hint: Option<&'static str>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(label),
+        )
+        .child(input)
+        .when_some(success_hint, |el, hint| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.success)
+                    .child(icon(Icon::Check, 11.5, theme.success))
+                    .child(hint),
+            )
+        })
+        .into_any_element()
+}
+
+fn stat_card_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyElement {
     div()
         .flex()
         .items_center()
         .justify_between()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(RADIUS_ROW))
-        .bg(theme.input_bg)
+        .px(px(14.0))
+        .py(px(11.0))
         .child(
             div()
                 .text_size(px(13.0))

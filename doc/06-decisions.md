@@ -15,6 +15,7 @@
 | **D09** | 2026-12-17 | 预览气泡采用双独立无边框窗口联动，多屏截图采用每屏独立全屏蒙层 | 需显式管理双窗焦点归属与多窗生命周期；M0 `P08` 与 M7 `G02` 实测验证 | 
 | **D10** | 2026-12-17 | 采用编译期打包的静态多语言资源（首版 `zh-CN` / `en-US`，默认跟随系统，回退 `en-US`），支持运行时实时切换无需重启 | 新增文本须同步维护所有语言字典并接受 CI 键完整性检查；验证托盘、面板与设置同步刷新 | 
 | **D11** | 2026-12-17 | UI 直接基于官方 `gpui = "0.3.0"` + `gpui_platform = "0.3.0"` 自研精简组件（含 `EntityInputHandler` 原生 IME 文本框、单源 `ThemeTokens`、虚拟列表与双窗联动），不引入 `gpui-component`（依赖 `gpui-pre` 分支且附带大量编辑器/语法树重型依赖） | 自行维护紧凑面板/设置表单组件，换取零 GPUI 版本分叉、低空闲内存与小包体；通过双端 CI 与全量单元测试验证 | 
+| **D12** | 2026-12-17 | 实机首测六项根因治理与交付升级：（1）`QuitMode::Explicit` 阻止 Windows/Linux 关窗自动退出；（2）`window.activate_window()` 破除 Windows 前台锁 + `DismissPanel` 动作与 `on_key_down` 双通道 IME 安全 `Esc` 关闭；（3）Windows PerMonitorV2 `GetDpiForMonitor` 逻辑坐标换算 + `WindowOptions::display_id` + UIA（50ms 超时）与严格非零 `GetGUIThreadInfo` 光标定位 + `SetWindowPos` 精确落点 + Win11 `DWMWCP_ROUND` 原生圆角；（4）38 枚内嵌矢量 SVG 图标（`SniparkAssets`）与高阶桌面视觉重构；（5）以 `ureq 3.6`（系统原生 Schannel/Security.framework TLS）替代 `reqwest/rustls/aws-lc-rs` 并启用 `opt-level="z"` + fat LTO + `panic="abort"` + 裁剪特性，Linux Release 体积下降 36.42%（18.84 MB → 11.98 MB）；（6）新增多分辨率 `assets/Snipark.ico`、`build.rs` 嵌入图标/版本元数据与双语 Inno Setup 安装程序 `Snipark-0.1.0-x86_64-Setup.exe`（仅上传 Actions Artifact，不发布 Release），删除旧 `scripts/gen_macos_icon.py` | 代价：引入 `ureq` + 系统原生 TLS 替代 `reqwest`，Release 构建因 fat LTO 略增编译耗时；验证：Linux 全量 `fmt`/`clippy`/`test`（28/28）与跨目标检查通过，Windows/macOS 由 GitHub Actions 原生构建打包，真机实测待用户验证 | 
 
 ### 每次变更复制此模板
 

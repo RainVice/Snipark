@@ -10,9 +10,11 @@ use snipark_application::TranslationViewState;
 use snipark_domain::{ContentKind, Entry, ResolvedLocale, SourceConfidence};
 use snipark_i18n::{TextKey, t, t_args};
 
-use crate::theme::{RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens};
+use crate::icons::{Icon, icon};
+use crate::theme::{RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
-    WorkspaceModel, close_panel_and_preview, open_settings_window, schedule_dual_window_blur_check,
+    DismissPanel, WorkspaceModel, close_panel_and_preview, open_settings_window,
+    schedule_dual_window_blur_check,
 };
 
 const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
@@ -36,11 +38,15 @@ impl PreviewBubbleView {
         let ws_obs = cx.observe(&workspace, |_, _, cx| cx.notify());
 
         let ws_act = workspace.clone();
+        let fh_act = focus_handle.clone();
         let act_obs = cx.observe_window_activation(window, move |_, window, cx| {
             let active = window.is_window_active();
             ws_act.update(cx, |ws, _| {
                 ws.preview_active = active;
             });
+            if active && window.focused(cx).is_none() {
+                window.focus(&fh_act, cx);
+            }
             if !active {
                 schedule_dual_window_blur_check(ws_act.clone(), cx);
             }
@@ -55,11 +61,33 @@ impl PreviewBubbleView {
             true
         });
 
+        window.focus(&focus_handle, cx);
+
         Self {
             workspace,
             focus_handle,
             _subscriptions: vec![ws_obs, act_obs],
         }
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| {
+            if !matches!(ws.translation.state(), TranslationViewState::Idle) {
+                ws.translation.return_to_original();
+                cx.notify();
+            } else {
+                close_panel_and_preview(ws, cx);
+            }
+        });
+    }
+
+    fn on_dismiss_action(
+        &mut self,
+        _: &DismissPanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss(cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -72,14 +100,8 @@ impl PreviewBubbleView {
 
         match ks.key.as_str() {
             "escape" => {
-                self.workspace.update(cx, |ws, cx| {
-                    if !matches!(ws.translation.state(), TranslationViewState::Idle) {
-                        ws.translation.return_to_original();
-                        cx.notify();
-                    } else {
-                        close_panel_and_preview(ws, cx);
-                    }
-                });
+                self.dismiss(cx);
+                cx.stop_propagation();
             }
             "enter" => {
                 let plain = ks.modifiers.shift;
@@ -87,16 +109,19 @@ impl PreviewBubbleView {
                 self.workspace.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(plain, true, keep, cx);
                 });
+                cx.stop_propagation();
             }
             "t" if primary => {
                 self.workspace.update(cx, |ws, cx| {
                     ws.trigger_translation(false, cx);
                 });
+                cx.stop_propagation();
             }
             "c" if primary => {
                 self.workspace.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(false, false, true, cx);
                 });
+                cx.stop_propagation();
             }
             _ => {}
         }
@@ -133,29 +158,49 @@ impl Render for PreviewBubbleView {
         };
         let theme = ThemeTokens::resolve(theme_mode, window.appearance());
 
-        div()
-            .id("snipark-preview-bubble")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .flex()
-            .flex_col()
-            .rounded(px(RADIUS_PANEL))
-            .bg(theme.elevated_bg)
-            .border_1()
-            .border_color(theme.border)
-            .text_color(theme.text_primary)
-            .overflow_hidden()
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(render_preview_body(
-                self.workspace.clone(),
-                theme,
-                locale,
-                hide_preview,
-                selected,
-                translation_state,
-                force_load_id,
-                data_dir,
-            ))
+        // Outer full-bleed fill prevents opaque corner artifacts under Win11 DWMWCP_ROUND / macOS clip
+        div().size_full().bg(theme.elevated_bg).child(
+            div()
+                .id("snipark-preview-bubble")
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .flex()
+                .flex_col()
+                .rounded(px(8.0))
+                .bg(theme.elevated_bg)
+                .border_1()
+                .border_color(theme.border)
+                .text_color(theme.text_primary)
+                .overflow_hidden()
+                .on_action(cx.listener(Self::on_dismiss_action))
+                .on_key_down(cx.listener(Self::on_key_down))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                    }),
+                )
+                .child(render_preview_body(
+                    self.workspace.clone(),
+                    theme,
+                    locale,
+                    hide_preview,
+                    selected,
+                    translation_state,
+                    force_load_id,
+                    data_dir,
+                )),
+        )
+    }
+}
+
+pub fn content_kind_icon(kind: ContentKind) -> Icon {
+    match kind {
+        ContentKind::Text => Icon::FileText,
+        ContentKind::Code => Icon::Code,
+        ContentKind::Link => Icon::Link,
+        ContentKind::Image => Icon::Image,
+        ContentKind::File => Icon::File,
     }
 }
 
@@ -176,12 +221,27 @@ pub fn render_preview_body(
         return div()
             .flex_1()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .p(px(16.0))
-            .text_size(px(12.0))
-            .text_color(theme.text_tertiary)
-            .child(t(locale, TextKey::EmptyHistoryTitle))
+            .gap(px(10.0))
+            .p(px(20.0))
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded_full()
+                    .bg(theme.chip_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Clipboard, 16.0, theme.text_tertiary)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme.text_tertiary)
+                    .child(t(locale, TextKey::EmptyHistoryTitle)),
+            )
             .into_any_element();
     };
 
@@ -192,39 +252,73 @@ pub fn render_preview_body(
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
-            .p(px(16.0))
-            .text_size(px(12.0))
-            .text_color(theme.text_secondary)
-            .child(t(locale, TextKey::PreviewHiddenNotice))
+            .gap(px(10.0))
+            .p(px(20.0))
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded_full()
+                    .bg(theme.chip_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Eye, 16.0, theme.text_tertiary)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::PreviewHiddenNotice)),
+            )
             .into_any_element();
     }
 
     let source_occ = entry.latest_occurrence();
-    let app_name = source_occ
-        .and_then(|o| o.app.as_ref().map(|a| a.display_name.clone()))
-        .unwrap_or_else(|| t(locale, TextKey::SourceUnknown).to_string());
+    let (app_key, app_name) = source_occ
+        .and_then(|o| o.app.as_ref())
+        .map(|a| (a.app_key.clone(), a.display_name.clone()))
+        .unwrap_or_else(|| {
+            (
+                "unknown".to_string(),
+                t(locale, TextKey::SourceUnknown).to_string(),
+            )
+        });
     let is_inferred = source_occ.is_some_and(|o| o.confidence == SourceConfidence::Inferred);
+    let (tile_bg, tile_fg, tile_border) = theme.app_tile_style(&app_key, entry.kind);
 
     let ws_copy = workspace.clone();
     let header = div()
+        .h(px(40.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .px(px(12.0))
-        .py(px(8.0))
         .border_b_1()
         .border_color(theme.divider)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .flex_shrink_0()
+                        .size(px(22.0))
+                        .rounded(px(RADIUS_CHIP))
+                        .bg(tile_bg)
+                        .border_1()
+                        .border_color(tile_border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(content_kind_icon(entry.kind), 12.0, tile_fg)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .truncate()
@@ -233,11 +327,13 @@ pub fn render_preview_body(
                 .when(is_inferred, |el| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .px(px(5.0))
-                            .py(px(1.0))
+                            .py(px(1.5))
                             .rounded(px(RADIUS_CHIP))
                             .bg(theme.warning_soft)
                             .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.warning)
                             .child(t(locale, TextKey::SourceInferredTag)),
                     )
@@ -245,12 +341,18 @@ pub fn render_preview_body(
                 .when(entry.is_sensitive, |el| {
                     el.child(
                         div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
                             .px(px(5.0))
-                            .py(px(1.0))
+                            .py(px(1.5))
                             .rounded(px(RADIUS_CHIP))
                             .bg(theme.warning_soft)
                             .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.warning)
+                            .child(icon(Icon::ShieldAlert, 10.0, theme.warning))
                             .child(t(locale, TextKey::BadgeSensitive)),
                     )
                 }),
@@ -259,19 +361,27 @@ pub fn render_preview_body(
             div()
                 .id("preview-copy-btn")
                 .cursor_pointer()
-                .px(px(6.0))
-                .py(px(2.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(px(8.0))
                 .rounded(px(RADIUS_CHIP))
                 .bg(theme.chip_bg)
-                .hover(|s| s.bg(theme.row_hover_bg))
+                .border_1()
+                .border_color(theme.divider)
+                .hover(|s| s.bg(theme.row_hover_bg).border_color(theme.border))
                 .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_secondary)
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     ws_copy.update(cx, |ws, cx| {
                         ws.execute_paste_or_copy(false, false, true, cx);
                     });
                 })
-                .child(t(locale, TextKey::PreviewCopySelection)),
+                .child(icon(Icon::Copy, 11.5, theme.text_secondary))
+                .child(t(locale, TextKey::CmdCopy)),
         );
 
     let main_content: AnyElement = match translation_state {
@@ -282,18 +392,40 @@ pub fn render_preview_body(
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .p(px(12.0))
+                .gap(px(12.0))
+                .p(px(14.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(t(locale, TextKey::PreviewTranslateConsentTitle)),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(26.0))
+                                .rounded(px(RADIUS_ROW))
+                                .bg(theme.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Globe, 14.0, theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(t(locale, TextKey::PreviewTranslateConsentTitle)),
+                        ),
                 )
                 .child(
                     div()
+                        .p(px(10.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.divider)
                         .text_size(px(12.0))
+                        .line_height(px(18.0))
                         .text_color(theme.text_secondary)
                         .child(t_args(
                             locale,
@@ -304,43 +436,33 @@ pub fn render_preview_body(
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(
-                            div()
-                                .id("consent-accept")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.accent)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_on_accent)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ws_ok.update(cx, |ws, cx| {
-                                        ws.accept_translation_consent_and_run(cx);
-                                    });
-                                })
-                                .child(t(locale, TextKey::PreviewTranslateConsentAccept)),
-                        )
-                        .child(
-                            div()
-                                .id("consent-cancel")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.chip_bg)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ws_cancel.update(cx, |ws, cx| {
-                                        ws.translation.return_to_original();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(t(locale, TextKey::PreviewCancel)),
-                        ),
+                        .child(action_button(
+                            "consent-accept",
+                            t(locale, TextKey::PreviewTranslateConsentAccept),
+                            true,
+                            false,
+                            theme,
+                            move |cx| {
+                                ws_ok.update(cx, |ws, cx| {
+                                    ws.accept_translation_consent_and_run(cx);
+                                });
+                            },
+                        ))
+                        .child(action_button(
+                            "consent-cancel",
+                            t(locale, TextKey::PreviewCancel),
+                            false,
+                            false,
+                            theme,
+                            move |cx| {
+                                ws_cancel.update(cx, |ws, cx| {
+                                    ws.translation.return_to_original();
+                                    cx.notify();
+                                });
+                            },
+                        )),
                 )
                 .into_any_element()
         }
@@ -351,65 +473,65 @@ pub fn render_preview_body(
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .p(px(12.0))
+                .gap(px(12.0))
+                .p(px(14.0))
                 .child(
                     div()
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.warning_soft)
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.warning)
-                        .child(t(locale, TextKey::PreviewTranslateSensitiveTitle)),
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.25))
+                        .child(icon(Icon::ShieldAlert, 15.0, theme.warning))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.warning)
+                                .child(t(locale, TextKey::PreviewTranslateSensitiveTitle)),
+                        ),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
+                        .line_height(px(18.0))
                         .text_color(theme.text_secondary)
                         .child(t(locale, TextKey::PreviewTranslateSensitiveBody)),
                 )
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(
-                            div()
-                                .id("sensitive-confirm-send")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.danger)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_on_accent)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ws_send.update(cx, |ws, cx| {
-                                        ws.trigger_translation(true, cx);
-                                    });
-                                })
-                                .child(t(locale, TextKey::PreviewTranslateSensitiveConfirm)),
-                        )
-                        .child(
-                            div()
-                                .id("sensitive-confirm-cancel")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.chip_bg)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ws_cancel.update(cx, |ws, cx| {
-                                        ws.translation.return_to_original();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(t(locale, TextKey::PreviewCancel)),
-                        ),
+                        .child(action_button(
+                            "sensitive-confirm-send",
+                            t(locale, TextKey::PreviewTranslateSensitiveConfirm),
+                            false,
+                            true,
+                            theme,
+                            move |cx| {
+                                ws_send.update(cx, |ws, cx| {
+                                    ws.trigger_translation(true, cx);
+                                });
+                            },
+                        ))
+                        .child(action_button(
+                            "sensitive-confirm-cancel",
+                            t(locale, TextKey::PreviewCancel),
+                            false,
+                            false,
+                            theme,
+                            move |cx| {
+                                ws_cancel.update(cx, |ws, cx| {
+                                    ws.translation.return_to_original();
+                                    cx.notify();
+                                });
+                            },
+                        )),
                 )
                 .into_any_element()
         }
@@ -423,36 +545,42 @@ pub fn render_preview_body(
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(10.0))
-                .p(px(16.0))
+                .gap(px(12.0))
+                .p(px(20.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .text_color(theme.accent)
+                        .size(px(36.0))
+                        .rounded_full()
+                        .bg(theme.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Sparkles, 16.0, theme.accent)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
                         .child(t_args(
                             locale,
                             TextKey::PreviewTranslating,
                             &[("lang", &target_lang_code)],
                         )),
                 )
-                .child(
-                    div()
-                        .id("translate-cancel-btn")
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(RADIUS_ROW))
-                        .bg(theme.chip_bg)
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            ws_cancel.update(cx, |ws, cx| {
-                                ws.translation.return_to_original();
-                                cx.notify();
-                            });
-                        })
-                        .child(t(locale, TextKey::PreviewCancel)),
-                )
+                .child(action_button(
+                    "translate-cancel-btn",
+                    t(locale, TextKey::PreviewCancel),
+                    false,
+                    false,
+                    theme,
+                    move |cx| {
+                        ws_cancel.update(cx, |ws, cx| {
+                            ws.translation.return_to_original();
+                            cx.notify();
+                        });
+                    },
+                ))
                 .into_any_element()
         }
         TranslationViewState::Translated {
@@ -468,17 +596,25 @@ pub fn render_preview_body(
                 .min_h_0()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .px(px(12.0))
-                        .py(px(6.0))
+                        .py(px(7.0))
                         .bg(theme.success_soft)
+                        .border_b_1()
+                        .border_color(theme.success.opacity(0.20))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.success)
+                                .child(icon(Icon::Sparkles, 12.0, theme.success))
                                 .child(t_args(
                                     locale,
                                     TextKey::PreviewTranslatedTab,
@@ -488,16 +624,18 @@ pub fn render_preview_body(
                         .child(
                             div()
                                 .flex()
+                                .items_center()
                                 .gap(px(6.0))
                                 .child(
                                     div()
                                         .id("btn-paste-translated")
                                         .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
                                         .rounded(px(RADIUS_CHIP))
                                         .bg(theme.accent)
                                         .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_on_accent)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             ws_paste.update(cx, |ws, cx| {
@@ -510,10 +648,16 @@ pub fn render_preview_body(
                                     div()
                                         .id("btn-back-original")
                                         .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
                                         .rounded(px(RADIUS_CHIP))
-                                        .bg(theme.chip_bg)
+                                        .bg(theme.panel_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .hover(|s| s.bg(theme.row_hover_bg))
                                         .text_size(px(11.0))
                                         .text_color(theme.text_secondary)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -522,6 +666,7 @@ pub fn render_preview_body(
                                                 cx.notify();
                                             });
                                         })
+                                        .child(icon(Icon::ArrowLeft, 10.5, theme.text_secondary))
                                         .child(t(locale, TextKey::PreviewOriginalTab)),
                                 ),
                         ),
@@ -531,9 +676,9 @@ pub fn render_preview_body(
                         .id("translated-scroll")
                         .flex_1()
                         .overflow_y_scroll()
-                        .p(px(12.0))
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
+                        .p(px(14.0))
+                        .text_size(px(13.5))
+                        .line_height(px(21.0))
                         .text_color(theme.text_primary)
                         .child(text),
                 )
@@ -548,75 +693,74 @@ pub fn render_preview_body(
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
-                .p(px(12.0))
+                .gap(px(12.0))
+                .p(px(14.0))
                 .child(
                     div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
                         .p(px(10.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.danger_soft)
-                        .text_size(px(12.0))
-                        .text_color(theme.danger)
-                        .child(message),
+                        .border_1()
+                        .border_color(theme.danger.opacity(0.25))
+                        .child(div().pt(px(1.5)).child(icon(
+                            Icon::AlertTriangle,
+                            14.0,
+                            theme.danger,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(theme.danger)
+                                .child(message),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .when(needs_cfg, |el| {
-                            el.child(
-                                div()
-                                    .id("btn-open-translate-settings")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .bg(theme.accent)
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_on_accent)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        open_settings_window(ws_cfg.clone(), cx);
-                                    })
-                                    .child(t(locale, TextKey::PreviewTranslateOpenSettings)),
-                            )
+                            el.child(action_button(
+                                "btn-open-translate-settings",
+                                t(locale, TextKey::PreviewTranslateOpenSettings),
+                                true,
+                                false,
+                                theme,
+                                move |cx| open_settings_window(ws_cfg.clone(), cx),
+                            ))
                         })
                         .when(retryable, |el| {
-                            el.child(
-                                div()
-                                    .id("btn-retry-translate")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .bg(theme.accent)
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_on_accent)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        ws_retry.update(cx, |ws, cx| {
-                                            ws.trigger_translation(false, cx);
-                                        });
-                                    })
-                                    .child(t(locale, TextKey::PreviewTranslateRetry)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("btn-err-original")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.chip_bg)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ws_orig.update(cx, |ws, cx| {
-                                        ws.translation.return_to_original();
-                                        cx.notify();
+                            el.child(action_button(
+                                "btn-retry-translate",
+                                t(locale, TextKey::PreviewTranslateRetry),
+                                true,
+                                false,
+                                theme,
+                                move |cx| {
+                                    ws_retry.update(cx, |ws, cx| {
+                                        ws.trigger_translation(false, cx);
                                     });
-                                })
-                                .child(t(locale, TextKey::PreviewOriginalTab)),
-                        ),
+                                },
+                            ))
+                        })
+                        .child(action_button(
+                            "btn-err-original",
+                            t(locale, TextKey::PreviewOriginalTab),
+                            false,
+                            false,
+                            theme,
+                            move |cx| {
+                                ws_orig.update(cx, |ws, cx| {
+                                    ws.translation.return_to_original();
+                                    cx.notify();
+                                });
+                            },
+                        )),
                 )
                 .into_any_element()
         }
@@ -632,17 +776,23 @@ pub fn render_preview_body(
 
     let footer_meta = format_entry_meta(&entry, locale);
     let footer = div()
+        .h(px(30.0))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.0))
         .px(px(12.0))
-        .py(px(6.0))
         .border_t_1()
         .border_color(theme.divider)
         .text_size(px(11.0))
         .text_color(theme.text_tertiary)
-        .child(footer_meta)
-        .child(format_relative_time(entry.last_copied_at, locale));
+        .child(div().truncate().child(footer_meta))
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(format_relative_time(entry.last_copied_at, locale)),
+        );
 
     div()
         .flex_1()
@@ -652,6 +802,45 @@ pub fn render_preview_body(
         .child(header)
         .child(main_content)
         .child(footer)
+        .into_any_element()
+}
+
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    danger: bool,
+    theme: ThemeTokens,
+    on_click: impl Fn(&mut gpui::App) + 'static,
+) -> AnyElement {
+    let (bg, fg, border) = if danger {
+        (theme.danger, theme.text_on_accent, theme.danger)
+    } else if primary {
+        (theme.accent, theme.text_on_accent, theme.accent)
+    } else {
+        (theme.chip_bg, theme.text_secondary, theme.border)
+    };
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(RADIUS_ROW))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(|s| {
+            if primary || danger {
+                s.opacity(0.92)
+            } else {
+                s.bg(theme.row_hover_bg)
+            }
+        })
+        .text_size(px(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
+        .child(label)
         .into_any_element()
 }
 
@@ -677,8 +866,18 @@ fn render_original_entry_content(
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(10.0))
-                        .p(px(16.0))
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .rounded_full()
+                                .bg(theme.chip_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Image, 16.0, theme.text_secondary)),
+                        )
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -689,24 +888,19 @@ fn render_original_entry_content(
                                     &[("size", &size_label)],
                                 )),
                         )
-                        .child(
-                            div()
-                                .id("btn-force-load-img")
-                                .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(theme.accent)
-                                .text_size(px(12.0))
-                                .text_color(theme.text_on_accent)
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    workspace.update(cx, |ws, cx| {
-                                        ws.force_load_large_image_id = Some(id.clone());
-                                        cx.notify();
-                                    });
-                                })
-                                .child(t(locale, TextKey::PreviewImageLoadAnyway)),
-                        )
+                        .child(action_button(
+                            "btn-force-load-img",
+                            t(locale, TextKey::PreviewImageLoadAnyway),
+                            true,
+                            false,
+                            theme,
+                            move |cx| {
+                                workspace.update(cx, |ws, cx| {
+                                    ws.force_load_large_image_id = Some(id.clone());
+                                    cx.notify();
+                                });
+                            },
+                        ))
                         .into_any_element();
                 }
 
@@ -719,11 +913,20 @@ fn render_original_entry_content(
                     .p(px(12.0))
                     .overflow_hidden()
                     .child(
-                        img(full_path)
-                            .max_w_full()
-                            .max_h(px(240.0))
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(px(RADIUS_ROW)),
+                        div()
+                            .p(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.image_outline)
+                            .overflow_hidden()
+                            .child(
+                                img(full_path)
+                                    .max_w_full()
+                                    .max_h(px(236.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(5.0)),
+                            ),
                     )
                     .into_any_element();
             }
@@ -737,7 +940,7 @@ fn render_original_entry_content(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .p(px(12.0))
                 .children(files.iter().map(|f| {
                     let exists = Path::new(&f.path).exists();
@@ -750,8 +953,8 @@ fn render_original_entry_content(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
-                        .p(px(8.0))
+                        .gap(px(4.0))
+                        .p(px(10.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.input_bg)
                         .border_1()
@@ -761,24 +964,41 @@ fn render_original_entry_content(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .truncate()
-                                        .child(f.name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .child(icon(Icon::File, 13.0, theme.text_secondary))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(f.name.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(status_color)
-                                        .child(status),
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(div().size(px(5.0)).rounded_full().bg(status_color))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(status_color)
+                                                .child(status),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
+                                .font_family("monospace")
                                 .text_size(px(11.0))
                                 .text_color(theme.text_tertiary)
                                 .child(f.path.clone()),
@@ -786,24 +1006,58 @@ fn render_original_entry_content(
                 }))
                 .into_any_element()
         }
-        ContentKind::Code | ContentKind::Link => {
+        ContentKind::Code => {
             let raw = entry.plain_text().unwrap_or(&entry.summary).to_string();
             let clipped: String = raw.chars().take(12_000).collect();
             div()
-                .id("preview-code-scroll")
                 .flex_1()
-                .overflow_y_scroll()
+                .min_h_0()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("preview-code-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(12.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.code_bg)
+                        .border_1()
+                        .border_color(theme.divider)
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .line_height(px(19.0))
+                        .text_color(theme.text_primary)
+                        .child(clipped),
+                )
+                .into_any_element()
+        }
+        ContentKind::Link => {
+            let raw = entry.plain_text().unwrap_or(&entry.summary).to_string();
+            let clipped: String = raw.chars().take(12_000).collect();
+            div()
+                .flex_1()
+                .min_h_0()
                 .p(px(12.0))
-                .bg(theme.input_bg)
-                .font_family("monospace")
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(if entry.kind == ContentKind::Link {
-                    theme.accent
-                } else {
-                    theme.text_primary
-                })
-                .child(clipped)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("preview-link-scroll")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(12.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.code_bg)
+                        .border_1()
+                        .border_color(theme.divider)
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .line_height(px(19.0))
+                        .text_color(theme.accent)
+                        .child(clipped),
+                )
                 .into_any_element()
         }
         ContentKind::Text => {
@@ -813,9 +1067,9 @@ fn render_original_entry_content(
                 .id("preview-text-scroll")
                 .flex_1()
                 .overflow_y_scroll()
-                .p(px(12.0))
-                .text_size(px(13.0))
-                .line_height(px(20.0))
+                .p(px(14.0))
+                .text_size(px(13.5))
+                .line_height(px(21.0))
                 .text_color(theme.text_primary)
                 .child(clipped)
                 .into_any_element()

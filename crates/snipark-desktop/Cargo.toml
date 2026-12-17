@@ -10,18 +10,17 @@ path = "src/main.rs"
 
 [dependencies]
 snipark-application.workspace = true
-snipark-domain.workspace = true
-snipark-i18n.workspace = true
 snipark-platform.workspace = true
 snipark-storage.workspace = true
-snipark-translation.workspace = true
 snipark-ui.workspace = true
-directories.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [lints]
 workspace = true

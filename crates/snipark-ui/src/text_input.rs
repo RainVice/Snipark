@@ -13,6 +13,7 @@ use crate::theme::{RADIUS_ROW, ThemeTokens};
 
 type ChangeCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 type SubmitCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
+type EscapeCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
 /// Native GPUI single-line text input with full CJK IME composition (`EntityInputHandler`),
 /// caret editing, selection, password masking, and zero double-typing.
@@ -21,6 +22,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     masked: bool,
+    frameless: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -29,6 +31,7 @@ pub struct TextInput {
     is_selecting: bool,
     on_change: Option<ChangeCallback>,
     on_submit: Option<SubmitCallback>,
+    on_escape: Option<EscapeCallback>,
     theme_mode: snipark_domain::ThemeMode,
 }
 
@@ -44,6 +47,7 @@ impl TextInput {
             content: "".into(),
             placeholder: placeholder.into(),
             masked,
+            frameless: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -52,8 +56,13 @@ impl TextInput {
             is_selecting: false,
             on_change: None,
             on_submit: None,
+            on_escape: None,
             theme_mode,
         }
+    }
+
+    pub fn set_frameless(&mut self, frameless: bool) {
+        self.frameless = frameless;
     }
 
     pub fn set_on_change(&mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) {
@@ -62,6 +71,10 @@ impl TextInput {
 
     pub fn set_on_submit(&mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) {
         self.on_submit = Some(Box::new(cb));
+    }
+
+    pub fn set_on_escape(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_escape = Some(Box::new(cb));
     }
 
     pub fn set_placeholder(
@@ -214,7 +227,7 @@ impl TextInput {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // When IME candidate composition is active, let the OS IME consume navigation/commit keys (Q06).
+        // When IME candidate composition is active, let the OS IME consume navigation/commit/Esc keys (Q06).
         if self.is_composing_ime() {
             return;
         }
@@ -226,6 +239,12 @@ impl TextInput {
         };
 
         match ks.key.as_str() {
+            "escape" => {
+                if let Some(cb) = &self.on_escape {
+                    cb(window, cx);
+                    cx.stop_propagation();
+                }
+            }
             "backspace" => {
                 if self.selected_range.is_empty() {
                     let prev = self.previous_boundary(self.cursor_offset());
@@ -728,21 +747,14 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
         let focused = self.focus_handle.is_focused(window);
-        let border_color = if focused { theme.accent } else { theme.border };
 
-        div()
+        let base = div()
             .id("snipark-text-input")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .flex()
             .items_center()
             .w_full()
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(RADIUS_ROW))
-            .bg(theme.input_bg)
-            .border(if focused { px(2.0) } else { px(1.0) })
-            .border_color(border_color)
             .text_size(px(13.0))
             .line_height(px(18.0))
             .overflow_hidden()
@@ -756,6 +768,18 @@ impl Render for TextInput {
                 selection_bg: theme.row_selected_bg,
                 placeholder_color: theme.text_muted,
                 text_color: theme.text_primary,
-            })
+            });
+
+        if self.frameless {
+            base.h_full()
+        } else {
+            base.h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(RADIUS_ROW))
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(if focused { theme.accent } else { theme.border })
+                .when(focused, |el| el.shadow(theme.focus_shadow()))
+        }
     }
 }

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use url::Url;
 use uuid::Uuid;
 
@@ -106,7 +107,7 @@ struct ChatChoiceMessage {
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleTranslator {
-    client: Client,
+    agent: Agent,
 }
 
 impl Default for OpenAiCompatibleTranslator {
@@ -117,11 +118,17 @@ impl Default for OpenAiCompatibleTranslator {
 
 impl OpenAiCompatibleTranslator {
     pub fn new() -> Self {
-        let client = Client::builder()
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        let agent = Agent::config_builder()
+            .tls_config(tls)
             .user_agent("Snipark/0.1")
+            .http_status_as_error(false)
             .build()
-            .unwrap_or_else(|_| Client::new());
-        Self { client }
+            .new_agent();
+        Self { agent }
     }
 
     pub fn resolve_chat_url(raw_endpoint: &str) -> Result<Url, TranslationError> {
@@ -211,81 +218,94 @@ impl OpenAiCompatibleTranslator {
         req: &TranslationRequest,
     ) -> Result<TranslationResponse, TranslationError> {
         let url = Self::resolve_chat_url(&settings.endpoint_url)?;
+        let url_str = url.to_string();
         let system_prompt = format!(
             "You are a precise translator. Translate the user text into {}. Preserve line breaks and code formatting. Return ONLY the translated plain text with no commentary.",
             req.target_lang_name
         );
-
-        let body = ChatCompletionRequest {
-            model: if settings.model.trim().is_empty() {
-                "gpt-4o-mini"
-            } else {
-                settings.model.trim()
-            },
-            temperature: 0.1,
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: &system_prompt,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &req.text,
-                },
-            ],
+        let model = if settings.model.trim().is_empty() {
+            "gpt-4o-mini".to_string()
+        } else {
+            settings.model.trim().to_string()
         };
-
+        let user_text = req.text.clone();
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        let mut builder = self.client.post(url).timeout(timeout).json(&body);
-        if let Some(key) = api_key
-            && !key.trim().is_empty()
-        {
-            builder = builder.bearer_auth(key.trim());
-        }
+        let bearer_key = api_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned);
+        let request_id = req.request_id.clone();
+        let target_lang_code = req.target_lang_code.clone();
+        let agent = self.agent.clone();
 
-        let resp = builder.send().await.map_err(|err| {
-            if err.is_timeout() {
-                TranslationError::Timeout
-            } else {
-                TranslationError::Network(err.to_string())
+        tokio::task::spawn_blocking(move || {
+            let body = ChatCompletionRequest {
+                model: &model,
+                temperature: 0.1,
+                messages: vec![
+                    ChatMessage {
+                        role: "system",
+                        content: &system_prompt,
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: &user_text,
+                    },
+                ],
+            };
+
+            let mut builder = agent
+                .post(url_str.as_str())
+                .config()
+                .timeout_global(Some(timeout))
+                .build();
+            if let Some(key) = bearer_key {
+                builder = builder.header("Authorization", format!("Bearer {key}"));
             }
-        })?;
 
-        let status = resp.status().as_u16();
-        if status == 401 || status == 403 {
-            return Err(TranslationError::AuthFailed);
-        }
-        if status == 429 {
-            return Err(TranslationError::RateLimited);
-        }
-        if !resp.status().is_success() {
-            let raw = resp.text().await.unwrap_or_default();
-            let truncated: String = raw.chars().take(200).collect();
-            return Err(TranslationError::ProviderError {
-                status,
-                detail: truncated,
-            });
-        }
+            let mut resp = builder.send_json(&body).map_err(|err| match err {
+                ureq::Error::Timeout(_) => TranslationError::Timeout,
+                other => TranslationError::Network(other.to_string()),
+            })?;
 
-        let parsed: ChatCompletionResponse = resp
-            .json()
-            .await
-            .map_err(|e| TranslationError::Network(e.to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401 || status == 403 {
+                return Err(TranslationError::AuthFailed);
+            }
+            if status == 429 {
+                return Err(TranslationError::RateLimited);
+            }
+            if !resp.status().is_success() {
+                let raw = resp.body_mut().read_to_string().unwrap_or_default();
+                let truncated: String = raw.chars().take(200).collect();
+                return Err(TranslationError::ProviderError {
+                    status,
+                    detail: truncated,
+                });
+            }
 
-        let content = parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or(TranslationError::EmptyResponse)?;
+            let parsed: ChatCompletionResponse = resp
+                .body_mut()
+                .read_json()
+                .map_err(|e| TranslationError::Network(e.to_string()))?;
 
-        Ok(TranslationResponse {
-            request_id: req.request_id.clone(),
-            translated_text: content,
-            target_lang_code: req.target_lang_code.clone(),
+            let content = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.content)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or(TranslationError::EmptyResponse)?;
+
+            Ok(TranslationResponse {
+                request_id,
+                translated_text: content,
+                target_lang_code,
+            })
         })
+        .await
+        .map_err(|e| TranslationError::Network(e.to_string()))?
     }
 }
 
@@ -374,5 +394,56 @@ mod tests {
         assert_eq!(res.translated_text, "你好，Snipark");
         assert_eq!(res.request_id, req.request_id);
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn maps_http_error_statuses_correctly() {
+        async fn serve_status(status_line: &'static str, body: &'static str) -> TranslationError {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+
+            let translator = OpenAiCompatibleTranslator::new();
+            let settings = TranslationSettings {
+                enabled: true,
+                offline_only: false,
+                endpoint_url: format!("http://{addr}/v1"),
+                consent_accepted: true,
+                ..Default::default()
+            };
+            let req =
+                TranslationRequest::new("hello", &settings, ResolvedLocale::EnUs, false, false);
+            let err = translator
+                .translate(&settings, Some("sk-local"), &req)
+                .await
+                .unwrap_err();
+            let _ = server.await;
+            err
+        }
+
+        assert_eq!(
+            serve_status("401 Unauthorized", "bad key").await,
+            TranslationError::AuthFailed
+        );
+        assert_eq!(
+            serve_status("429 Too Many Requests", "slow down").await,
+            TranslationError::RateLimited
+        );
+        assert_eq!(
+            serve_status("500 Internal Server Error", "upstream boom").await,
+            TranslationError::ProviderError {
+                status: 500,
+                detail: "upstream boom".to_string()
+            }
+        );
     }
 }

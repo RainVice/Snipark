@@ -243,6 +243,7 @@ pub enum TextKey {
     SettingStorageEntryCount,
     SettingStorageCleanCache,
     SettingStorageExportDiag,
+    SettingSave,
     SettingClose,
 }
 
@@ -436,6 +437,7 @@ impl TextKey {
         Self::SettingStorageEntryCount,
         Self::SettingStorageCleanCache,
         Self::SettingStorageExportDiag,
+        Self::SettingSave,
         Self::SettingClose,
     ];
 }
@@ -660,6 +662,7 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingStorageEntryCount => "已存储记录数",
         TextKey::SettingStorageCleanCache => "清理孤儿附件并整理数据库",
         TextKey::SettingStorageExportDiag => "导出诊断报告（不含正文）",
+        TextKey::SettingSave => "保存设置",
         TextKey::SettingClose => "关闭",
     }
 }
@@ -876,6 +879,7 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingStorageEntryCount => "Stored Entries",
         TextKey::SettingStorageCleanCache => "Clean Orphan Attachments & Compact DB",
         TextKey::SettingStorageExportDiag => "Export Diagnostic Report (No Content)",
+        TextKey::SettingSave => "Save Settings",
         TextKey::SettingClose => "Close",
     }
 }
