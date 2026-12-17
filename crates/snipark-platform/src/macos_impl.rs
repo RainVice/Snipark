@@ -6,12 +6,14 @@ use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use chrono::Utc;
-use objc2::MainThreadMarker;
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
-    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG,
-    NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication,
-    NSScreen, NSView, NSWindowCollectionBehavior, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+    NSAutoresizingMaskOptions, NSEvent, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSRunningApplication, NSScreen, NSView, NSWindowCollectionBehavior,
+    NSWorkspace,
 };
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
 use objc2_foundation::{NSData, NSString, NSURL};
@@ -22,8 +24,8 @@ use snipark_application::{
     TargetWindowContext,
 };
 use snipark_domain::{
-    ClipboardSnapshot, DisplayWorkArea, FileRef, Point, Rect, Representation, SourceApp,
-    SourceConfidence, SourceMethod,
+    ClipboardSnapshot, DisplayWorkArea, FileRef, GlassEngine, GlassSettings, Point, Rect,
+    Representation, SourceApp, SourceConfidence, SourceMethod,
 };
 
 use crate::ListenerEvent;
@@ -237,9 +239,95 @@ pub fn configure_accessory_app() {
     }
 }
 
-/// P09: Configures the GPUI NSWindow to float directly over native macOS fullscreen Spaces
-/// without switching Spaces or hiding unexpectedly when interacting with the side bubble.
-pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
+/// Runtime detection of Apple's macOS 26+ native Liquid Glass view (`NSGlassEffectView`).
+pub fn has_native_liquid_glass() -> bool {
+    AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+/// P09: Configures the GPUI NSWindow to float directly over native macOS fullscreen Spaces,
+/// applies smooth rounded corners on the backing layer, and attaches native `NSGlassEffectView`
+/// on macOS 26+ when Liquid Glass is enabled (falling back cleanly to GPUI's `NSVisualEffectView`
+/// on macOS <= 15 with zero Screen Recording permission prompts).
+pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, glass: &GlassSettings) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    let ns_view_ptr = handle.ns_view.as_ptr().cast::<NSView>();
+    if ns_view_ptr.is_null() {
+        return;
+    }
+    let corner_radius: f64 = if is_bubble { 18.0 } else { 22.0 };
+    // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread.
+    unsafe {
+        let ns_view = &*ns_view_ptr;
+        if let Some(window) = ns_view.window() {
+            window.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            window.setLevel(NSPOPUP_MENU_WINDOW_LEVEL);
+            window.setHidesOnDeactivate(false);
+            window.setHasShadow(true);
+
+            if let Some(content_view) = window.contentView() {
+                content_view.setWantsLayer(true);
+                let layer: *mut AnyObject = msg_send![&*content_view, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setCornerRadius: corner_radius];
+                    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+                }
+
+                // Attach or detach real macOS 26+ native NSGlassEffectView behind GPUI's Metal surface.
+                if let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") {
+                    let subviews = content_view.subviews();
+                    let mut existing: *mut AnyObject = std::ptr::null_mut();
+                    for idx in 0..subviews.count() {
+                        let sub = subviews.objectAtIndex(idx);
+                        let sub_ptr: *const AnyObject = (&*sub as *const NSView).cast();
+                        let is_kind: Bool = msg_send![sub_ptr, isKindOfClass: glass_cls];
+                        if is_kind == Bool::YES {
+                            existing = sub_ptr as *mut AnyObject;
+                            break;
+                        }
+                    }
+
+                    if glass.engine == GlassEngine::Solid {
+                        if !existing.is_null() {
+                            let _: () = msg_send![existing, removeFromSuperview];
+                        }
+                    } else {
+                        let style: isize = if glass.core_legibility >= 45 { 0 } else { 1 };
+                        if existing.is_null() {
+                            let frame = content_view.bounds();
+                            let glass_view: *mut AnyObject = msg_send![glass_cls, alloc];
+                            let glass_view: *mut AnyObject =
+                                msg_send![glass_view, initWithFrame: frame];
+                            if !glass_view.is_null() {
+                                let mask = NSAutoresizingMaskOptions::ViewWidthSizable
+                                    | NSAutoresizingMaskOptions::ViewHeightSizable;
+                                let _: () = msg_send![glass_view, setAutoresizingMask: mask];
+                                let _: () = msg_send![glass_view, setCornerRadius: corner_radius];
+                                let _: () = msg_send![glass_view, setStyle: style];
+                                let _: () = msg_send![
+                                    &*content_view,
+                                    addSubview: glass_view,
+                                    positioned: -1isize,
+                                    relativeTo: std::ptr::null_mut::<AnyObject>()
+                                ];
+                                let _: () = msg_send![glass_view, release];
+                            }
+                        } else {
+                            let _: () = msg_send![existing, setCornerRadius: corner_radius];
+                            let _: () = msg_send![existing, setStyle: style];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn force_activate_floating_window(raw: RawWindowHandle) {
     let RawWindowHandle::AppKit(handle) = raw else {
         return;
     };
@@ -250,13 +338,8 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
     // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread.
     let ns_view = unsafe { &*ns_view_ptr };
     if let Some(window) = ns_view.window() {
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
-        window.setLevel(NSPOPUP_MENU_WINDOW_LEVEL);
-        window.setHidesOnDeactivate(false);
-        window.setHasShadow(true);
+        window.orderFrontRegardless();
+        window.makeKeyAndOrderFront(None);
     }
 }
 

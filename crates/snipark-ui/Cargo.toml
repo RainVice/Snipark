@@ -13,6 +13,7 @@ snipark-storage.workspace = true
 snipark-translation.workspace = true
 chrono.workspace = true
 gpui.workspace = true
+image.workspace = true
 unicode-segmentation.workspace = true
 raw-window-handle.workspace = true
 serde_json.workspace = true

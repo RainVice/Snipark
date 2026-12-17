@@ -1,6 +1,8 @@
 pub mod icons;
+pub mod liquid_glass;
 pub mod panel_view;
 pub mod preview_view;
+pub mod rich_text;
 pub mod settings_view;
 pub mod text_input;
 pub mod theme;

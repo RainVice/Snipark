@@ -80,28 +80,89 @@ pub fn display_id_from_work_area(id: &str) -> Option<u64> {
     id.strip_prefix("hmonitor:")?.parse::<u64>().ok()
 }
 
-/// Configures OS-level window chrome for borderless floating overlay behavior:
-/// - macOS: `CanJoinAllSpaces | FullScreenAuxiliary`, popup level, shadow, no hide on deactivate (P09)
-/// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + Windows 11 native DWM rounded corners (`DWMWCP_ROUND`)
-pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool) {
+/// Raw top-down RGBA8 desktop backdrop pixels captured behind a floating window immediately
+/// before it becomes visible, used by the pure-Rust Liquid Glass refraction engine.
+#[derive(Debug, Clone)]
+pub struct BackdropRgba {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Returns `true` when the host OS provides a native real-time Liquid Glass view (macOS 26+ `NSGlassEffectView`).
+pub fn has_native_liquid_glass() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::has_native_liquid_glass()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Captures the live desktop pixels behind `logical_bounds` (in virtual-screen logical DIPs)
+/// on platforms that render optical Liquid Glass in-process (Windows 10/11).
+/// Returns `None` on macOS (uses native `NSGlassEffectView` / `NSVisualEffectView` with zero
+/// Screen Recording permission prompt) and headless Linux.
+pub fn capture_screen_region_rgba(
+    logical_bounds: snipark_domain::Rect,
+    scale_factor: f32,
+) -> Option<BackdropRgba> {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::configure_floating_window(raw, is_bubble);
+        windows_impl::capture_screen_region_rgba(logical_bounds, scale_factor)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (logical_bounds, scale_factor);
+        None
+    }
+}
+
+/// Configures OS-level window chrome for borderless floating overlay behavior:
+/// - macOS: `CanJoinAllSpaces | FullScreenAuxiliary`, popup level, rounded layer, native `NSGlassEffectView` on macOS 26+
+/// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `DWMNCRP_DISABLED` so our transparent DirectComposition
+///   Liquid Glass surface renders crisp anti-aliased corners and soft drop shadow with zero grey DWM frame
+pub fn configure_floating_window(
+    raw: RawWindowHandle,
+    is_bubble: bool,
+    glass: &snipark_domain::GlassSettings,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::configure_floating_window(raw, is_bubble, glass);
     }
     #[cfg(target_os = "macos")]
     {
-        macos_impl::configure_floating_window(raw, is_bubble);
+        macos_impl::configure_floating_window(raw, is_bubble, glass);
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (raw, is_bubble);
+        let _ = (raw, is_bubble, glass);
+    }
+}
+
+/// Reliably surfaces and activates a floating overlay window above active apps (including
+/// dismissing Windows Search / overcoming Win32 foreground lock via `AttachThreadInput`).
+pub fn force_activate_floating_window(raw: RawWindowHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::force_activate_floating_window(raw);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::force_activate_floating_window(raw);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = raw;
     }
 }
 
 /// Applies exact virtual-screen physical positioning to a floating overlay window on Windows
-/// (`SetWindowPos` with `SWP_NOACTIVATE`) so top/left taskbars and mixed-DPI monitors never
-/// shift the window via Win32 `SetWindowPlacement` workspace-coordinate offsets.
-/// On macOS/Linux GPUI positions accurately in logical coordinates directly.
+/// compensating for Win32 non-client `border_offset` (`GetWindowRect - GetClientRect`) so the
+/// client area aligns 1:1 with `logical_bounds` without right-edge clipping or backdrop drift.
 pub fn position_floating_window(
     raw: RawWindowHandle,
     logical_bounds: snipark_domain::Rect,

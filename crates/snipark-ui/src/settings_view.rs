@@ -8,9 +8,9 @@ use gpui::{
 };
 
 use snipark_domain::{
-    CommandId, KeyChord, KeybindingProfile, LanguageSetting, Modifiers, PanelPlacementMode,
-    PreviewDisplayMode, ResolvedLocale, RetentionLimits, ThemeMode, TranslationTargetLanguage,
-    current_platform_tag,
+    CommandId, GlassEngine, GlassSettings, KeyChord, KeybindingProfile, LanguageSetting, Modifiers,
+    PanelPlacementMode, PreviewDisplayMode, ResolvedLocale, RetentionLimits, ThemeMode,
+    TranslationTargetLanguage, current_platform_tag,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_storage::ClearRange;
@@ -321,10 +321,147 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = self.workspace.read(cx).settings.clone();
+        let glass = settings.glass.clamped();
         let ws_lang = self.workspace.clone();
         let ws_theme = self.workspace.clone();
+        let ws_glass_engine = self.workspace.clone();
+        let ws_glass_refract = self.workspace.clone();
+        let ws_glass_bevel = self.workspace.clone();
+        let ws_glass_core = self.workspace.clone();
+        let ws_glass_disp = self.workspace.clone();
+        let ws_glass_reset = self.workspace.clone();
         let ws_login = self.workspace.clone();
         let ws_cat = self.workspace.clone();
+
+        let mut glass_rows = vec![card_control_row(
+            theme,
+            t(locale, TextKey::SettingGlassEngine),
+            segmented_control(
+                theme,
+                [
+                    (GlassEngine::LiquidGl, TextKey::SettingGlassEngineLiquidGl),
+                    (GlassEngine::AppleMeniscus, TextKey::SettingGlassEngineApple),
+                    (GlassEngine::Solid, TextKey::SettingGlassEngineSolid),
+                ]
+                .into_iter()
+                .map(move |(val, key)| {
+                    let active = glass.engine == val;
+                    let ws_c = ws_glass_engine.clone();
+                    segment_item(
+                        format!("glass-engine-{val:?}"),
+                        t(locale, key).to_string(),
+                        active,
+                        theme,
+                        move |cx| {
+                            ws_c.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.glass.engine = val;
+                                ws.apply_settings(next, false, cx);
+                            });
+                        },
+                    )
+                })
+                .collect(),
+            ),
+        )];
+
+        if glass.engine != GlassEngine::Solid {
+            glass_rows.push(glass_param_row(
+                "glass-refraction",
+                t(locale, TextKey::SettingGlassRefraction),
+                glass.refraction,
+                0,
+                100,
+                5,
+                theme,
+                move |val, cx| {
+                    ws_glass_refract.update(cx, |ws, cx| {
+                        let mut next = ws.settings.clone();
+                        next.glass.refraction = val;
+                        ws.apply_settings(next, false, cx);
+                    });
+                },
+            ));
+            glass_rows.push(glass_param_row(
+                "glass-bevel",
+                t(locale, TextKey::SettingGlassBevelWidth),
+                glass.bevel_width,
+                8,
+                42,
+                2,
+                theme,
+                move |val, cx| {
+                    ws_glass_bevel.update(cx, |ws, cx| {
+                        let mut next = ws.settings.clone();
+                        next.glass.bevel_width = val;
+                        ws.apply_settings(next, false, cx);
+                    });
+                },
+            ));
+            glass_rows.push(glass_param_row(
+                "glass-core-legibility",
+                t(locale, TextKey::SettingGlassCoreLegibility),
+                glass.core_legibility,
+                0,
+                100,
+                5,
+                theme,
+                move |val, cx| {
+                    ws_glass_core.update(cx, |ws, cx| {
+                        let mut next = ws.settings.clone();
+                        next.glass.core_legibility = val;
+                        ws.apply_settings(next, false, cx);
+                    });
+                },
+            ));
+            glass_rows.push(glass_param_row(
+                "glass-dispersion",
+                t(locale, TextKey::SettingGlassDispersion),
+                glass.dispersion,
+                0,
+                100,
+                5,
+                theme,
+                move |val, cx| {
+                    ws_glass_disp.update(cx, |ws, cx| {
+                        let mut next = ws.settings.clone();
+                        next.glass.dispersion = val;
+                        ws.apply_settings(next, false, cx);
+                    });
+                },
+            ));
+            glass_rows.push(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("glass-reset-defaults")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(RADIUS_CHIP))
+                            .bg(theme.input_bg)
+                            .hover(|s| s.bg(theme.row_hover_bg))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                ws_glass_reset.update(cx, |ws, cx| {
+                                    let mut next = ws.settings.clone();
+                                    next.glass = GlassSettings::default();
+                                    ws.apply_settings(next, false, cx);
+                                });
+                            })
+                            .child(t(locale, TextKey::SettingGlassResetDefaults)),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         div()
             .flex()
@@ -397,6 +534,17 @@ impl SettingsWindowView {
                     ),
                 ],
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_label(
+                        theme,
+                        t(locale, TextKey::SettingGlassSection),
+                    ))
+                    .child(setting_card(theme, glass_rows)),
+            )
             .child(setting_card(
                 theme,
                 vec![
@@ -2289,6 +2437,135 @@ fn stat_card_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyE
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(value),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glass_param_row(
+    id: &'static str,
+    label: &'static str,
+    value: u8,
+    min: u8,
+    max: u8,
+    step: u8,
+    theme: ThemeTokens,
+    on_change: impl Fn(u8, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let cb = std::rc::Rc::new(on_change);
+    let cb_dec = cb.clone();
+    let cb_inc = cb;
+
+    let clamped = value.clamp(min, max);
+    let span = max.saturating_sub(min).max(1) as f32;
+    let ratio = ((clamped.saturating_sub(min)) as f32 / span).clamp(0.0, 1.0);
+    let can_dec = clamped > min;
+    let can_inc = clamped < max;
+    let dec_val = clamped.saturating_sub(step).max(min);
+    let inc_val = clamped.saturating_add(step).min(max);
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(gpui::SharedString::from(format!("{id}-dec")))
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(theme.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_dec {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(can_dec, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(theme.row_hover_bg))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cb_dec(dec_val, cx);
+                                })
+                        })
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(theme.input_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(120.0 * ratio))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(gpui::SharedString::from(format!("{id}-inc")))
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(theme.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_inc {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(can_inc, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(theme.row_hover_bg))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cb_inc(inc_val, cx);
+                                })
+                        })
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .flex()
+                        .justify_end()
+                        .font_family("monospace")
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(format!("{clamped}%")),
+                ),
         )
         .into_any_element()
 }

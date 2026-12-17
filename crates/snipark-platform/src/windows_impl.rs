@@ -12,12 +12,14 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
 use windows::Win32::System::DataExchange::{
@@ -40,7 +42,7 @@ use windows::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
@@ -56,13 +58,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
-    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, MSG,
-    OBJID_CARET, PostThreadMessageW, RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
-    USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_MESSAGE, HWND_TOPMOST, MSG, OBJID_CARET, PostThreadMessageW, RegisterClassW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, Interface, PWSTR, w};
 
@@ -72,11 +74,11 @@ use snipark_application::{
     TargetWindowContext,
 };
 use snipark_domain::{
-    ClipboardSnapshot, DisplayWorkArea, FileRef, Point, Rect, Representation, SourceApp,
-    SourceConfidence, SourceMethod,
+    ClipboardSnapshot, DisplayWorkArea, FileRef, GlassSettings, Point, Rect, Representation,
+    SourceApp, SourceConfidence, SourceMethod,
 };
 
-use crate::ListenerEvent;
+use crate::{BackdropRgba, ListenerEvent};
 
 const MAX_OPEN_RETRIES: usize = 5;
 const MAX_SINGLE_READ_BYTES: usize = 35 * 1024 * 1024;
@@ -119,6 +121,16 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
                 if fmt != 0 {
                     let cf_html = wrap_cf_html(html);
                     let hmem = alloc_global_bytes(cf_html.as_bytes())?;
+                    let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+                }
+            }
+
+            if !plain_only && let Some(rtf) = &payload.rtf {
+                let fmt = RegisterClipboardFormatW(w!("Rich Text Format"));
+                if fmt != 0 {
+                    let mut buf = rtf.as_bytes().to_vec();
+                    buf.push(0);
+                    let hmem = alloc_global_bytes(&buf)?;
                     let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
                 }
             }
@@ -304,19 +316,122 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
     }
 }
 
-pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
+pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Option<BackdropRgba> {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let phys_x = (logical_bounds.origin.x * scale).round() as i32;
+    let phys_y = (logical_bounds.origin.y * scale).round() as i32;
+    let phys_w = ((logical_bounds.size.width * scale).round() as i32).clamp(1, 2560);
+    let phys_h = ((logical_bounds.size.height * scale).round() as i32).clamp(1, 2560);
+
+    // SAFETY: Acquires screen DC, allocates a top-down 32bpp DIB section, blits the exact
+    // virtual-screen region into it, copies out pixels, and unconditionally releases all GDI handles.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: phys_w,
+            biHeight: -phys_h, // Top-down DIB row order
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbitmap) =
+            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+
+        if hbitmap.is_invalid() || bits_ptr.is_null() {
+            if !hbitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+        let blit_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            phys_w,
+            phys_h,
+            Some(screen_dc),
+            phys_x,
+            phys_y,
+            SRCCOPY,
+        )
+        .is_ok();
+
+        let result = if blit_ok {
+            let pixel_count = (phys_w as usize) * (phys_h as usize);
+            let byte_len = pixel_count * 4;
+            let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len);
+            let mut rgba = vec![0u8; byte_len];
+            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst_px[0] = src_px[2]; // R
+                dst_px[1] = src_px[1]; // G
+                dst_px[2] = src_px[0]; // B
+                dst_px[3] = 255;
+            }
+            Some(BackdropRgba {
+                width: phys_w as u32,
+                height: phys_h as u32,
+                rgba,
+            })
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        result
+    }
+}
+
+pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool, _glass: &GlassSettings) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid Win32 HWND provided by GPUI; applies tool-window + topmost style and
-    // Windows 11 native DWM rounded corners (gracefully ignored on Windows 10).
+    // disables DWM non-client chrome so our transparent DirectComposition Liquid Glass surface
+    // owns exact anti-aliased rounded corners and soft drop shadow with zero square grey frame.
     unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next_style = ex_style | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_TOPMOST.0 as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
 
-        let corner_pref = DWMWCP_ROUND;
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&raw const ncrp).cast(),
+            std::mem::size_of_val(&ncrp) as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -343,6 +458,42 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
     }
 }
 
+pub fn force_activate_floating_window(raw: RawWindowHandle) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Temporarily attaches our input queue to the foreground thread so Win32 permits
+    // immediate foreground activation (cleanly surfacing Snipark and dismissing Windows Search).
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+    }
+}
+
 pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scale_factor: f32) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;
@@ -358,10 +509,38 @@ pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scal
     let w = (logical_bounds.size.width * scale).round().max(1.0) as i32;
     let h = (logical_bounds.size.height * scale).round().max(1.0) as i32;
 
-    // SAFETY: Valid Win32 HWND provided by GPUI; positions using virtual-screen physical pixels
-    // without stealing activation (bypasses `SetWindowPlacement` workspace-coordinate offset).
+    // SAFETY: Measures exact live non-client border offset (`window_rect - client_rect`) so
+    // `SetWindowPos` aligns the client surface pixel-for-pixel with `logical_bounds` without
+    // clipping right-edge UI or shifting our captured Liquid Glass backdrop.
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        let mut win_rect = RECT::default();
+        let mut cli_rect = RECT::default();
+        let mut cli_origin = POINT { x: 0, y: 0 };
+        let (left_off, top_off, width_off, height_off) = if GetWindowRect(hwnd, &mut win_rect)
+            .is_ok()
+            && GetClientRect(hwnd, &mut cli_rect).is_ok()
+            && ClientToScreen(hwnd, &mut cli_origin).as_bool()
+        {
+            let lo = (cli_origin.x - win_rect.left).clamp(0, 32);
+            let to = (cli_origin.y - win_rect.top).clamp(0, 32);
+            let wo =
+                ((win_rect.right - win_rect.left) - (cli_rect.right - cli_rect.left)).clamp(0, 64);
+            let ho =
+                ((win_rect.bottom - win_rect.top) - (cli_rect.bottom - cli_rect.top)).clamp(0, 64);
+            (lo, to, wo, ho)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x - left_off,
+            y - top_off,
+            w + width_off,
+            h + height_off,
+            SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -543,7 +722,8 @@ fn read_clipboard_snapshot(seq_before: u32) -> Result<Option<ClipboardSnapshot>,
                 && IsClipboardFormatAvailable(fmt_png).is_ok()
                 && let Some(bytes) = read_global_bytes(fmt_png)
             {
-                reps.push(Representation::image_bytes(bytes, 0, 0, "image/png"));
+                let (w, h) = png_header_dimensions(&bytes).unwrap_or((0, 0));
+                reps.push(Representation::image_bytes(bytes, w, h, "image/png"));
             } else if IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
                 && let Some(dib_bytes) = read_global_bytes(u32::from(CF_DIB.0))
                 && let Some((png, w, h)) = dib_to_png(&dib_bytes)
@@ -563,9 +743,32 @@ fn read_clipboard_snapshot(seq_before: u32) -> Result<Option<ClipboardSnapshot>,
             if fmt_html != 0
                 && IsClipboardFormatAvailable(fmt_html).is_ok()
                 && let Some(raw_html) = read_global_bytes(fmt_html)
-                && let Ok(html_str) = String::from_utf8(raw_html)
             {
-                reps.push(Representation::html(html_str));
+                let trimmed = raw_html
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map_or(raw_html.as_slice(), |end| &raw_html[..end]);
+                if let Ok(html_str) = std::str::from_utf8(trimmed)
+                    && !html_str.is_empty()
+                {
+                    reps.push(Representation::html(html_str.to_string()));
+                }
+            }
+
+            let fmt_rtf = RegisterClipboardFormatW(w!("Rich Text Format"));
+            if fmt_rtf != 0
+                && IsClipboardFormatAvailable(fmt_rtf).is_ok()
+                && let Some(raw_rtf) = read_global_bytes(fmt_rtf)
+            {
+                let trimmed = raw_rtf
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map_or(raw_rtf.as_slice(), |end| &raw_rtf[..end]);
+                if let Ok(rtf_str) = std::str::from_utf8(trimmed)
+                    && !rtf_str.is_empty()
+                {
+                    reps.push(Representation::rtf(rtf_str.to_string()));
+                }
             }
         }
 
@@ -740,6 +943,16 @@ unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
     Ok(hmem)
 }
 
+fn png_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 || bytes[..8] != PNG_SIG {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
+}
+
 fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if dib.len() < 40 {
         return None;
@@ -764,10 +977,17 @@ fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn wrap_cf_html(html: &str) -> String {
+    if html.starts_with("Version:") && html.contains("StartHTML:") {
+        let mut s = html.to_string();
+        if !s.ends_with('\0') {
+            s.push('\0');
+        }
+        return s;
+    }
     let prefix = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:{END:010}\r\nStartFragment:0000000141\r\nEndFragment:{EFG:010}\r\n<html><body>\r\n<!--StartFragment-->";
-    let suffix = "<!--EndFragment-->\r\n</body></html>";
+    let suffix = "<!--EndFragment-->\r\n</body></html>\0";
     let end_frag = 141 + html.len();
-    let end_html = end_frag + suffix.len();
+    let end_html = end_frag + suffix.len() - 1;
     let header = prefix
         .replace("{END:010}", &format!("{end_html:010}"))
         .replace("{EFG:010}", &format!("{end_frag:010}"));

@@ -185,10 +185,56 @@ impl Default for TranslationSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassEngine {
+    #[default]
+    LiquidGl,
+    AppleMeniscus,
+    Solid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlassSettings {
+    pub engine: GlassEngine,
+    /// Edge bevel refraction intensity (`0..=100`, default `74`).
+    pub refraction: u8,
+    /// Bevel width percentage of shortest edge (`8..=42`, default `22`).
+    pub bevel_width: u8,
+    /// Interior BlurFill + YCC dynamic-range legibility strength (`0..=100`, default `76`).
+    pub core_legibility: u8,
+    /// Edge RGB chromatic dispersion intensity (`0..=100`, default `65`).
+    pub dispersion: u8,
+}
+
+impl Default for GlassSettings {
+    fn default() -> Self {
+        Self {
+            engine: GlassEngine::LiquidGl,
+            refraction: 74,
+            bevel_width: 22,
+            core_legibility: 76,
+            dispersion: 65,
+        }
+    }
+}
+
+impl GlassSettings {
+    pub fn clamped(mut self) -> Self {
+        self.refraction = self.refraction.min(100);
+        self.bevel_width = self.bevel_width.clamp(8, 42);
+        self.core_legibility = self.core_legibility.min(100);
+        self.dispersion = self.dispersion.min(100);
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: LanguageSetting,
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub glass: GlassSettings,
     pub launch_at_login: bool,
     pub remember_last_category: bool,
     pub last_category_id: Option<String>,
@@ -212,6 +258,7 @@ impl Default for AppSettings {
         Self {
             language: LanguageSetting::System,
             theme: ThemeMode::System,
+            glass: GlassSettings::default(),
             launch_at_login: false,
             remember_last_category: false,
             last_category_id: None,
@@ -219,9 +266,9 @@ impl Default for AppSettings {
             placement: PanelPlacementMode::CaretFirst,
             preview_mode: PreviewDisplayMode::FloatingBubble,
             panel_width: 480.0,
-            panel_height: 420.0,
-            preview_width: 320.0,
-            row_height: 44.0,
+            panel_height: 440.0,
+            preview_width: 328.0,
+            row_height: 46.0,
             pinned_window: false,
             last_window_pos: None,
             onboarding_completed: false,

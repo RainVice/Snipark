@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
-    ease_out_quint, prelude::*, px, uniform_list,
+    MouseButton, ObjectFit, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
+    ease_out_quint, img, prelude::*, px, uniform_list,
 };
 
 use snipark_application::TranslationViewState;
@@ -14,14 +14,17 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::icons::{Icon, icon};
+use crate::liquid_glass::GLASS_SHADOW_PAD;
 use crate::preview_view::{
     content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
 };
 use crate::text_input::TextInput;
-use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
+use crate::theme::{
+    DEFAULT_ROW_HEIGHT, RADIUS_CARD, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens,
+};
 use crate::workspace::{
     DismissPanel, WorkspaceModel, close_panel_and_preview_from, open_settings_window,
-    schedule_dual_window_blur_check, schedule_idle_memory_trim,
+    schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,18 +55,32 @@ impl MainPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let (locale, theme_mode) = {
-            let ws = workspace.read(cx);
-            (ws.locale, ws.settings.theme)
-        };
+        let appearance = window.appearance();
+        let (locale, effective_theme_mode) = workspace.update(cx, |ws, _| {
+            ws.sync_resolved_appearance(appearance);
+            let tm = if ws.panel_backdrop.is_some() {
+                if ws.resolved_dark {
+                    snipark_domain::ThemeMode::Dark
+                } else {
+                    snipark_domain::ThemeMode::Light
+                }
+            } else {
+                ws.settings.theme
+            };
+            (ws.locale, tm)
+        });
 
         let weak_self = cx.entity().downgrade();
 
         let ws_for_search = workspace.clone();
         let weak_for_search_esc = weak_self.clone();
         let search_input = cx.new(|cx| {
-            let mut input =
-                TextInput::new(t(locale, TextKey::SearchPlaceholder), false, theme_mode, cx);
+            let mut input = TextInput::new(
+                t(locale, TextKey::SearchPlaceholder),
+                false,
+                effective_theme_mode,
+                cx,
+            );
             input.set_frameless(true);
             input.set_on_change(move |text, _, cx| {
                 let query = text.to_string();
@@ -84,7 +101,7 @@ impl MainPanelView {
             let mut input = TextInput::new(
                 t(locale, TextKey::CatNamePlaceholder),
                 false,
-                theme_mode,
+                effective_theme_mode,
                 cx,
             );
             input.set_on_escape(move |window, cx| {
@@ -97,7 +114,12 @@ impl MainPanelView {
 
         let weak_for_edit_esc = weak_self.clone();
         let edit_input = cx.new(|cx| {
-            let mut input = TextInput::new(t(locale, TextKey::CmdEditAsNew), false, theme_mode, cx);
+            let mut input = TextInput::new(
+                t(locale, TextKey::CmdEditAsNew),
+                false,
+                effective_theme_mode,
+                cx,
+            );
             input.set_on_escape(move |window, cx| {
                 let _ = weak_for_edit_esc.update(cx, |this, cx| {
                     this.handle_escape(window, cx);
@@ -112,7 +134,16 @@ impl MainPanelView {
         let ws_obs = cx.observe(&workspace, move |_, ws_ent, cx| {
             let (loc, tm) = {
                 let ws = ws_ent.read(cx);
-                (ws.locale, ws.settings.theme)
+                let effective = if ws.panel_backdrop.is_some() {
+                    if ws.resolved_dark {
+                        snipark_domain::ThemeMode::Dark
+                    } else {
+                        snipark_domain::ThemeMode::Light
+                    }
+                } else {
+                    ws.settings.theme
+                };
+                (ws.locale, effective)
             };
             search_sync.update(cx, |inp, cx| {
                 inp.set_placeholder(t(loc, TextKey::SearchPlaceholder), cx);
@@ -146,10 +177,11 @@ impl MainPanelView {
 
         let ws_close = workspace.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            ws_close.update(cx, |ws, cx| {
+            let trim_gen = ws_close.update(cx, |ws, cx| {
                 close_panel_and_preview_from(ws, Some(window), cx);
+                ws.bump_idle_trim_generation()
             });
-            schedule_idle_memory_trim(ws_close.clone(), cx);
+            spawn_idle_memory_trim(ws_close.clone(), trim_gen, cx);
             true
         });
 
@@ -180,7 +212,7 @@ impl MainPanelView {
             .is_focused(window)
     }
 
-    /// Unified hierarchical Esc handler (`doc/02-interaction.md` / D13):
+    /// Unified hierarchical Esc handler (`doc/02-interaction.md` / D14):
     /// IME composition (handled by OS) -> active overlay -> translation -> search query -> close panel.
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_any_input_composing_ime(cx) {
@@ -204,10 +236,11 @@ impl MainPanelView {
                 .update(cx, |inp, cx| inp.clear(window, cx));
             window.focus(&self.focus_handle, cx);
         } else {
-            self.workspace.update(cx, |ws, cx| {
+            let trim_gen = self.workspace.update(cx, |ws, cx| {
                 close_panel_and_preview_from(ws, Some(window), cx);
+                ws.bump_idle_trim_generation()
             });
-            schedule_idle_memory_trim(self.workspace.clone(), cx);
+            spawn_idle_memory_trim(self.workspace.clone(), trim_gen, cx);
         }
     }
 
@@ -458,26 +491,20 @@ impl MainPanelView {
             .items_center()
             .gap(px(6.0))
             .px(px(12.0))
-            .pt(px(10.0))
+            .pt(px(12.0))
             .pb(px(8.0))
-            // Sleek unified inset command-palette search well
+            // Borderless pill search well over Liquid Glass (strictly min_w_0 so right icons never clip)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(32.0))
-                    .px(px(9.0))
+                    .h(px(34.0))
+                    .px(px(11.0))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .rounded(px(8.0))
+                    .rounded_full()
                     .bg(theme.input_bg)
-                    .border_1()
-                    .border_color(if search_focused {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
                     .when(search_focused, |el| el.shadow(theme.focus_shadow()))
                     .child(icon(
                         Icon::Search,
@@ -517,47 +544,37 @@ impl MainPanelView {
                         )
                     }),
             )
-            // Compact source filter pill with SVG filter + chevron icons
+            // Compact borderless source filter pill
             .child(
                 div()
                     .id("source-filter-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .max_w(px(116.0))
-                    .h(px(32.0))
-                    .px(px(8.0))
+                    .max_w(px(112.0))
+                    .h(px(34.0))
+                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .rounded(px(8.0))
+                    .gap(px(4.5))
+                    .rounded_full()
                     .bg(if has_source_filter {
                         theme.accent_soft
                     } else {
                         theme.input_bg
                     })
-                    .border_1()
-                    .border_color(if has_source_filter {
-                        theme.row_selected_border
-                    } else {
-                        theme.border
-                    })
                     .hover(|s| {
                         if has_source_filter {
                             s
                         } else {
-                            s.bg(theme.row_hover_bg)
+                            s.bg(theme.row_selected_bg)
                         }
                     })
                     .text_size(px(12.0))
-                    .font_weight(if has_source_filter {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(if has_source_filter {
                         theme.accent
                     } else {
-                        theme.text_secondary
+                        theme.text_primary
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -577,13 +594,13 @@ impl MainPanelView {
                         if has_source_filter {
                             theme.accent
                         } else {
-                            theme.text_tertiary
+                            theme.text_secondary
                         },
                     ))
                     .child(div().truncate().child(source_label))
                     .child(icon(
                         Icon::ChevronDown,
-                        11.5,
+                        11.0,
                         if has_source_filter {
                             theme.accent
                         } else {
@@ -591,33 +608,27 @@ impl MainPanelView {
                         },
                     )),
             )
-            // Tactile icon-only Pin button
+            // Borderless circular Pin button
             .child(
                 div()
                     .id("pin-window-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
-                    .rounded(px(8.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(if pinned_win {
                         theme.accent_soft
                     } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if pinned_win {
-                        theme.row_selected_border
-                    } else {
-                        gpui::transparent_black()
+                        theme.input_bg
                     })
                     .hover(|s| {
                         if pinned_win {
                             s
                         } else {
-                            s.bg(theme.row_hover_bg)
+                            s.bg(theme.row_selected_bg)
                         }
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -633,7 +644,7 @@ impl MainPanelView {
                         } else {
                             Icon::Pin
                         },
-                        14.5,
+                        14.0,
                         if pinned_win {
                             theme.accent
                         } else {
@@ -641,22 +652,23 @@ impl MainPanelView {
                         },
                     )),
             )
-            // Tactile icon-only Settings button
+            // Borderless circular Settings button
             .child(
                 div()
                     .id("open-settings-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
-                    .rounded(px(8.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(theme.row_hover_bg))
+                    .bg(theme.input_bg)
+                    .hover(|s| s.bg(theme.row_selected_bg))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         open_settings_window(ws_cfg.clone(), cx);
                     })
-                    .child(icon(Icon::Settings, 14.5, theme.text_secondary)),
+                    .child(icon(Icon::Settings, 14.0, theme.text_secondary)),
             )
             .into_any_element()
     }
@@ -711,10 +723,9 @@ impl MainPanelView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(4.0))
             .px(px(12.0))
-            .border_b_1()
-            .border_color(theme.divider)
+            .pb(px(6.0))
             .overflow_x_scroll()
             .children(tabs.into_iter().map(move |(id, label, color_hex, filter)| {
                 let is_active = filter == active_cat;
@@ -725,53 +736,41 @@ impl MainPanelView {
                     .cursor_pointer()
                     .flex_shrink_0()
                     .flex()
-                    .flex_col()
                     .items_center()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(4.5))
+                    .rounded_full()
+                    .bg(if is_active {
+                        theme.row_selected_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(theme.row_hover_bg)
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        theme.text_primary
+                    } else {
+                        theme.text_tertiary
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         ws_click.update(cx, |ws, cx| ws.select_category(filter.clone(), cx));
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(RADIUS_CHIP))
-                            .hover(|s| {
-                                if is_active {
-                                    s
-                                } else {
-                                    s.bg(theme.row_hover_bg)
-                                }
-                            })
-                            .text_size(px(12.0))
-                            .font_weight(if is_active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if is_active {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .when_some(dot_color, |el, c| {
-                                el.child(div().size(px(6.0)).rounded_full().bg(c))
-                            })
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(if is_active {
-                                theme.accent
-                            } else {
-                                gpui::transparent_black()
-                            }),
-                    )
+                    .when_some(dot_color, |el, c| {
+                        el.child(div().size(px(6.0)).rounded_full().bg(c))
+                    })
+                    .child(label)
             }))
             .into_any_element()
     }
@@ -925,7 +924,7 @@ impl MainPanelView {
             .unwrap_or_else(|| t(locale, TextKey::FooterClose))
             .to_string();
 
-        // Dynamic tactile miniature keycap rail generated from live keybindings (02-interaction.md)
+        // Transparent borderless keycap rail floating cleanly over Liquid Glass
         div()
             .h(px(34.0))
             .flex_shrink_0()
@@ -933,10 +932,7 @@ impl MainPanelView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .px(px(12.0))
-            .border_t_1()
-            .border_color(theme.divider)
-            .bg(theme.elevated_bg)
+            .px(px(14.0))
             .child(
                 div()
                     .flex()
@@ -1687,7 +1683,9 @@ impl Focusable for MainPanelView {
 impl Render for MainPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
-            theme_mode,
+            resolved_dark,
+            glass_engine,
+            panel_glass_image,
             locale,
             is_paused,
             show_onboarding,
@@ -1704,8 +1702,15 @@ impl Render for MainPanelView {
             let show_emb = ws.settings.preview_mode == PreviewDisplayMode::Embedded
                 || (ws.settings.preview_mode == PreviewDisplayMode::FloatingBubble
                     && ws.preview_side == PlacementSide::Embedded);
+            let dark = if ws.panel_backdrop.is_some() {
+                ws.resolved_dark
+            } else {
+                ThemeTokens::is_dark_mode(ws.settings.theme, window.appearance())
+            };
             (
-                ws.settings.theme,
+                dark,
+                ws.settings.glass.engine,
+                ws.panel_glass_image.clone(),
                 ws.locale,
                 ws.is_paused(),
                 !ws.settings.onboarding_completed,
@@ -1721,7 +1726,14 @@ impl Render for MainPanelView {
                 ws.data_dir.clone(),
             )
         };
-        let theme = ThemeTokens::resolve(theme_mode, window.appearance());
+        let theme = if resolved_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
+        let has_optical_backing =
+            panel_glass_image.is_some() || snipark_platform::has_native_liquid_glass();
+        let surface_bg = theme.floating_surface_bg(glass_engine, has_optical_backing);
 
         let ws_resume = self.workspace.clone();
         let ws_onb_ok = self.workspace.clone();
@@ -1729,24 +1741,20 @@ impl Render for MainPanelView {
         let ws_undo = self.workspace.clone();
         let overlay = self.render_overlay(theme, locale, cx);
 
-        // Single-layer translucent glass panel over OS Acrylic/Vibrancy backdrop (no double alpha)
-        div()
+        // Borderless Liquid Glass floating panel (zero white borders, soft optical drop shadow)
+        let card = div()
             .id("snipark-main-panel")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(8.0))
-            .bg(theme.panel_bg)
-            .border_1()
-            .border_color(theme.border)
+            .rounded(px(RADIUS_PANEL))
+            .bg(surface_bg)
             .text_color(theme.text_primary)
             .overflow_hidden()
             .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
-            // Subtle 1px top specular highlight for crisp frosted-glass depth
-            .child(div().h(px(1.0)).w_full().bg(theme.glass_highlight))
             .when(show_onboarding, |el| {
                 el.child(
                     div()
@@ -1756,8 +1764,6 @@ impl Render for MainPanelView {
                         .px(px(14.0))
                         .py(px(10.0))
                         .bg(theme.accent_soft)
-                        .border_b_1()
-                        .border_color(theme.divider)
                         .child(
                             div()
                                 .flex()
@@ -1815,9 +1821,7 @@ impl Render for MainPanelView {
                                         .px(px(10.0))
                                         .py(px(4.0))
                                         .rounded(px(RADIUS_CHIP))
-                                        .bg(theme.panel_bg)
-                                        .border_1()
-                                        .border_color(theme.border)
+                                        .bg(theme.chip_bg)
                                         .hover(|s| s.bg(theme.row_hover_bg))
                                         .text_size(px(11.5))
                                         .text_color(theme.text_primary)
@@ -1838,8 +1842,6 @@ impl Render for MainPanelView {
                         .px(px(12.0))
                         .py(px(7.0))
                         .bg(theme.warning_soft)
-                        .border_b_1()
-                        .border_color(theme.divider)
                         .child(
                             div()
                                 .flex()
@@ -1887,8 +1889,8 @@ impl Render for MainPanelView {
                     div()
                         .h(px(154.0))
                         .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.elevated_bg)
+                        .border_color(theme.divider)
+                        .bg(theme.input_bg)
                         .flex()
                         .flex_col()
                         .child(render_preview_body(
@@ -1917,8 +1919,6 @@ impl Render for MainPanelView {
                         } else {
                             theme.accent_soft
                         })
-                        .border_t_1()
-                        .border_color(theme.divider)
                         .child(
                             div()
                                 .flex()
@@ -1985,7 +1985,26 @@ impl Render for MainPanelView {
                     Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
                     |el, delta| el.opacity(delta),
                 ))
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .when_some(panel_glass_image, |el, img_arc| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(img(img_arc).size_full().object_fit(ObjectFit::Fill)),
+                )
             })
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .p(px(GLASS_SHADOW_PAD))
+                    .child(card),
+            )
             .with_animation(
                 "panel-enter",
                 Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
@@ -2016,8 +2035,6 @@ fn keycap_hint(theme: ThemeTokens, key: String, label: String) -> AnyElement {
                 .py(px(1.5))
                 .rounded(px(4.0))
                 .bg(theme.keycap_bg)
-                .border_1()
-                .border_color(theme.keycap_border)
                 .font_family("monospace")
                 .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -2065,7 +2082,7 @@ fn render_entry_row(
         ),
     };
 
-    let (tile_bg, tile_fg, tile_border) = theme.app_tile_style(&app_key, entry.kind);
+    let (tile_bg, tile_fg) = theme.app_tile_style(&app_key, entry.kind);
     let monogram: String = app_name
         .chars()
         .next()
@@ -2084,10 +2101,8 @@ fn render_entry_row(
     let leading_tile = div()
         .flex_shrink_0()
         .size(px(26.0))
-        .rounded(px(6.0))
+        .rounded(px(7.0))
         .bg(tile_bg)
-        .border_1()
-        .border_color(tile_border)
         .flex()
         .items_center()
         .justify_center()
@@ -2116,12 +2131,6 @@ fn render_entry_row(
         .rounded(px(RADIUS_ROW))
         .bg(if selected {
             theme.row_selected_bg
-        } else {
-            gpui::transparent_black()
-        })
-        .border_1()
-        .border_color(if selected {
-            theme.row_selected_border
         } else {
             gpui::transparent_black()
         })

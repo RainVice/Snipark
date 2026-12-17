@@ -276,6 +276,20 @@ impl Entry {
         })
     }
 
+    pub fn html(&self) -> Option<&str> {
+        self.representations.iter().find_map(|r| match &r.payload {
+            RepresentationPayload::Html { html } => Some(html.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn rtf(&self) -> Option<&str> {
+        self.representations.iter().find_map(|r| match &r.payload {
+            RepresentationPayload::Rtf { rtf } => Some(rtf.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn image_attachment(&self) -> Option<&ImageAttachment> {
         self.representations.iter().find_map(|r| match &r.payload {
             RepresentationPayload::ImageRef(att) => Some(att),
