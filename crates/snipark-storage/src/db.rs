@@ -130,7 +130,9 @@ impl Storage {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -512;
+             PRAGMA mmap_size = 0;",
         )?;
 
         if !existing_non_empty {
@@ -158,6 +160,13 @@ impl Storage {
     pub fn checkpoint_on_shutdown(&self) -> Result<(), StorageError> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Shrinks SQLite page cache and passively checkpoints WAL when the UI is idle.
+    pub fn release_idle_memory(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(())
     }
 

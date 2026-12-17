@@ -117,6 +117,22 @@ pub fn position_floating_window(
     }
 }
 
+/// Signals the background clipboard listener thread to exit its blocking message loop cleanly.
+pub fn signal_clipboard_listener_stop() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::signal_clipboard_listener_stop();
+    }
+}
+
+/// Trims idle OS working-set pages when no Snipark window is visible, keeping background RAM low.
+pub fn trim_idle_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::trim_idle_working_set();
+    }
+}
+
 /// Configures menu-bar / tray-only accessory mode on macOS (hides Dock icon, P07).
 pub fn configure_accessory_app() {
     #[cfg(target_os = "macos")]

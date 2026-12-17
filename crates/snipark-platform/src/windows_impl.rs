@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
@@ -28,21 +28,26 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Ole::{
     CF_DIB, CF_HDROP, CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound,
     SafeArrayGetUBound, SafeArrayUnaccessData,
 };
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, IUIAutomationTextPattern, IUIAutomationTextPattern2,
-    IUIAutomationTextRange, TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId,
+    AccessibleObjectFromWindow, CUIAutomation8, IAccessible, IUIAutomation2,
+    IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
+    TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -51,14 +56,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE,
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
+    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, MSG,
+    OBJID_CARET, PostThreadMessageW, RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
+    USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::{BOOL, PWSTR, w};
+use windows::core::{BOOL, Interface, PWSTR, w};
 
 use snipark_application::positioner::{physical_point_to_logical, physical_rect_to_logical};
 use snipark_application::{
@@ -243,9 +249,13 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
             }
         };
 
-        // Prefer UI Automation TextPattern2/TextPattern caret (works in Chrome, Edge, VS Code,
-        // Win11 Notepad, Office), then fall back to strict Win32 `GetGUIThreadInfo` caret.
-        let caret = query_uia_caret_rect_physical()
+        // Priority order:
+        // 1. MSAA `OBJID_CARET` (works in JetBrains IDEs / Android Studio `studio64`, Java Swing,
+        //    Chromium/Electron/WeChat, and Win32 controls)
+        // 2. UI Automation `TextPattern2` / `TextPattern` (Win11 Notepad, Office, VS Code, Edge)
+        // 3. Win32 `GetGUIThreadInfo` caret (classic Edit/RichEdit controls)
+        let caret = query_msaa_caret_rect_physical()
+            .or_else(query_uia_caret_rect_physical)
             .or_else(query_gui_thread_caret_rect_physical)
             .map(|(left, top, right, bottom)| {
                 let anchor_pt = POINT {
@@ -355,6 +365,30 @@ pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scal
     }
 }
 
+static LISTENER_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+pub fn signal_clipboard_listener_stop() {
+    let tid = LISTENER_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: Posts `WM_QUIT` exclusively to our own background clipboard listener thread.
+        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub fn trim_idle_working_set() {
+    // SAFETY: Trims only the current process's idle working-set pages back to the OS standby list.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSizeEx(
+            proc,
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS::default(),
+        );
+        let _ = EmptyWorkingSet(proc);
+    }
+}
+
 pub fn spawn_clipboard_listener(
     tx: SyncSender<ListenerEvent>,
     stop_flag: Arc<AtomicBool>,
@@ -393,8 +427,15 @@ fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
 
 fn run_win32_clipboard_loop(tx: SyncSender<ListenerEvent>, stop_flag: Arc<AtomicBool>) {
     // SAFETY: Creates a dedicated message-only window (`HWND_MESSAGE`) on this background thread
-    // to receive `WM_CLIPBOARDUPDATE` without interfering with GPUI's UI thread.
+    // and blocks in `GetMessageW` (0% idle CPU) until `WM_CLIPBOARDUPDATE` or `WM_QUIT`.
     unsafe {
+        let tid = GetCurrentThreadId();
+        LISTENER_THREAD_ID.store(tid, Ordering::Release);
+        if stop_flag.load(Ordering::Relaxed) {
+            LISTENER_THREAD_ID.store(0, Ordering::Release);
+            return;
+        }
+
         let hinstance = GetModuleHandleW(None).ok().map(|h| h.into());
         let class_name = w!("SniparkClipboardListenerClass");
         let wc = WNDCLASSW {
@@ -419,41 +460,45 @@ fn run_win32_clipboard_loop(tx: SyncSender<ListenerEvent>, stop_flag: Arc<Atomic
             hinstance,
             None,
         ) else {
+            LISTENER_THREAD_ID.store(0, Ordering::Release);
             return;
         };
 
         if AddClipboardFormatListener(hwnd).is_err() {
             let _ = DestroyWindow(hwnd);
+            LISTENER_THREAD_ID.store(0, Ordering::Release);
             return;
         }
 
         let mut last_seq = GetClipboardSequenceNumber();
         let mut msg = MSG::default();
         while !stop_flag.load(Ordering::Relaxed) {
-            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_CLIPBOARDUPDATE {
-                    let seq = GetClipboardSequenceNumber();
-                    if seq != last_seq {
-                        last_seq = seq;
-                        match read_clipboard_snapshot(seq) {
-                            Ok(Some(snap)) => {
-                                let _ = tx.try_send(ListenerEvent::Snapshot(snap));
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                let _ = tx.try_send(ListenerEvent::ReadFailed);
-                            }
+            let res = GetMessageW(&mut msg, None, 0, 0);
+            if res.0 <= 0 || stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if msg.message == WM_CLIPBOARDUPDATE {
+                let seq = GetClipboardSequenceNumber();
+                if seq != last_seq {
+                    last_seq = seq;
+                    match read_clipboard_snapshot(seq) {
+                        Ok(Some(snap)) => {
+                            let _ = tx.try_send(ListenerEvent::Snapshot(snap));
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            let _ = tx.try_send(ListenerEvent::ReadFailed);
                         }
                     }
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
         let _ = RemoveClipboardFormatListener(hwnd);
         let _ = DestroyWindow(hwnd);
+        LISTENER_THREAD_ID.store(0, Ordering::Release);
     }
 }
 
@@ -848,6 +893,97 @@ fn extract_uia_range_rect_physical(range: &IUIAutomationTextRange) -> Option<(f3
     read_first_rect_from_safearray(psa)
 }
 
+fn is_rect_plausible_in_window(fg: HWND, left: f32, top: f32, width: f32, height: f32) -> bool {
+    if !left.is_finite() || !top.is_finite() || !width.is_finite() || !height.is_finite() {
+        return false;
+    }
+    if height < 6.0 && width < 2.0 {
+        return false;
+    }
+    let mut fg_rect = RECT::default();
+    // SAFETY: Read-only bounding rect query for foreground window validation.
+    if unsafe { GetWindowRect(fg, &mut fg_rect) }.is_ok() {
+        let pad = 32.0;
+        let in_x = left >= (fg_rect.left as f32 - pad) && left <= (fg_rect.right as f32 + pad);
+        let in_y = top >= (fg_rect.top as f32 - pad) && top <= (fg_rect.bottom as f32 + pad);
+        return in_x && in_y;
+    }
+    true
+}
+
+/// Queries the focused text caret via MSAA `OBJID_CARET` (`AccessibleObjectFromWindow` +
+/// `IAccessible::accLocation`). This reliably reports the live caret in JetBrains IDEs
+/// (Android Studio `studio64`, IntelliJ IDEA), Java Swing, Chromium/Electron, WeChat, and Win32.
+fn query_msaa_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
+    // SAFETY: Read-only MSAA query against the foreground/focused window; `IAccessible` owns
+    // and releases the returned COM pointer automatically on drop.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        let mut candidates = [HWND::default(); 2];
+        let mut count = 0usize;
+        if tid != 0 {
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.0.is_null() {
+                candidates[count] = info.hwndFocus;
+                count += 1;
+            }
+        }
+        if count == 0 || candidates[0] != fg {
+            candidates[count] = fg;
+            count += 1;
+        }
+
+        let child_self = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 {
+                        lVal: CHILDID_SELF as i32,
+                    },
+                }),
+            },
+        };
+
+        for &hwnd in &candidates[..count] {
+            let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            if AccessibleObjectFromWindow(
+                hwnd,
+                OBJID_CARET.0 as u32,
+                &IAccessible::IID,
+                &mut raw_ptr,
+            )
+            .is_err()
+                || raw_ptr.is_null()
+            {
+                continue;
+            }
+            let accessible = IAccessible::from_raw(raw_ptr);
+            let (mut x, mut y, mut w, mut h) = (0i32, 0i32, 0i32, 0i32);
+            if accessible
+                .accLocation(&mut x, &mut y, &mut w, &mut h, &child_self)
+                .is_ok()
+                && (w > 0 || h > 0)
+                && is_rect_plausible_in_window(fg, x as f32, y as f32, w as f32, h as f32)
+            {
+                let right = (x + w.max(2)) as f32;
+                let bottom = (y + h.max(16)) as f32;
+                return Some((x as f32, y as f32, right, bottom));
+            }
+        }
+        None
+    }
+}
+
 /// Queries the focused text caret via Windows UI Automation (`TextPattern2::GetCaretRange`,
 /// falling back to `TextPattern::GetSelection`) with a strict 50ms timeout so hung foreground
 /// apps never stall the UI thread.
@@ -863,6 +999,8 @@ fn query_uia_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
 
     // SAFETY: Read-only UIA query of the currently focused UI element.
     let focused = unsafe { automation.GetFocusedElement() }.ok()?;
+    // SAFETY: Read-only foreground window handle used to reject bogus off-window rects.
+    let fg = unsafe { GetForegroundWindow() };
 
     // SAFETY: Query optional `IUIAutomationTextPattern2` on the focused element.
     if let Ok(pattern2) =
@@ -871,8 +1009,16 @@ fn query_uia_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
         let mut is_active = BOOL(0);
         // SAFETY: `is_active` is a valid out-pointer on the stack.
         if let Ok(range) = unsafe { pattern2.GetCaretRange(&mut is_active) }
-            && is_active.as_bool()
             && let Some(rect) = extract_uia_range_rect_physical(&range)
+            && (is_active.as_bool()
+                || fg.0.is_null()
+                || is_rect_plausible_in_window(
+                    fg,
+                    rect.0,
+                    rect.1,
+                    rect.2 - rect.0,
+                    rect.3 - rect.1,
+                ))
         {
             return Some(rect);
         }

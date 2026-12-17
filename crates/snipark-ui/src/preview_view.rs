@@ -1,9 +1,10 @@
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, ObjectFit,
-    Subscription, Window, div, img, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, ObjectFit, Subscription, Window, div, ease_out_quint, img, prelude::*, px,
 };
 
 use snipark_application::TranslationViewState;
@@ -13,15 +14,15 @@ use snipark_i18n::{TextKey, t, t_args};
 use crate::icons::{Icon, icon};
 use crate::theme::{RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
-    DismissPanel, WorkspaceModel, close_panel_and_preview, open_settings_window,
-    schedule_dual_window_blur_check,
+    DismissPanel, WorkspaceModel, close_panel_and_preview_from, open_settings_window,
+    schedule_dual_window_blur_check, schedule_idle_memory_trim,
 };
 
 const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Independent borderless floating side preview window (`320px`, anchored to main panel).
-/// Supports scrolling, copying, image decode budget guard, file status inspection, and
-/// inline on-demand translation WITHOUT dismissing the sibling main panel (P08).
+/// Independent borderless adaptive frosted-glass side preview bubble (`doc/02-interaction.md` / D13).
+/// Appears on demand for rich, multi-line, truncated, or translated entries without dismissing
+/// the sibling main panel (P08).
 pub struct PreviewBubbleView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -57,6 +58,8 @@ impl PreviewBubbleView {
             ws_close.update(cx, |ws, _| {
                 ws.preview_window = None;
                 ws.preview_active = false;
+                ws.opening_preview = false;
+                ws.bubble_bounds = None;
             });
             true
         });
@@ -70,27 +73,27 @@ impl PreviewBubbleView {
         }
     }
 
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |ws, cx| {
-            if !matches!(ws.translation.state(), TranslationViewState::Idle) {
-                ws.translation.return_to_original();
-                cx.notify();
-            } else {
-                close_panel_and_preview(ws, cx);
-            }
-        });
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_translation = !matches!(
+            self.workspace.read(cx).translation.state(),
+            TranslationViewState::Idle
+        );
+        if in_translation {
+            self.workspace
+                .update(cx, |ws, cx| ws.return_translation_to_original(cx));
+        } else {
+            self.workspace.update(cx, |ws, cx| {
+                close_panel_and_preview_from(ws, Some(window), cx);
+            });
+            schedule_idle_memory_trim(self.workspace.clone(), cx);
+        }
     }
 
-    fn on_dismiss_action(
-        &mut self,
-        _: &DismissPanel,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dismiss(cx);
+    fn on_dismiss_action(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(window, cx);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let primary = if cfg!(target_os = "macos") {
             ks.modifiers.platform
@@ -100,14 +103,14 @@ impl PreviewBubbleView {
 
         match ks.key.as_str() {
             "escape" => {
-                self.dismiss(cx);
+                self.dismiss(window, cx);
                 cx.stop_propagation();
             }
             "enter" => {
                 let plain = ks.modifiers.shift;
                 let keep = primary;
                 self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(plain, true, keep, cx);
+                    ws.execute_paste_or_copy(plain, true, keep, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
@@ -119,7 +122,7 @@ impl PreviewBubbleView {
             }
             "c" if primary => {
                 self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(false, false, true, cx);
+                    ws.execute_paste_or_copy(false, false, true, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
@@ -158,39 +161,44 @@ impl Render for PreviewBubbleView {
         };
         let theme = ThemeTokens::resolve(theme_mode, window.appearance());
 
-        // Outer full-bleed fill prevents opaque corner artifacts under Win11 DWMWCP_ROUND / macOS clip
-        div().size_full().bg(theme.elevated_bg).child(
-            div()
-                .id("snipark-preview-bubble")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .flex()
-                .flex_col()
-                .rounded(px(8.0))
-                .bg(theme.elevated_bg)
-                .border_1()
-                .border_color(theme.border)
-                .text_color(theme.text_primary)
-                .overflow_hidden()
-                .on_action(cx.listener(Self::on_dismiss_action))
-                .on_key_down(cx.listener(Self::on_key_down))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                    }),
-                )
-                .child(render_preview_body(
-                    self.workspace.clone(),
-                    theme,
-                    locale,
-                    hide_preview,
-                    selected,
-                    translation_state,
-                    force_load_id,
-                    data_dir,
-                )),
-        )
+        // Single-layer translucent glass surface over OS Acrylic/Vibrancy backdrop (no double alpha)
+        div()
+            .id("snipark-preview-bubble")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(theme.elevated_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_primary)
+            .overflow_hidden()
+            .on_action(cx.listener(Self::on_dismiss_action))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            // Subtle 1px top specular highlight typical of frosted glass cards
+            .child(div().h(px(1.0)).w_full().bg(theme.glass_highlight))
+            .child(render_preview_body(
+                self.workspace.clone(),
+                theme,
+                locale,
+                hide_preview,
+                selected,
+                translation_state,
+                force_load_id,
+                data_dir,
+            ))
+            .with_animation(
+                "bubble-enter",
+                Animation::new(Duration::from_millis(135)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(0.2 + 0.8 * delta).mt(px((1.0 - delta) * 4.0)),
+            )
     }
 }
 
@@ -224,21 +232,21 @@ pub fn render_preview_body(
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
-            .p(px(20.0))
+            .gap(px(8.0))
+            .p(px(16.0))
             .child(
                 div()
-                    .size(px(36.0))
+                    .size(px(32.0))
                     .rounded_full()
                     .bg(theme.chip_bg)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(Icon::Clipboard, 16.0, theme.text_tertiary)),
+                    .child(icon(Icon::Clipboard, 15.0, theme.text_tertiary)),
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(12.0))
                     .text_color(theme.text_tertiary)
                     .child(t(locale, TextKey::EmptyHistoryTitle)),
             )
@@ -252,17 +260,17 @@ pub fn render_preview_body(
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
-            .p(px(20.0))
+            .gap(px(8.0))
+            .p(px(16.0))
             .child(
                 div()
-                    .size(px(36.0))
+                    .size(px(32.0))
                     .rounded_full()
                     .bg(theme.chip_bg)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(Icon::Eye, 16.0, theme.text_tertiary)),
+                    .child(icon(Icon::Eye, 15.0, theme.text_tertiary)),
             )
             .child(
                 div()
@@ -285,40 +293,47 @@ pub fn render_preview_body(
         });
     let is_inferred = source_occ.is_some_and(|o| o.confidence == SourceConfidence::Inferred);
     let (tile_bg, tile_fg, tile_border) = theme.app_tile_style(&app_key, entry.kind);
+    let rel_time = format_relative_time(entry.last_copied_at, locale);
+    let show_footer = entry.kind != ContentKind::Text
+        || entry.char_count > 80
+        || entry.line_count > 2
+        || !matches!(translation_state, TranslationViewState::Idle);
 
     let ws_copy = workspace.clone();
     let header = div()
-        .h(px(40.0))
+        .h(px(32.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .px(px(12.0))
+        .px(px(10.0))
         .border_b_1()
         .border_color(theme.divider)
         .child(
             div()
+                .flex_1()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
+                .gap(px(6.0))
                 .min_w_0()
                 .child(
                     div()
                         .flex_shrink_0()
-                        .size(px(22.0))
-                        .rounded(px(RADIUS_CHIP))
+                        .size(px(18.0))
+                        .rounded(px(5.0))
                         .bg(tile_bg)
                         .border_1()
                         .border_color(tile_border)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(content_kind_icon(entry.kind), 12.0, tile_fg)),
+                        .child(icon(content_kind_icon(entry.kind), 10.5, tile_fg)),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .min_w_0()
+                        .text_size(px(11.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
                         .truncate()
@@ -328,11 +343,11 @@ pub fn render_preview_body(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(5.0))
-                            .py(px(1.5))
+                            .px(px(4.0))
+                            .py(px(1.0))
                             .rounded(px(RADIUS_CHIP))
                             .bg(theme.warning_soft)
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.warning)
                             .child(t(locale, TextKey::SourceInferredTag)),
@@ -345,43 +360,58 @@ pub fn render_preview_body(
                             .flex()
                             .items_center()
                             .gap(px(3.0))
-                            .px(px(5.0))
-                            .py(px(1.5))
+                            .px(px(4.0))
+                            .py(px(1.0))
                             .rounded(px(RADIUS_CHIP))
                             .bg(theme.warning_soft)
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.warning)
-                            .child(icon(Icon::ShieldAlert, 10.0, theme.warning))
+                            .child(icon(Icon::ShieldAlert, 9.5, theme.warning))
                             .child(t(locale, TextKey::BadgeSensitive)),
                     )
                 }),
         )
         .child(
             div()
-                .id("preview-copy-btn")
-                .cursor_pointer()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .h(px(24.0))
-                .px(px(8.0))
-                .rounded(px(RADIUS_CHIP))
-                .bg(theme.chip_bg)
-                .border_1()
-                .border_color(theme.divider)
-                .hover(|s| s.bg(theme.row_hover_bg).border_color(theme.border))
-                .text_size(px(11.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_secondary)
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    ws_copy.update(cx, |ws, cx| {
-                        ws.execute_paste_or_copy(false, false, true, cx);
-                    });
+                .gap(px(6.0))
+                .when(!show_footer, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_tertiary)
+                            .child(rel_time.clone()),
+                    )
                 })
-                .child(icon(Icon::Copy, 11.5, theme.text_secondary))
-                .child(t(locale, TextKey::CmdCopy)),
+                .child(
+                    div()
+                        .id("preview-copy-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
+                        .rounded(px(RADIUS_CHIP))
+                        .bg(theme.chip_bg)
+                        .border_1()
+                        .border_color(theme.divider)
+                        .hover(|s| s.bg(theme.row_hover_bg).border_color(theme.border))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            ws_copy.update(cx, |ws, cx| {
+                                ws.execute_paste_or_copy(false, false, true, Some(window), cx);
+                            });
+                        })
+                        .child(icon(Icon::Copy, 10.5, theme.text_secondary))
+                        .child(t(locale, TextKey::CmdCopy)),
+                ),
         );
 
     let main_content: AnyElement = match translation_state {
@@ -458,8 +488,7 @@ pub fn render_preview_body(
                             theme,
                             move |cx| {
                                 ws_cancel.update(cx, |ws, cx| {
-                                    ws.translation.return_to_original();
-                                    cx.notify();
+                                    ws.return_translation_to_original(cx);
                                 });
                             },
                         )),
@@ -489,6 +518,8 @@ pub fn render_preview_body(
                         .child(icon(Icon::ShieldAlert, 15.0, theme.warning))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.warning)
@@ -497,6 +528,8 @@ pub fn render_preview_body(
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(theme.text_secondary)
@@ -527,8 +560,7 @@ pub fn render_preview_body(
                             theme,
                             move |cx| {
                                 ws_cancel.update(cx, |ws, cx| {
-                                    ws.translation.return_to_original();
-                                    cx.notify();
+                                    ws.return_translation_to_original(cx);
                                 });
                             },
                         )),
@@ -545,17 +577,17 @@ pub fn render_preview_body(
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(12.0))
-                .p(px(20.0))
+                .gap(px(10.0))
+                .p(px(16.0))
                 .child(
                     div()
-                        .size(px(36.0))
+                        .size(px(32.0))
                         .rounded_full()
                         .bg(theme.accent_soft)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(Icon::Sparkles, 16.0, theme.accent)),
+                        .child(icon(Icon::Sparkles, 15.0, theme.accent)),
                 )
                 .child(
                     div()
@@ -576,8 +608,7 @@ pub fn render_preview_body(
                     theme,
                     move |cx| {
                         ws_cancel.update(cx, |ws, cx| {
-                            ws.translation.return_to_original();
-                            cx.notify();
+                            ws.return_translation_to_original(cx);
                         });
                     },
                 ))
@@ -601,8 +632,8 @@ pub fn render_preview_body(
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .px(px(12.0))
-                        .py(px(7.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .bg(theme.success_soft)
                         .border_b_1()
                         .border_color(theme.success.opacity(0.20))
@@ -611,18 +642,20 @@ pub fn render_preview_body(
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
-                                .text_size(px(11.5))
+                                .min_w_0()
+                                .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.success)
-                                .child(icon(Icon::Sparkles, 12.0, theme.success))
-                                .child(t_args(
+                                .child(icon(Icon::Sparkles, 11.5, theme.success))
+                                .child(div().truncate().child(t_args(
                                     locale,
                                     TextKey::PreviewTranslatedTab,
                                     &[("lang", &target_lang_code)],
-                                )),
+                                ))),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -637,9 +670,15 @@ pub fn render_preview_body(
                                         .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_on_accent)
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                             ws_paste.update(cx, |ws, cx| {
-                                                ws.execute_paste_or_copy(true, true, false, cx);
+                                                ws.execute_paste_or_copy(
+                                                    true,
+                                                    true,
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
                                             });
                                         })
                                         .child(t(locale, TextKey::CmdPaste)),
@@ -662,8 +701,7 @@ pub fn render_preview_body(
                                         .text_color(theme.text_secondary)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             ws_orig.update(cx, |ws, cx| {
-                                                ws.translation.return_to_original();
-                                                cx.notify();
+                                                ws.return_translation_to_original(cx);
                                             });
                                         })
                                         .child(icon(Icon::ArrowLeft, 10.5, theme.text_secondary))
@@ -675,10 +713,12 @@ pub fn render_preview_body(
                     div()
                         .id("translated-scroll")
                         .flex_1()
+                        .min_w_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .p(px(14.0))
-                        .text_size(px(13.5))
-                        .line_height(px(21.0))
+                        .p(px(12.0))
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
                         .text_color(theme.text_primary)
                         .child(text),
                 )
@@ -694,7 +734,7 @@ pub fn render_preview_body(
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .p(px(14.0))
+                .p(px(12.0))
                 .child(
                     div()
                         .flex()
@@ -713,6 +753,8 @@ pub fn render_preview_body(
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .w_full()
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
                                 .text_color(theme.danger)
@@ -756,8 +798,7 @@ pub fn render_preview_body(
                             theme,
                             move |cx| {
                                 ws_orig.update(cx, |ws, cx| {
-                                    ws.translation.return_to_original();
-                                    cx.notify();
+                                    ws.return_translation_to_original(cx);
                                 });
                             },
                         )),
@@ -776,23 +817,19 @@ pub fn render_preview_body(
 
     let footer_meta = format_entry_meta(&entry, locale);
     let footer = div()
-        .h(px(30.0))
+        .h(px(24.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .px(px(12.0))
+        .px(px(10.0))
         .border_t_1()
         .border_color(theme.divider)
-        .text_size(px(11.0))
+        .text_size(px(10.5))
         .text_color(theme.text_tertiary)
-        .child(div().truncate().child(footer_meta))
-        .child(
-            div()
-                .flex_shrink_0()
-                .child(format_relative_time(entry.last_copied_at, locale)),
-        );
+        .child(div().min_w_0().truncate().child(footer_meta))
+        .child(div().flex_shrink_0().child(rel_time));
 
     div()
         .flex_1()
@@ -801,7 +838,7 @@ pub fn render_preview_body(
         .min_h_0()
         .child(header)
         .child(main_content)
-        .child(footer)
+        .when(show_footer, |el| el.child(footer))
         .into_any_element()
 }
 
@@ -998,6 +1035,9 @@ fn render_original_entry_content(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .w_full()
+                                .truncate()
                                 .font_family("monospace")
                                 .text_size(px(11.0))
                                 .text_color(theme.text_tertiary)
@@ -1012,22 +1052,25 @@ fn render_original_entry_content(
             div()
                 .flex_1()
                 .min_h_0()
-                .p(px(10.0))
+                .min_w_0()
+                .p(px(8.0))
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .id("preview-code-scroll")
                         .flex_1()
+                        .min_w_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .p(px(12.0))
+                        .p(px(10.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.code_bg)
                         .border_1()
                         .border_color(theme.divider)
                         .font_family("monospace")
                         .text_size(px(12.0))
-                        .line_height(px(19.0))
+                        .line_height(px(18.5))
                         .text_color(theme.text_primary)
                         .child(clipped),
                 )
@@ -1039,22 +1082,25 @@ fn render_original_entry_content(
             div()
                 .flex_1()
                 .min_h_0()
-                .p(px(12.0))
+                .min_w_0()
+                .p(px(10.0))
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .id("preview-link-scroll")
                         .flex_1()
+                        .min_w_0()
+                        .w_full()
                         .overflow_y_scroll()
-                        .p(px(12.0))
+                        .p(px(10.0))
                         .rounded(px(RADIUS_ROW))
                         .bg(theme.code_bg)
                         .border_1()
                         .border_color(theme.divider)
                         .font_family("monospace")
                         .text_size(px(12.0))
-                        .line_height(px(19.0))
+                        .line_height(px(18.5))
                         .text_color(theme.accent)
                         .child(clipped),
                 )
@@ -1066,10 +1112,12 @@ fn render_original_entry_content(
             div()
                 .id("preview-text-scroll")
                 .flex_1()
+                .min_w_0()
+                .w_full()
                 .overflow_y_scroll()
-                .p(px(14.0))
-                .text_size(px(13.5))
-                .line_height(px(21.0))
+                .p(px(12.0))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
                 .text_color(theme.text_primary)
                 .child(clipped)
                 .into_any_element()

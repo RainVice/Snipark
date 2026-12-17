@@ -5018,7 +5018,6 @@ dependencies = [
  "snipark-platform",
  "snipark-storage",
  "snipark-ui",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5113,7 +5112,6 @@ dependencies = [
  "snipark-platform",
  "snipark-storage",
  "snipark-translation",
- "tokio",
  "tracing",
  "unicode-segmentation",
 ]

@@ -1,8 +1,10 @@
 use std::fs;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Subscription,
-    Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, SpringAnimation, SpringConfig, Subscription, Window, div, ease_out_quint,
+    prelude::*, px,
 };
 
 use snipark_domain::{
@@ -17,7 +19,7 @@ use crate::icons::{Icon, icon};
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
 use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
-use crate::workspace::{DismissPanel, WorkspaceModel};
+use crate::workspace::{DismissPanel, WorkspaceModel, schedule_idle_memory_trim};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -74,7 +76,7 @@ impl SettingsTab {
     }
 }
 
-/// Tabbed Preferences Window (`780 × 540`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
+/// Tabbed Preferences Window (`800 × 550`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
 /// Intentionally contains zero unshipped Sync or Screenshot stubs.
 pub struct SettingsWindowView {
     workspace: Entity<WorkspaceModel>,
@@ -166,6 +168,7 @@ impl SettingsWindowView {
             ws_close.update(cx, |ws, _| {
                 ws.settings_window = None;
             });
+            schedule_idle_memory_trim(ws_close.clone(), cx);
             true
         });
 
@@ -210,6 +213,7 @@ impl SettingsWindowView {
         self.workspace.update(cx, |ws, _| {
             ws.settings_window = None;
         });
+        schedule_idle_memory_trim(self.workspace.clone(), cx);
         window.remove_window();
     }
 
@@ -223,6 +227,7 @@ impl SettingsWindowView {
                 self.workspace.update(cx, |ws, _| {
                     ws.settings_window = None;
                 });
+                schedule_idle_memory_trim(self.workspace.clone(), cx);
                 window.remove_window();
                 cx.stop_propagation();
             }
@@ -946,7 +951,10 @@ impl SettingsWindowView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
+                                .w_full()
                                 .text_size(px(12.0))
+                                .line_height(px(17.0))
                                 .text_color(theme.danger)
                                 .child(t_args(
                                     locale,
@@ -1598,39 +1606,38 @@ impl SettingsWindowView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    let (svc, rt, loc) = {
+                                    let (svc, loc) = {
                                         let ws = this.workspace.read(cx);
-                                        (ws.service.clone(), ws.runtime.clone(), ws.locale)
+                                        (ws.service.clone(), ws.locale)
                                     };
                                     cx.spawn(async move |view, cx| {
-                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                        rt.spawn(async move {
-                                            let res = svc.test_translation_connection(loc).await;
-                                            let _ = tx.send(res);
-                                        });
-                                        if let Ok(res) = rx.await {
-                                            let _ = view.update(cx, |this, cx| {
-                                                match res {
-                                                    Ok(resp) => {
-                                                        let msg = t_args(
-                                                            loc,
-                                                            TextKey::SettingTranslationTestOk,
-                                                            &[("reply", &resp.translated_text)],
-                                                        );
-                                                        this.status_banner = Some((msg, false));
-                                                    }
-                                                    Err(err) => {
-                                                        let msg = t_args(
-                                                            loc,
-                                                            TextKey::SettingTranslationTestFail,
-                                                            &[("error", &err.to_string())],
-                                                        );
-                                                        this.status_banner = Some((msg, true));
-                                                    }
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(
+                                                async move { svc.test_translation_connection(loc) },
+                                            )
+                                            .await;
+                                        let _ = view.update(cx, |this, cx| {
+                                            match res {
+                                                Ok(resp) => {
+                                                    let msg = t_args(
+                                                        loc,
+                                                        TextKey::SettingTranslationTestOk,
+                                                        &[("reply", &resp.translated_text)],
+                                                    );
+                                                    this.status_banner = Some((msg, false));
                                                 }
-                                                cx.notify();
-                                            });
-                                        }
+                                                Err(err) => {
+                                                    let msg = t_args(
+                                                        loc,
+                                                        TextKey::SettingTranslationTestFail,
+                                                        &[("error", &err.to_string())],
+                                                    );
+                                                    this.status_banner = Some((msg, true));
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
                                     })
                                     .detach();
                                 }),
@@ -1944,7 +1951,10 @@ impl Render for SettingsWindowView {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
+                                        .w_full()
                                         .text_size(px(12.0))
+                                        .line_height(px(17.0))
                                         .text_color(if is_err {
                                             theme.danger
                                         } else {
@@ -1954,7 +1964,11 @@ impl Render for SettingsWindowView {
                                 ),
                         )
                     })
-                    .child(content),
+                    .child(div().w_full().min_w_0().child(content).with_animation(
+                        gpui::SharedString::from(format!("settings-tab-{:?}", self.active_tab)),
+                        Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.35 + 0.65 * delta).mt(px((1.0 - delta) * 4.0)),
+                    )),
             )
     }
 }
@@ -1972,6 +1986,8 @@ fn section_label(theme: ThemeTokens, label: &'static str) -> AnyElement {
 /// Grouped setting card with crisp 1px internal dividers between rows (never nested).
 fn setting_card(theme: ThemeTokens, rows: Vec<AnyElement>) -> AnyElement {
     let mut container = div()
+        .w_full()
+        .min_w_0()
         .rounded(px(RADIUS_CARD))
         .bg(theme.card_bg)
         .border_1()
@@ -1995,6 +2011,8 @@ fn card_control_row(
     control: impl IntoElement,
 ) -> AnyElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -2004,6 +2022,7 @@ fn card_control_row(
         .py(px(11.0))
         .child(
             div()
+                .min_w_0()
                 .text_size(px(13.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_primary)
@@ -2073,6 +2092,8 @@ fn radio_card_row(
 ) -> AnyElement {
     div()
         .id(gpui::SharedString::from(id))
+        .w_full()
+        .min_w_0()
         .cursor_pointer()
         .flex()
         .items_center()
@@ -2081,7 +2102,7 @@ fn radio_card_row(
         .px(px(14.0))
         .py(px(11.0))
         .bg(if active {
-            theme.row_selected_bg.opacity(0.55)
+            theme.row_selected_bg.opacity(0.65)
         } else {
             gpui::transparent_black()
         })
@@ -2089,6 +2110,9 @@ fn radio_card_row(
         .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .w_full()
                 .text_size(px(13.0))
                 .font_weight(if active {
                     gpui::FontWeight::MEDIUM
@@ -2128,13 +2152,18 @@ fn toggle_card_row(
     theme: ThemeTokens,
     on_toggle: impl Fn(&mut gpui::App) + 'static,
 ) -> AnyElement {
+    let spring_id = gpui::SharedString::from(format!("switch-knob-{id}"));
+    let target_x = if checked { 16.0 } else { 0.0 };
+
     div()
         .id(id)
+        .w_full()
+        .min_w_0()
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .px(px(14.0))
         .py(px(11.0))
         .hover(|s| s.bg(theme.row_hover_bg))
@@ -2142,11 +2171,14 @@ fn toggle_card_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
@@ -2155,6 +2187,8 @@ fn toggle_card_row(
                 .when_some(description, |el, desc| {
                     el.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(11.5))
                             .line_height(px(16.5))
                             .text_color(theme.text_tertiary)
@@ -2171,8 +2205,6 @@ fn toggle_card_row(
                 .p(px(2.0))
                 .flex()
                 .items_center()
-                .justify_end()
-                .when(!checked, |el| el.justify_start())
                 .bg(if checked {
                     theme.accent
                 } else {
@@ -2183,7 +2215,12 @@ fn toggle_card_row(
                         .size(px(18.0))
                         .rounded_full()
                         .bg(gpui::white())
-                        .shadow(theme.control_lift_shadow()),
+                        .shadow(theme.control_lift_shadow())
+                        .with_spring(
+                            spring_id,
+                            SpringAnimation::new(SpringConfig::new(340.0, 28.0, 1.0)).to(target_x),
+                            |el, x| el.ml(px(x.clamp(0.0, 16.0))),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2196,6 +2233,8 @@ fn form_field_row(
     success_hint: Option<&'static str>,
 ) -> AnyElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(6.0))
@@ -2218,7 +2257,7 @@ fn form_field_row(
                     .text_size(px(11.5))
                     .text_color(theme.success)
                     .child(icon(Icon::Check, 11.5, theme.success))
-                    .child(hint),
+                    .child(div().min_w_0().w_full().child(hint)),
             )
         })
         .into_any_element()
@@ -2226,19 +2265,25 @@ fn form_field_row(
 
 fn stat_card_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(12.0))
         .px(px(14.0))
         .py(px(11.0))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(13.0))
                 .text_color(theme.text_secondary)
                 .child(label),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .font_family("monospace")
                 .text_size(px(13.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)

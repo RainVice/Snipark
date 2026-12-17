@@ -15,7 +15,6 @@ snipark-storage.workspace = true
 snipark-ui.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

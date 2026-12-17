@@ -16,7 +16,6 @@ gpui.workspace = true
 unicode-segmentation.workspace = true
 raw-window-handle.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 
 [lints]

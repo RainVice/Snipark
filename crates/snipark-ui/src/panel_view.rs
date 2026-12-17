@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, ScrollStrategy,
-    Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
+    ease_out_quint, prelude::*, px, uniform_list,
 };
 
 use snipark_application::TranslationViewState;
@@ -17,8 +20,8 @@ use crate::preview_view::{
 use crate::text_input::TextInput;
 use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
-    DismissPanel, WorkspaceModel, close_panel_and_preview, open_settings_window,
-    schedule_dual_window_blur_check,
+    DismissPanel, WorkspaceModel, close_panel_and_preview_from, open_settings_window,
+    schedule_dual_window_blur_check, schedule_idle_memory_trim,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,10 +145,11 @@ impl MainPanelView {
         });
 
         let ws_close = workspace.clone();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             ws_close.update(cx, |ws, cx| {
-                close_panel_and_preview(ws, cx);
+                close_panel_and_preview_from(ws, Some(window), cx);
             });
+            schedule_idle_memory_trim(ws_close.clone(), cx);
             true
         });
 
@@ -176,7 +180,7 @@ impl MainPanelView {
             .is_focused(window)
     }
 
-    /// Unified hierarchical Esc handler (`doc/02-interaction.md`):
+    /// Unified hierarchical Esc handler (`doc/02-interaction.md` / D13):
     /// IME composition (handled by OS) -> active overlay -> translation -> search query -> close panel.
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_any_input_composing_ime(cx) {
@@ -193,18 +197,17 @@ impl MainPanelView {
             TranslationViewState::Idle
         );
         if in_translation {
-            self.workspace.update(cx, |ws, cx| {
-                ws.translation.return_to_original();
-                cx.notify();
-            });
+            self.workspace
+                .update(cx, |ws, cx| ws.return_translation_to_original(cx));
         } else if !self.search_input.read(cx).text().is_empty() {
             self.search_input
                 .update(cx, |inp, cx| inp.clear(window, cx));
             window.focus(&self.focus_handle, cx);
         } else {
             self.workspace.update(cx, |ws, cx| {
-                close_panel_and_preview(ws, cx);
+                close_panel_and_preview_from(ws, Some(window), cx);
             });
+            schedule_idle_memory_trim(self.workspace.clone(), cx);
         }
     }
 
@@ -323,13 +326,13 @@ impl MainPanelView {
                 let plain = ks.modifiers.shift;
                 let keep = primary;
                 self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(plain, true, keep, cx);
+                    ws.execute_paste_or_copy(plain, true, keep, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
             "c" if primary && !search_focused => {
                 self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(false, false, false, cx);
+                    ws.execute_paste_or_copy(false, false, false, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
@@ -371,10 +374,8 @@ impl MainPanelView {
                 cx.stop_propagation();
             }
             "space" if !search_focused => {
-                self.workspace.update(cx, |ws, cx| {
-                    ws.large_preview = !ws.large_preview;
-                    cx.notify();
-                });
+                self.workspace
+                    .update(cx, |ws, cx| ws.toggle_large_preview(cx));
                 cx.stop_propagation();
             }
             "delete" | "backspace" if !search_focused => {
@@ -387,8 +388,9 @@ impl MainPanelView {
             }
             k if primary && k.len() == 1 && k.chars().all(|c| ('1'..='9').contains(&c)) => {
                 if let Ok(digit) = k.parse::<u8>() {
-                    self.workspace
-                        .update(cx, |ws, cx| ws.quick_paste_visible(digit, cx));
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.quick_paste_visible(digit, Some(window), cx);
+                    });
                 }
                 cx.stop_propagation();
             }
@@ -1219,9 +1221,9 @@ impl MainPanelView {
                             Icon::Clipboard,
                             t(locale, TextKey::CmdPaste).into(),
                             false,
-                            Box::new(|this, _, cx| {
+                            Box::new(|this, window, cx| {
                                 this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(false, true, false, cx);
+                                    ws.execute_paste_or_copy(false, true, false, Some(window), cx);
                                 });
                             }),
                         ))
@@ -1230,9 +1232,9 @@ impl MainPanelView {
                             Icon::FileText,
                             t(locale, TextKey::CmdPastePlain).into(),
                             false,
-                            Box::new(|this, _, cx| {
+                            Box::new(|this, window, cx| {
                                 this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(true, true, false, cx);
+                                    ws.execute_paste_or_copy(true, true, false, Some(window), cx);
                                 });
                             }),
                         ))
@@ -1241,9 +1243,9 @@ impl MainPanelView {
                             Icon::Copy,
                             t(locale, TextKey::CmdCopy).into(),
                             false,
-                            Box::new(|this, _, cx| {
+                            Box::new(|this, window, cx| {
                                 this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(false, false, false, cx);
+                                    ws.execute_paste_or_copy(false, false, false, Some(window), cx);
                                 });
                             }),
                         ))
@@ -1701,8 +1703,7 @@ impl Render for MainPanelView {
             let ws = self.workspace.read(cx);
             let show_emb = ws.settings.preview_mode == PreviewDisplayMode::Embedded
                 || (ws.settings.preview_mode == PreviewDisplayMode::FloatingBubble
-                    && ws.preview_side == PlacementSide::Embedded)
-                || ws.large_preview;
+                    && ws.preview_side == PlacementSide::Embedded);
             (
                 ws.settings.theme,
                 ws.locale,
@@ -1728,248 +1729,268 @@ impl Render for MainPanelView {
         let ws_undo = self.workspace.clone();
         let overlay = self.render_overlay(theme, locale, cx);
 
-        // Full-bleed opaque backdrop prevents any dark corner triangles under Win11 DWMWCP_ROUND / macOS clip
-        div().size_full().bg(theme.panel_bg).child(
-            div()
-                .id("snipark-main-panel")
-                .track_focus(&self.focus_handle)
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .rounded(px(8.0))
-                .bg(theme.panel_bg)
-                .border_1()
-                .border_color(theme.border)
-                .text_color(theme.text_primary)
-                .overflow_hidden()
-                .on_action(cx.listener(Self::on_dismiss_action))
-                .on_key_down(cx.listener(Self::on_key_down))
-                .when(show_onboarding, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .bg(theme.accent_soft)
-                            .border_b_1()
-                            .border_color(theme.divider)
-                            .child(
+        // Single-layer translucent glass panel over OS Acrylic/Vibrancy backdrop (no double alpha)
+        div()
+            .id("snipark-main-panel")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(theme.panel_bg)
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text_primary)
+            .overflow_hidden()
+            .on_action(cx.listener(Self::on_dismiss_action))
+            .on_key_down(cx.listener(Self::on_key_down))
+            // Subtle 1px top specular highlight for crisp frosted-glass depth
+            .child(div().h(px(1.0)).w_full().bg(theme.glass_highlight))
+            .when(show_onboarding, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .bg(theme.accent_soft)
+                        .border_b_1()
+                        .border_color(theme.divider)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(icon(Icon::Sparkles, 13.5, theme.accent))
+                                .child(t(locale, TextKey::OnboardingTitle)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(theme.text_primary)
+                                .child(t_args(
+                                    locale,
+                                    TextKey::OnboardingBody,
+                                    &[("hotkey", &toggle_hotkey)],
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .pt(px(2.0))
+                                .child(
+                                    div()
+                                        .id("onboarding-dismiss")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_CHIP))
+                                        .bg(theme.accent)
+                                        .hover(|s| s.opacity(0.92))
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_on_accent)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            ws_onb_ok.update(cx, |ws, cx| {
+                                                let mut next = ws.settings.clone();
+                                                next.onboarding_completed = true;
+                                                ws.apply_settings(next, false, cx);
+                                            });
+                                        })
+                                        .child(t(locale, TextKey::OnboardingDismiss)),
+                                )
+                                .child(
+                                    div()
+                                        .id("onboarding-privacy")
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(RADIUS_CHIP))
+                                        .bg(theme.panel_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .hover(|s| s.bg(theme.row_hover_bg))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_primary)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            open_settings_window(ws_onb_priv.clone(), cx);
+                                        })
+                                        .child(t(locale, TextKey::OnboardingPrivacyBtn)),
+                                ),
+                        ),
+                )
+            })
+            .when(is_paused, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(theme.warning_soft)
+                        .border_b_1()
+                        .border_color(theme.divider)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.warning)
+                                .child(icon(Icon::Pause, 13.0, theme.warning))
+                                .child(t(locale, TextKey::PausedBannerTitle)),
+                        )
+                        .child(
+                            div()
+                                .id("paused-resume-btn")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(RADIUS_CHIP))
+                                .bg(theme.accent)
+                                .hover(|s| s.opacity(0.92))
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.text_on_accent)
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    ws_resume.update(cx, |ws, cx| {
+                                        let _ = ws.service.resume_capture();
+                                        ws.settings = ws.service.settings();
+                                        ws.tray_needs_refresh = true;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(Icon::Play, 10.0, theme.text_on_accent))
+                                .child(t(locale, TextKey::PausedBannerResume)),
+                        ),
+                )
+            })
+            .child(self.render_command_top_bar(theme, locale, window, cx))
+            .child(self.render_category_bar(theme, locale, cx))
+            .child(self.render_list(theme, locale, cx))
+            .when(show_embedded_preview, |el| {
+                el.child(
+                    div()
+                        .h(px(154.0))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.elevated_bg)
+                        .flex()
+                        .flex_col()
+                        .child(render_preview_body(
+                            self.workspace.clone(),
+                            theme,
+                            locale,
+                            hide_preview,
+                            selected,
+                            translation_state,
+                            force_load_id,
+                            data_dir,
+                        )),
+                )
+            })
+            .when_some(toast, |el, notice| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(if notice.is_error {
+                            theme.danger_soft
+                        } else {
+                            theme.accent_soft
+                        })
+                        .border_t_1()
+                        .border_color(theme.divider)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(icon(
+                                    if notice.is_error {
+                                        Icon::AlertTriangle
+                                    } else {
+                                        Icon::Check
+                                    },
+                                    13.0,
+                                    if notice.is_error {
+                                        theme.danger
+                                    } else {
+                                        theme.accent
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(if notice.is_error {
+                                            theme.danger
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(notice.message),
+                                ),
+                        )
+                        .when(notice.show_undo, |el| {
+                            el.child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.accent)
-                                    .child(icon(Icon::Sparkles, 13.5, theme.accent))
-                                    .child(t(locale, TextKey::OnboardingTitle)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(theme.text_primary)
-                                    .child(t_args(
-                                        locale,
-                                        TextKey::OnboardingBody,
-                                        &[("hotkey", &toggle_hotkey)],
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.0))
-                                    .pt(px(2.0))
-                                    .child(
-                                        div()
-                                            .id("onboarding-dismiss")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(RADIUS_CHIP))
-                                            .bg(theme.accent)
-                                            .hover(|s| s.opacity(0.92))
-                                            .text_size(px(11.5))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.text_on_accent)
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                ws_onb_ok.update(cx, |ws, cx| {
-                                                    let mut next = ws.settings.clone();
-                                                    next.onboarding_completed = true;
-                                                    ws.apply_settings(next, false, cx);
-                                                });
-                                            })
-                                            .child(t(locale, TextKey::OnboardingDismiss)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("onboarding-privacy")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(RADIUS_CHIP))
-                                            .bg(theme.panel_bg)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .hover(|s| s.bg(theme.row_hover_bg))
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_primary)
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                open_settings_window(ws_onb_priv.clone(), cx);
-                                            })
-                                            .child(t(locale, TextKey::OnboardingPrivacyBtn)),
-                                    ),
-                            ),
-                    )
-                })
-                .when(is_paused, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .bg(theme.warning_soft)
-                            .border_b_1()
-                            .border_color(theme.divider)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.warning)
-                                    .child(icon(Icon::Pause, 13.0, theme.warning))
-                                    .child(t(locale, TextKey::PausedBannerTitle)),
-                            )
-                            .child(
-                                div()
-                                    .id("paused-resume-btn")
+                                    .id("toast-undo-btn")
                                     .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(RADIUS_CHIP))
                                     .bg(theme.accent)
-                                    .hover(|s| s.opacity(0.92))
                                     .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(theme.text_on_accent)
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        ws_resume.update(cx, |ws, cx| {
-                                            let _ = ws.service.resume_capture();
-                                            ws.settings = ws.service.settings();
-                                            ws.tray_needs_refresh = true;
-                                            cx.notify();
-                                        });
+                                        ws_undo.update(cx, |ws, cx| ws.undo_delete(cx));
                                     })
-                                    .child(icon(Icon::Play, 10.0, theme.text_on_accent))
-                                    .child(t(locale, TextKey::PausedBannerResume)),
-                            ),
-                    )
-                })
-                .child(self.render_command_top_bar(theme, locale, window, cx))
-                .child(self.render_category_bar(theme, locale, cx))
-                .child(self.render_list(theme, locale, cx))
-                .when(show_embedded_preview, |el| {
-                    el.child(
-                        div()
-                            .h(px(154.0))
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .bg(theme.elevated_bg)
-                            .flex()
-                            .flex_col()
-                            .child(render_preview_body(
-                                self.workspace.clone(),
-                                theme,
-                                locale,
-                                hide_preview,
-                                selected,
-                                translation_state,
-                                force_load_id,
-                                data_dir,
-                            )),
-                    )
-                })
-                .when_some(toast, |el, notice| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .bg(if notice.is_error {
-                                theme.danger_soft
-                            } else {
-                                theme.accent_soft
-                            })
-                            .border_t_1()
-                            .border_color(theme.divider)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .child(icon(
-                                        if notice.is_error {
-                                            Icon::AlertTriangle
-                                        } else {
-                                            Icon::Check
-                                        },
-                                        13.0,
-                                        if notice.is_error {
-                                            theme.danger
-                                        } else {
-                                            theme.accent
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .text_color(if notice.is_error {
-                                                theme.danger
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .child(notice.message),
-                                    ),
+                                    .child(t(locale, TextKey::CmdUndo)),
                             )
-                            .when(notice.show_undo, |el| {
-                                el.child(
-                                    div()
-                                        .id("toast-undo-btn")
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(RADIUS_CHIP))
-                                        .bg(theme.accent)
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_on_accent)
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            ws_undo.update(cx, |ws, cx| ws.undo_delete(cx));
-                                        })
-                                        .child(t(locale, TextKey::CmdUndo)),
-                                )
-                            }),
-                    )
-                })
-                .child(self.render_footer(theme, locale, cx))
-                .when_some(overlay, |el, ov| el.child(ov)),
-        )
+                        })
+                        .with_animation(
+                            "toast-enter",
+                            Animation::new(Duration::from_millis(130))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 4.0)),
+                        ),
+                )
+            })
+            .child(self.render_footer(theme, locale, cx))
+            .when_some(overlay, |el, ov| {
+                el.child(div().absolute().inset_0().child(ov).with_animation(
+                    "overlay-enter",
+                    Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                ))
+            })
+            .with_animation(
+                "panel-enter",
+                Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(0.25 + 0.75 * delta).mt(px((1.0 - delta) * 6.0)),
+            )
     }
 }
 
@@ -2083,10 +2104,12 @@ fn render_entry_row(
 
     div()
         .id(gpui::SharedString::from(format!("row-{ix}")))
+        .relative()
         .cursor_pointer()
         .h(px(DEFAULT_ROW_HEIGHT))
         .w_full()
-        .px(px(9.0))
+        .pl(px(11.0))
+        .pr(px(9.0))
         .flex()
         .items_center()
         .gap(px(10.0))
@@ -2109,11 +2132,11 @@ fn render_entry_row(
                 s.bg(theme.row_hover_bg)
             }
         })
-        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             ws_click.update(cx, |ws, cx| {
                 ws.select_index(ix, cx);
                 if event.click_count >= 2 {
-                    ws.execute_paste_or_copy(false, true, false, cx);
+                    ws.execute_paste_or_copy(false, true, false, Some(window), cx);
                 }
             });
         })
@@ -2124,6 +2147,19 @@ fn render_entry_row(
                 this.overlay = ActiveOverlay::ContextMenu(eid);
                 cx.notify();
             });
+        })
+        // Crisp 3px left accent rail when selected for instant keyboard focus tracking
+        .when(selected, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(3.0))
+                    .top(px(13.0))
+                    .bottom(px(13.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(theme.accent),
+            )
         })
         .child(leading_tile)
         // Center 2-line typographic hierarchy

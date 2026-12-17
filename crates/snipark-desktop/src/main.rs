@@ -56,18 +56,6 @@ fn main() {
         }
     };
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            tracing::error!("failed to build tokio runtime: {err}");
-            return;
-        }
-    };
-    let rt_handle = runtime.handle().clone();
-
     // Bounded channel prevents memory growth under clipboard bursts (04-architecture.md)
     let (tx, rx) = mpsc::sync_channel(128);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -89,7 +77,6 @@ fn main() {
 
             SniparkAppController::bootstrap(
                 service_for_run,
-                rt_handle,
                 data_dir,
                 rx,
                 stop_for_run,
@@ -100,9 +87,9 @@ fn main() {
 
     // Clean orderly shutdown (07-product.md)
     stop_flag.store(true, Ordering::Relaxed);
+    snipark_platform::signal_clipboard_listener_stop();
     if let Some(handle) = listener_handle {
         let _ = handle.join();
     }
     service.shutdown_checkpoint();
-    drop(runtime);
 }

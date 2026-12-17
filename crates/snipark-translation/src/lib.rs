@@ -156,7 +156,7 @@ impl OpenAiCompatibleTranslator {
         Url::parse(&url_str).map_err(|e| TranslationError::InvalidEndpoint(e.to_string()))
     }
 
-    pub async fn translate(
+    pub fn translate(
         &self,
         settings: &TranslationSettings,
         api_key: Option<&str>,
@@ -183,11 +183,11 @@ impl OpenAiCompatibleTranslator {
             });
         }
 
-        self.send_request(settings, api_key, req).await
+        self.send_request(settings, api_key, req)
     }
 
-    /// Tests connectivity strictly with synthetic text (`"Hello"`), respecting `offline_only`.
-    pub async fn test_connection(
+    /// Tests connectivity strictly with synthetic text (`"Hello, Snipark!"`), respecting `offline_only`.
+    pub fn test_connection(
         &self,
         settings: &TranslationSettings,
         api_key: Option<&str>,
@@ -208,104 +208,93 @@ impl OpenAiCompatibleTranslator {
             is_sensitive: false,
             sensitive_confirmed: true,
         };
-        self.send_request(settings, api_key, &req).await
+        self.send_request(settings, api_key, &req)
     }
 
-    async fn send_request(
+    fn send_request(
         &self,
         settings: &TranslationSettings,
         api_key: Option<&str>,
         req: &TranslationRequest,
     ) -> Result<TranslationResponse, TranslationError> {
         let url = Self::resolve_chat_url(&settings.endpoint_url)?;
-        let url_str = url.to_string();
         let system_prompt = format!(
             "You are a precise translator. Translate the user text into {}. Preserve line breaks and code formatting. Return ONLY the translated plain text with no commentary.",
             req.target_lang_name
         );
         let model = if settings.model.trim().is_empty() {
-            "gpt-4o-mini".to_string()
+            "gpt-4o-mini"
         } else {
-            settings.model.trim().to_string()
+            settings.model.trim()
         };
-        let user_text = req.text.clone();
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        let bearer_key = api_key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(ToOwned::to_owned);
-        let request_id = req.request_id.clone();
-        let target_lang_code = req.target_lang_code.clone();
-        let agent = self.agent.clone();
+        let bearer_key = api_key.map(str::trim).filter(|k| !k.is_empty());
 
-        tokio::task::spawn_blocking(move || {
-            let body = ChatCompletionRequest {
-                model: &model,
-                temperature: 0.1,
-                messages: vec![
-                    ChatMessage {
-                        role: "system",
-                        content: &system_prompt,
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: &user_text,
-                    },
-                ],
-            };
+        let body = ChatCompletionRequest {
+            model,
+            temperature: 0.1,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: &system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: &req.text,
+                },
+            ],
+        };
 
-            let mut builder = agent
-                .post(url_str.as_str())
-                .config()
-                .timeout_global(Some(timeout))
-                .build();
-            if let Some(key) = bearer_key {
-                builder = builder.header("Authorization", format!("Bearer {key}"));
-            }
+        let mut builder = self
+            .agent
+            .post(url.as_str())
+            .config()
+            .timeout_global(Some(timeout))
+            .build();
+        if let Some(key) = bearer_key {
+            builder = builder.header("Authorization", format!("Bearer {key}"));
+        }
 
-            let mut resp = builder.send_json(&body).map_err(|err| match err {
-                ureq::Error::Timeout(_) => TranslationError::Timeout,
-                other => TranslationError::Network(other.to_string()),
-            })?;
+        let mut resp = builder.send_json(&body).map_err(|err| match err {
+            ureq::Error::Timeout(_) => TranslationError::Timeout,
+            other => TranslationError::Network(other.to_string()),
+        })?;
 
-            let status = resp.status().as_u16();
-            if status == 401 || status == 403 {
-                return Err(TranslationError::AuthFailed);
-            }
-            if status == 429 {
-                return Err(TranslationError::RateLimited);
-            }
-            if !resp.status().is_success() {
-                let raw = resp.body_mut().read_to_string().unwrap_or_default();
-                let truncated: String = raw.chars().take(200).collect();
-                return Err(TranslationError::ProviderError {
-                    status,
-                    detail: truncated,
-                });
-            }
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(TranslationError::AuthFailed);
+        }
+        if status == 429 {
+            return Err(TranslationError::RateLimited);
+        }
+        if !resp.status().is_success() {
+            let raw = resp.body_mut().read_to_string().unwrap_or_default();
+            let truncated: String = raw.chars().take(200).collect();
+            return Err(TranslationError::ProviderError {
+                status,
+                detail: truncated,
+            });
+        }
 
-            let parsed: ChatCompletionResponse = resp
-                .body_mut()
-                .read_json()
-                .map_err(|e| TranslationError::Network(e.to_string()))?;
+        let parsed: ChatCompletionResponse = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| TranslationError::Network(e.to_string()))?;
 
-            let content = parsed
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.message.content)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or(TranslationError::EmptyResponse)?;
+        let content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or(TranslationError::EmptyResponse)?;
 
-            Ok(TranslationResponse {
-                request_id,
-                translated_text: content,
-                target_lang_code,
-            })
+        Ok(TranslationResponse {
+            request_id: req.request_id.clone(),
+            translated_text: content,
+            target_lang_code: req.target_lang_code.clone(),
         })
-        .await
-        .map_err(|e| TranslationError::Network(e.to_string()))?
     }
 }
 
@@ -316,8 +305,8 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn enforces_offline_sensitive_and_https_gates() {
+    #[test]
+    fn enforces_offline_sensitive_and_https_gates() {
         let translator = OpenAiCompatibleTranslator::new();
         let mut settings = TranslationSettings {
             enabled: true,
@@ -329,7 +318,7 @@ mod tests {
 
         let req = TranslationRequest::new("hello", &settings, ResolvedLocale::ZhCn, false, false);
         assert_eq!(
-            translator.translate(&settings, Some("sk-test"), &req).await,
+            translator.translate(&settings, Some("sk-test"), &req),
             Err(TranslationError::OfflineModeBlocked)
         );
 
@@ -337,9 +326,7 @@ mod tests {
         let sensitive_req =
             TranslationRequest::new("secret-pass", &settings, ResolvedLocale::ZhCn, true, false);
         assert_eq!(
-            translator
-                .translate(&settings, Some("sk-test"), &sensitive_req)
-                .await,
+            translator.translate(&settings, Some("sk-test"), &sensitive_req),
             Err(TranslationError::SensitiveConfirmationRequired)
         );
 
@@ -347,9 +334,7 @@ mod tests {
         let plain_req =
             TranslationRequest::new("hello", &settings, ResolvedLocale::ZhCn, false, false);
         assert_eq!(
-            translator
-                .translate(&settings, Some("sk-test"), &plain_req)
-                .await,
+            translator.translate(&settings, Some("sk-test"), &plain_req),
             Err(TranslationError::InsecureEndpoint)
         );
     }
@@ -432,12 +417,15 @@ mod tests {
             false,
             false,
         );
-        let res = translator
-            .translate(&settings, Some("sk-local"), &req)
-            .await
-            .unwrap();
+        let expected_id = req.request_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            translator.translate(&settings, Some("sk-local"), &req)
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(res.translated_text, "你好，Snipark");
-        assert_eq!(res.request_id, req.request_id);
+        assert_eq!(res.request_id, expected_id);
         let _ = server.await;
     }
 
@@ -456,10 +444,12 @@ mod tests {
             };
             let req =
                 TranslationRequest::new("hello", &settings, ResolvedLocale::EnUs, false, false);
-            let err = translator
-                .translate(&settings, Some("sk-local"), &req)
-                .await
-                .unwrap_err();
+            let err = tokio::task::spawn_blocking(move || {
+                translator.translate(&settings, Some("sk-local"), &req)
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
             let _ = server.await;
             err
         }

@@ -635,10 +635,7 @@ impl ClipboardService {
             .is_some_and(|s| !s.trim().is_empty())
     }
 
-    pub async fn translate_text(
-        &self,
-        req: TranslationRequest,
-    ) -> Result<TranslationResponse, AppError> {
+    pub fn translate_text(&self, req: TranslationRequest) -> Result<TranslationResponse, AppError> {
         let settings = self.settings().translation;
         let api_key = self
             .secrets
@@ -647,12 +644,11 @@ impl ClipboardService {
             .flatten();
         let resp = self
             .translator
-            .translate(&settings, api_key.as_deref(), &req)
-            .await?;
+            .translate(&settings, api_key.as_deref(), &req)?;
         Ok(resp)
     }
 
-    pub async fn test_translation_connection(
+    pub fn test_translation_connection(
         &self,
         ui_locale: ResolvedLocale,
     ) -> Result<TranslationResponse, AppError> {
@@ -664,8 +660,7 @@ impl ClipboardService {
             .flatten();
         let resp = self
             .translator
-            .test_connection(&settings, api_key.as_deref(), ui_locale)
-            .await?;
+            .test_connection(&settings, api_key.as_deref(), ui_locale)?;
         Ok(resp)
     }
 
@@ -679,6 +674,12 @@ impl ClipboardService {
     pub fn vacuum_and_clean(&self) -> Result<u64, AppError> {
         let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
         Ok(storage.vacuum_and_clean()?)
+    }
+
+    pub fn release_idle_memory(&self) {
+        if let Ok(storage) = self.storage.lock() {
+            let _ = storage.release_idle_memory();
+        }
     }
 
     pub fn shutdown_checkpoint(&self) {
