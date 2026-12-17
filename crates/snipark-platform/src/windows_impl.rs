@@ -340,14 +340,16 @@ pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Op
             return None;
         }
 
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: phys_w,
-            biHeight: -phys_h, // Top-down DIB row order
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: phys_w,
+                biHeight: -phys_h, // Top-down DIB row order
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -388,7 +390,12 @@ pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Op
             let byte_len = pixel_count * 4;
             let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len);
             let mut rgba = vec![0u8; byte_len];
-            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            for (dst_px, src_px) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0.iter())
+            {
                 dst_px[0] = src_px[2]; // R
                 dst_px[1] = src_px[1]; // G
                 dst_px[2] = src_px[0]; // B
