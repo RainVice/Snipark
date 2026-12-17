@@ -26,7 +26,8 @@ use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     BackdropRgba, ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction,
     TrayStatus, capture_screen_region_rgba, configure_floating_window, display_id_from_work_area,
-    force_activate_floating_window, position_floating_window,
+    force_activate_floating_window, is_any_floating_window_foreground, native_window_token,
+    position_floating_window,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
@@ -80,10 +81,12 @@ pub struct WorkspaceModel {
     pub translation: TranslationSession,
     pub toast: Option<ToastNotice>,
 
-    // Dual-window coordination (P08 / Q05 / D13 / D14)
+    // Dual-window coordination (P08 / Q05 / D13 / D14 / D15)
     pub panel_window: Option<AnyWindowHandle>,
     pub preview_window: Option<AnyWindowHandle>,
     pub settings_window: Option<AnyWindowHandle>,
+    pub panel_native_token: Option<usize>,
+    pub preview_native_token: Option<usize>,
     pub opening_panel: bool,
     pub opening_preview: bool,
     pub panel_bounds: Rect,
@@ -144,6 +147,8 @@ impl WorkspaceModel {
             panel_window: None,
             preview_window: None,
             settings_window: None,
+            panel_native_token: None,
+            preview_native_token: None,
             opening_panel: false,
             opening_preview: false,
             panel_bounds: Rect::new(120.0, 120.0, 480.0, 440.0),
@@ -172,6 +177,17 @@ impl WorkspaceModel {
     pub fn bump_idle_trim_generation(&mut self) -> u64 {
         self.idle_trim_generation = self.idle_trim_generation.wrapping_add(1);
         self.idle_trim_generation
+    }
+
+    pub fn floating_window_tokens(&self) -> Vec<usize> {
+        let mut tokens = Vec::with_capacity(2);
+        if let Some(tok) = self.panel_native_token {
+            tokens.push(tok);
+        }
+        if let Some(tok) = self.preview_native_token {
+            tokens.push(tok);
+        }
+        tokens
     }
 
     pub fn displayed_bubble_entry(&self) -> Option<&Entry> {
@@ -918,6 +934,7 @@ impl SniparkAppController {
         cx.spawn(async move |cx| {
             let mut tray = tray;
             let mut hotkeys = hotkeys;
+            let mut outside_fg_ticks: u8 = 0;
 
             while !stop_poll.load(Ordering::Relaxed) {
                 let ui_open = cx.update(|cx| ws_poll.read(cx).has_any_window_open());
@@ -1064,6 +1081,39 @@ impl SniparkAppController {
                             ws.show_toast(msg, true, false, cx);
                         });
                     }
+
+                    // OS-authoritative foreground watchdog (D15): guarantees clicking outside
+                    // (desktop, taskbar, browser, IDE, Settings, etc.) closes unpinned panel +
+                    // bubble within ~60ms even when WM_ACTIVATE was dropped or initial focus raced.
+                    let watch_tokens = {
+                        let ws = ws_poll.read(cx);
+                        let past_settle = ws
+                            .last_open_instant
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(220));
+                        if ws.panel_window.is_some()
+                            && !ws.opening_panel
+                            && !ws.settings.pinned_window
+                            && past_settle
+                        {
+                            ws.floating_window_tokens()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !watch_tokens.is_empty() && !is_any_floating_window_foreground(&watch_tokens)
+                    {
+                        outside_fg_ticks = outside_fg_ticks.saturating_add(1);
+                        if outside_fg_ticks >= 2 {
+                            outside_fg_ticks = 0;
+                            let trim_gen = ws_poll.update(cx, |ws, cx| {
+                                close_panel_and_preview(ws, cx);
+                                ws.bump_idle_trim_generation()
+                            });
+                            spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
+                        }
+                    } else {
+                        outside_fg_ticks = 0;
+                    }
                 });
             }
         })
@@ -1123,6 +1173,8 @@ pub fn close_panel_and_preview_from(
     ws.large_preview = false;
     ws.panel_active = false;
     ws.preview_active = false;
+    ws.panel_native_token = None;
+    ws.preview_native_token = None;
     ws.opening_panel = false;
     ws.opening_preview = false;
     ws.bubble_bounds = None;
@@ -1420,15 +1472,19 @@ fn open_bubble_window_now(
             ..Default::default()
         },
         move |window, cx| {
+            let mut preview_token = None;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                configure_floating_window(raw.as_raw(), true, &glass_for_win);
-                position_floating_window(raw.as_raw(), win_pb, scale);
+                let raw_handle = raw.as_raw();
+                configure_floating_window(raw_handle, true, &glass_for_win);
+                position_floating_window(raw_handle, win_pb, scale);
+                preview_token = native_window_token(raw_handle);
             }
             let handle = window.window_handle();
             let panel_still_open = ws_bubble.update(cx, |ws, _| {
                 ws.opening_preview = false;
                 if ws.panel_window.is_some() && ws.bubble_transition_epoch == expected_epoch {
                     ws.preview_window = Some(handle);
+                    ws.preview_native_token = preview_token;
                     true
                 } else {
                     false
@@ -1734,18 +1790,26 @@ pub fn open_or_toggle_panel(
             ..Default::default()
         },
         move |window, cx| {
+            let mut activated_sync = false;
+            let mut panel_token = None;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                configure_floating_window(raw.as_raw(), false, &glass_for_win);
-                position_floating_window(raw.as_raw(), win_bounds, target_scale);
-                force_activate_floating_window(raw.as_raw());
+                let raw_handle = raw.as_raw();
+                configure_floating_window(raw_handle, false, &glass_for_win);
+                position_floating_window(raw_handle, win_bounds, target_scale);
+                activated_sync = force_activate_floating_window(raw_handle);
+                panel_token = native_window_token(raw_handle);
             }
-            window.activate_window();
+            if !activated_sync {
+                window.activate_window();
+            }
             let appearance = window.appearance();
             let handle = window.window_handle();
+            let active_now = activated_sync || window.is_window_active();
             ws_main.update(cx, |ws, _| {
                 ws.opening_panel = false;
                 ws.panel_window = Some(handle);
-                ws.panel_active = true;
+                ws.panel_native_token = panel_token;
+                ws.panel_active = active_now;
                 ws.panel_bounds = panel_bounds;
                 ws.sync_resolved_appearance(appearance);
             });
@@ -1758,26 +1822,41 @@ pub fn open_or_toggle_panel(
     cx.activate(true);
 }
 
-/// P08 Dual-Window Focus Coordination:
+/// P08 / D15 Dual-Window Focus Coordination:
 /// Schedules a short grace check when either MainPanel or PreviewBubble deactivates.
-/// If focus moved into the sibling window (panel <-> bubble), BOTH stay open!
-/// If focus left Snipark entirely (and window is not pinned), BOTH close synchronously!
+/// Never discards a blur event that arrives during the open settle window — instead waits until
+/// the settle window elapses and verifies OS-authoritative foreground ownership (`panel`/`preview`).
 pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(95))
             .await;
+
+        let remaining_grace = cx.update(|cx| {
+            let ws = workspace.read(cx);
+            ws.last_open_instant.and_then(|t| {
+                Duration::from_millis(220)
+                    .checked_sub(t.elapsed())
+                    .map(|rem| rem + Duration::from_millis(35))
+            })
+        });
+        if let Some(wait) = remaining_grace {
+            cx.background_executor().timer(wait).await;
+        }
+
         cx.update(|cx| {
             let should_close = {
                 let ws = workspace.read(cx);
-                let in_open_grace = ws
-                    .last_open_instant
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
-                !in_open_grace
-                    && !ws.settings.pinned_window
-                    && !ws.panel_active
-                    && !ws.preview_active
-                    && ws.panel_window.is_some()
+                if ws.panel_window.is_none() || ws.settings.pinned_window || ws.opening_panel {
+                    false
+                } else {
+                    let tokens = ws.floating_window_tokens();
+                    if !tokens.is_empty() {
+                        !is_any_floating_window_foreground(&tokens)
+                    } else {
+                        !ws.panel_active && !ws.preview_active
+                    }
+                }
             };
             if should_close {
                 let trim_gen = workspace.update(cx, |ws, cx| {

@@ -25,9 +25,9 @@
    - **Rich Styled Preview (`crates/snipark-ui/src/rich_text.rs`):** Zero-dependency `CF_HTML`/HTML & RTF parser rendering bold, italic, underline, strikethrough, adaptive foreground colors, highlights, and IDE syntax-highlighted monospace code via GPUI `StyledText`.
    - **Tight Aspect-Ratio Image Fitting:** Fits directly to actual PNG/image dimensions (e.g. `799 × 35` strip -> sleek `328 × 40` capsule instead of a giant empty box).
    - **Two-Phase Close → Open Switching Animation:** Switching entries plays an `80` ms close shrink/fade -> closes previous window -> captures clean backdrop -> opens new adapted bubble with a `175` ms `ease_out_quint()` entrance.
-3. **Linear-Style Preferences Window (`800 × 550` px):**
-   - Native Windows 11 `MicaBackdrop` / macOS `Blurred` vibrancy behind a `204` px left navigation sidebar (`sidebar_bg` + `1` px `divider`) covering all 9 M1–M4 sections, including the configurable Liquid Glass panel in **General**.
-   - Grouped `setting_card` containers (`card_bg`, `10` px radius, `1` px internal dividers), `.min_w_0().w_full()` wrap-safe descriptions, segmented controls, tactile optical parameter steppers + progress bars, and `SpringAnimation` pill switches.
+3. **Linear-Style Preferences Window (`800 × 570` px):**
+   - Native Windows 11 `MicaBackdrop` / macOS `Blurred` vibrancy behind a high-opacity anti-bleed workspace (`panel_bg` / `sidebar_bg` / `card_bg` at ~97–98%) and a `204` px left navigation sidebar covering all 9 M1–M4 sections.
+   - **Live Optical Liquid Glass Preview Stage (General Tab):** `480 × 168` px real-time preview powered by the exact same `synthesize_liquid_glass_image` shader, rendering a miniature borderless panel + pure-content bubble over 3 switchable procedural diagnostic backdrops (`Vivid` / `Dark Code` / `Bright Doc`, zero disk writes, dropped on close), paired with clickable stepped-track sliders + fine `−`/`+` steppers and `SpringAnimation` switches.
 4. **Embedded Vector Icons:**
    - All 38 UI icons live in `crates/snipark-ui/src/icons.rs` as embedded `16 × 16` (`1.5` px rounded stroke) SVG bytes exposed via both `svg().data(...)` and `SniparkAssets` (`gpui::AssetSource`).
 
@@ -38,8 +38,8 @@ Single source of truth in `crates/snipark-ui/src/theme.rs`.
 | --- | --- | --- | --- |
 | `solid_panel_bg` | `#F8FAFC` | `#151923` | `Solid` engine floating surface |
 | `glass_veil_bg` | `rgba(248,250,252,0.78)` | `rgba(19,23,36,0.73)` | Fallback translucent veil over macOS ≤15 vibrancy |
-| `panel_bg` | `rgba(246,248,252,0.93)` | `rgba(20,24,36,0.93)` | Settings workspace & modal panels |
-| `elevated_bg` | `rgba(255,255,255,0.95)` | `rgba(29,34,48,0.96)` | Popovers, context menus, modal cards |
+| `panel_bg` | `rgba(246,248,252,0.98)` | `rgba(20,24,36,0.98)` | Anti-bleed Settings workspace & modal panels |
+| `elevated_bg` | `rgba(255,255,255,0.98)` | `rgba(29,34,48,0.98)` | Popovers, context menus, modal cards |
 | `input_bg` | `rgba(15,23,42,0.08)` | `rgba(255,255,255,0.11)` | Borderless search well & segmented track |
 | `row_hover_bg` | `rgba(15,23,42,0.05)` | `rgba(255,255,255,0.07)` | Borderless row hover surface |
 | `row_selected_bg` | `rgba(15,23,42,0.11)` | `rgba(255,255,255,0.14)` | Borderless active keyboard/pointer selection |
@@ -48,14 +48,14 @@ Single source of truth in `crates/snipark-ui/src/theme.rs`.
 | `text_primary` | `#090D16` | `#F8FAFC` | High-contrast primary ink over Liquid Glass |
 | `text_secondary` | `#1E293B` | `rgba(241,245,249,0.87)` | Supporting labels & active tabs |
 | `text_tertiary` | `rgba(15,23,42,0.76)` | `rgba(226,232,240,0.77)` | Metadata, timestamps, keycap labels |
-| `accent` | `#2563EB` | `#60A5FA` | Active rail, underline, primary action |
+| `accent` | `#2563EB` | `#60A5FA` | Active rail, underline, primary action, pinned badge |
 | `danger` / `warning` / `success` | `#DC2626` / `#B45309` / `#047857` | `#FDA4AF` / `#FCD34D` / `#6EE7B7` | Semantic status callouts & badges |
 
 ## Spacing, Geometry, Foreground Priority & Motion
 - **Spacing Scale:** `4`, `8`, `12`, `16`, `24` px base grid.
-- **Dimensions:** Main panel `480 × 440` px · Preview bubble adaptive width `140–380` px × adaptive height `40–360` px · Settings window `800 × 550` px · Row height `48` px · App/type tile `26` px (`7` px radius).
+- **Dimensions:** Main panel `480 × 440` px · Preview bubble adaptive width `140–380` px × adaptive height `40–360` px · Settings window `800 × 570` px · Row height `48` px · App/type tile `26` px (`7` px radius).
 - **Radii:** Main panel `22` px · Preview bubble `18` px · Setting card / popover `10` px · Row / input `8` px · Chip / keycap `4`–`5` px.
-- **Foreground Activation & Crash-Free Close:** Win32 `AttachThreadInput` + `SetWindowPos(HWND_TOPMOST)` + `BringWindowToTop` + `SetForegroundWindow` (macOS `orderFrontRegardless` + `makeKeyAndOrderFront`) surfaces Snipark reliably even over Windows Search. `execute_paste_or_copy` bumps `idle_trim_generation` directly on `&mut WorkspaceModel` and closes sibling handles asynchronously via `cx.defer`, eliminating re-entrant entity double-borrow panics on paste.
+- **Foreground Activation, Auto-Dismiss & Crash-Free Close:** Win32 `AttachThreadInput` + `HWND_TOPMOST` + `BringWindowToTop` + `SetForegroundWindow` + `SetActiveWindow` + `SetFocus` (falling back to GPUI's async activation only if foreground wasn't acquired) ensures instant first-key `Esc` responsiveness without Alt-key jitter. Unpinned panel/bubble auto-dismiss combines grace-rescheduling `schedule_dual_window_blur_check` with an OS-authoritative foreground watchdog (`GetForegroundWindow` / `NSApplication::keyWindow`, 2-tick `~60ms` debounce, zero idle overhead). `execute_paste_or_copy` avoids re-entrant entity double-borrows and closes sibling handles via `cx.defer`.
 - **Purposeful Motion (auto-respects OS `reduce_motion`):**
   - Main panel entrance: `145` ms `ease_out_quint()` opacity + `6` px glide.
   - Preview bubble switch: `80` ms Close shrink/fade → `175` ms Open expand/slide.

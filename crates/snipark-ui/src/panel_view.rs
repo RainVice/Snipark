@@ -620,13 +620,13 @@ impl MainPanelView {
                     .items_center()
                     .justify_center()
                     .bg(if pinned_win {
-                        theme.accent_soft
+                        theme.accent
                     } else {
                         theme.input_bg
                     })
                     .hover(|s| {
                         if pinned_win {
-                            s
+                            s.opacity(0.92)
                         } else {
                             s.bg(theme.row_selected_bg)
                         }
@@ -646,7 +646,7 @@ impl MainPanelView {
                         },
                         14.0,
                         if pinned_win {
-                            theme.accent
+                            theme.text_on_accent
                         } else {
                             theme.text_secondary
                         },

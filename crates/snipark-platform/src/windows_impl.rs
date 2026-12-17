@@ -53,8 +53,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_V,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetActiveWindow,
+    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -465,13 +465,14 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool, _glass:
     }
 }
 
-pub fn force_activate_floating_window(raw: RawWindowHandle) {
+pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
-        return;
+        return false;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Temporarily attaches our input queue to the foreground thread so Win32 permits
-    // immediate foreground activation (cleanly surfacing Snipark and dismissing Windows Search).
+    // immediate foreground + keyboard focus activation (cleanly surfacing Snipark and dismissing
+    // Windows Search) without requiring GPUI's asynchronous synthetic Alt-key hack.
     unsafe {
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
@@ -494,11 +495,30 @@ pub fn force_activate_floating_window(raw: RawWindowHandle) {
         );
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
 
         if attached {
             let _ = AttachThreadInput(fg_tid, cur_tid, false);
         }
+
+        GetForegroundWindow() == hwnd
     }
+}
+
+pub fn native_window_token(raw: RawWindowHandle) -> Option<usize> {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return None;
+    };
+    Some(handle.hwnd.get() as usize)
+}
+
+pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
+    // SAFETY: `GetForegroundWindow` is a side-effect-free Win32 query returning the OS HWND
+    // currently owning keyboard focus; compared purely by integer identity.
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_tok = fg.0 as usize;
+    fg_tok != 0 && tokens.contains(&fg_tok)
 }
 
 pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scale_factor: f32) {

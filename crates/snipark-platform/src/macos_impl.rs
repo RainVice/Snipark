@@ -327,20 +327,53 @@ pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, glass: &
     }
 }
 
-pub fn force_activate_floating_window(raw: RawWindowHandle) {
+pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
     let RawWindowHandle::AppKit(handle) = raw else {
-        return;
+        return false;
     };
     let ns_view_ptr = handle.ns_view.as_ptr().cast::<NSView>();
     if ns_view_ptr.is_null() {
-        return;
+        return false;
     }
     // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread.
     let ns_view = unsafe { &*ns_view_ptr };
     if let Some(window) = ns_view.window() {
         window.orderFrontRegardless();
         window.makeKeyAndOrderFront(None);
+        return true;
     }
+    false
+}
+
+pub fn native_window_token(raw: RawWindowHandle) -> Option<usize> {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return None;
+    };
+    let ns_view_ptr = handle.ns_view.as_ptr().cast::<NSView>();
+    if ns_view_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread;
+    // the returned integer address is only compared against AppKit's live `keyWindow` pointer.
+    let ns_view = unsafe { &*ns_view_ptr };
+    ns_view
+        .window()
+        .map(|w| objc2::rc::Retained::as_ptr(&w) as usize)
+}
+
+pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        return false;
+    }
+    let Some(key_win) = app.keyWindow() else {
+        return false;
+    };
+    let key_ptr = objc2::rc::Retained::as_ptr(&key_win) as usize;
+    tokens.contains(&key_ptr)
 }
 
 pub fn spawn_clipboard_listener(

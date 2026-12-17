@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, SpringAnimation, SpringConfig, Subscription, Window, div, ease_out_quint,
-    prelude::*, px,
+    MouseButton, ObjectFit, SpringAnimation, SpringConfig, Subscription, Window, div,
+    ease_out_quint, img, prelude::*, px,
 };
 
 use snipark_domain::{
@@ -16,6 +16,12 @@ use snipark_i18n::{TextKey, t, t_args};
 use snipark_storage::ClearRange;
 
 use crate::icons::{Icon, icon};
+use crate::liquid_glass::{
+    LiveGlassPreviewFrame, PREVIEW_BUBBLE_H, PREVIEW_BUBBLE_LEFT, PREVIEW_BUBBLE_TOP,
+    PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT, PREVIEW_PANEL_TOP, PREVIEW_PANEL_W,
+    PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W, PreviewBackdropPreset,
+    synthesize_settings_glass_preview,
+};
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
 use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
@@ -100,6 +106,13 @@ pub struct SettingsWindowView {
 
     // Async translation test feedback & general status banner
     status_banner: Option<(String, bool)>,
+
+    // Live optical Liquid Glass preview stage state (in-memory only, dropped when Settings closes)
+    preview_preset: PreviewBackdropPreset,
+    preview_cache: Option<(
+        (GlassSettings, bool, PreviewBackdropPreset),
+        LiveGlassPreviewFrame,
+    )>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -188,6 +201,8 @@ impl SettingsWindowView {
             pending_clear_confirm: None,
             recording_command: None,
             status_banner: None,
+            preview_preset: PreviewBackdropPreset::Vivid,
+            preview_cache: None,
             _subscriptions: vec![ws_obs],
         }
     }
@@ -314,8 +329,343 @@ impl SettingsWindowView {
         }
     }
 
+    fn render_glass_live_preview(
+        &mut self,
+        glass: &GlassSettings,
+        theme: ThemeTokens,
+        locale: ResolvedLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cache_key = (glass.clone(), theme.is_dark, self.preview_preset);
+        let cache_hit = self
+            .preview_cache
+            .as_ref()
+            .is_some_and(|(k, _)| *k == cache_key);
+        if !cache_hit {
+            let frame =
+                synthesize_settings_glass_preview(self.preview_preset, theme.is_dark, glass);
+            self.preview_cache = Some((cache_key, frame));
+        }
+
+        let Some((_, frame)) = self.preview_cache.as_ref() else {
+            return div().into_any_element();
+        };
+
+        let backdrop_img = frame.backdrop_image.clone();
+        let panel_glass_img = frame.panel_glass_image.clone();
+        let bubble_glass_img = frame.bubble_glass_image.clone();
+        let is_solid = glass.engine == GlassEngine::Solid;
+        let current_preset = self.preview_preset;
+
+        let preset_items: Vec<AnyElement> = [
+            (
+                PreviewBackdropPreset::Vivid,
+                TextKey::SettingGlassPreviewBackdropVivid,
+            ),
+            (
+                PreviewBackdropPreset::DarkCode,
+                TextKey::SettingGlassPreviewBackdropCode,
+            ),
+            (
+                PreviewBackdropPreset::BrightDoc,
+                TextKey::SettingGlassPreviewBackdropLight,
+            ),
+        ]
+        .into_iter()
+        .map(|(preset, key)| {
+            let active = current_preset == preset;
+            div()
+                .id(gpui::SharedString::from(format!("glass-bg-{preset:?}")))
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    theme.panel_bg
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(active, |el| el.shadow(theme.control_lift_shadow()))
+                .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.preview_preset = preset;
+                        cx.notify();
+                    }),
+                )
+                .child(t(locale, key))
+                .into_any_element()
+        })
+        .collect();
+
+        let surface_bg = if is_solid {
+            theme.solid_panel_bg
+        } else {
+            gpui::transparent_black()
+        };
+        let (text_tile_bg, text_tile_fg) =
+            theme.app_tile_style("snipark", snipark_domain::ContentKind::Text);
+        let (code_tile_bg, code_tile_fg) =
+            theme.app_tile_style("code", snipark_domain::ContentKind::Code);
+
+        let mini_panel = div()
+            .absolute()
+            .left(px(PREVIEW_PANEL_LEFT))
+            .top(px(PREVIEW_PANEL_TOP))
+            .w(px(PREVIEW_PANEL_W))
+            .h(px(PREVIEW_PANEL_H))
+            .rounded(px(16.0))
+            .bg(surface_bg)
+            .overflow_hidden()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            // Borderless mini search pill
+            .child(
+                div()
+                    .w_full()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.input_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(Icon::Search, 11.5, theme.text_tertiary))
+                    .child(
+                        div()
+                            .h(px(6.0))
+                            .w(px(84.0))
+                            .rounded_full()
+                            .bg(theme.text_muted.opacity(0.45)),
+                    ),
+            )
+            // Selected row with solid anti-swallow icon tile & 3px Cobalt rail
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(38.0))
+                    .pl(px(9.0))
+                    .pr(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.row_selected_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.5))
+                            .top(px(9.0))
+                            .bottom(px(9.0))
+                            .w(px(3.0))
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(text_tile_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Icon::Clipboard, 11.5, text_tile_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(t(locale, TextKey::SettingGlassPreviewSampleTitle)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_tertiary)
+                                    .child(t(locale, TextKey::SettingGlassPreviewSampleMeta)),
+                            ),
+                    ),
+            )
+            // Secondary code row
+            .child(
+                div()
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(code_tile_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Icon::Code, 11.5, code_tile_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family("monospace")
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .child("synthesize_liquid_glass()"),
+                    ),
+            );
+
+        let mini_bubble = div()
+            .absolute()
+            .left(px(PREVIEW_BUBBLE_LEFT))
+            .top(px(PREVIEW_BUBBLE_TOP))
+            .w(px(PREVIEW_BUBBLE_W))
+            .h(px(PREVIEW_BUBBLE_H))
+            .rounded(px(14.0))
+            .bg(surface_bg)
+            .overflow_hidden()
+            .p(px(11.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .line_height(px(15.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(t(locale, TextKey::SettingGlassPreviewSampleBubble)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.accent_soft)
+                            .font_family("monospace")
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child(match glass.engine {
+                                GlassEngine::LiquidGl => "liquidGL",
+                                GlassEngine::AppleMeniscus => "26A434",
+                                GlassEngine::Solid => "SOLID",
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(9.5))
+                            .text_color(theme.text_tertiary)
+                            .child(format!("{}%", glass.refraction)),
+                    ),
+            );
+
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(14.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(icon(Icon::Sparkles, 12.5, theme.accent))
+                            .child(t(locale, TextKey::SettingGlassPreviewTitle)),
+                    )
+                    .child(segmented_control(theme, preset_items)),
+            )
+            .child(
+                div().w_full().flex().justify_center().child(
+                    div()
+                        .relative()
+                        .w(px(PREVIEW_STAGE_W))
+                        .h(px(PREVIEW_STAGE_H))
+                        .rounded(px(12.0))
+                        .overflow_hidden()
+                        .child(img(backdrop_img).size_full().object_fit(ObjectFit::Fill))
+                        .when_some(panel_glass_img, |el, g_img| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(PREVIEW_PANEL_LEFT - PREVIEW_SHADOW_PAD))
+                                    .top(px(PREVIEW_PANEL_TOP - PREVIEW_SHADOW_PAD))
+                                    .w(px(PREVIEW_PANEL_W + PREVIEW_SHADOW_PAD * 2.0))
+                                    .h(px(PREVIEW_PANEL_H + PREVIEW_SHADOW_PAD * 2.0))
+                                    .child(img(g_img).size_full().object_fit(ObjectFit::Fill)),
+                            )
+                        })
+                        .child(mini_panel)
+                        .when_some(bubble_glass_img, |el, b_img| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left(px(PREVIEW_BUBBLE_LEFT - PREVIEW_SHADOW_PAD))
+                                    .top(px(PREVIEW_BUBBLE_TOP - PREVIEW_SHADOW_PAD))
+                                    .w(px(PREVIEW_BUBBLE_W + PREVIEW_SHADOW_PAD * 2.0))
+                                    .h(px(PREVIEW_BUBBLE_H + PREVIEW_SHADOW_PAD * 2.0))
+                                    .child(img(b_img).size_full().object_fit(ObjectFit::Fill)),
+                            )
+                        })
+                        .child(mini_bubble),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_general(
-        &self,
+        &mut self,
         theme: ThemeTokens,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
@@ -333,37 +683,40 @@ impl SettingsWindowView {
         let ws_login = self.workspace.clone();
         let ws_cat = self.workspace.clone();
 
-        let mut glass_rows = vec![card_control_row(
-            theme,
-            t(locale, TextKey::SettingGlassEngine),
-            segmented_control(
+        let mut glass_rows = vec![
+            card_control_row(
                 theme,
-                [
-                    (GlassEngine::LiquidGl, TextKey::SettingGlassEngineLiquidGl),
-                    (GlassEngine::AppleMeniscus, TextKey::SettingGlassEngineApple),
-                    (GlassEngine::Solid, TextKey::SettingGlassEngineSolid),
-                ]
-                .into_iter()
-                .map(move |(val, key)| {
-                    let active = glass.engine == val;
-                    let ws_c = ws_glass_engine.clone();
-                    segment_item(
-                        format!("glass-engine-{val:?}"),
-                        t(locale, key).to_string(),
-                        active,
-                        theme,
-                        move |cx| {
-                            ws_c.update(cx, |ws, cx| {
-                                let mut next = ws.settings.clone();
-                                next.glass.engine = val;
-                                ws.apply_settings(next, false, cx);
-                            });
-                        },
-                    )
-                })
-                .collect(),
+                t(locale, TextKey::SettingGlassEngine),
+                segmented_control(
+                    theme,
+                    [
+                        (GlassEngine::LiquidGl, TextKey::SettingGlassEngineLiquidGl),
+                        (GlassEngine::AppleMeniscus, TextKey::SettingGlassEngineApple),
+                        (GlassEngine::Solid, TextKey::SettingGlassEngineSolid),
+                    ]
+                    .into_iter()
+                    .map(move |(val, key)| {
+                        let active = glass.engine == val;
+                        let ws_c = ws_glass_engine.clone();
+                        segment_item(
+                            format!("glass-engine-{val:?}"),
+                            t(locale, key).to_string(),
+                            active,
+                            theme,
+                            move |cx| {
+                                ws_c.update(cx, |ws, cx| {
+                                    let mut next = ws.settings.clone();
+                                    next.glass.engine = val;
+                                    ws.apply_settings(next, false, cx);
+                                });
+                            },
+                        )
+                    })
+                    .collect(),
+                ),
             ),
-        )];
+            self.render_glass_live_preview(&glass, theme, locale, cx),
+        ];
 
         if glass.engine != GlassEngine::Solid {
             glass_rows.push(glass_param_row(
@@ -2452,17 +2805,31 @@ fn glass_param_row(
     theme: ThemeTokens,
     on_change: impl Fn(u8, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    const TRACK_W: f32 = 148.0;
+    const THUMB_SIZE: f32 = 12.0;
+
     let cb = std::rc::Rc::new(on_change);
     let cb_dec = cb.clone();
-    let cb_inc = cb;
+    let cb_inc = cb.clone();
 
     let clamped = value.clamp(min, max);
     let span = max.saturating_sub(min).max(1) as f32;
     let ratio = ((clamped.saturating_sub(min)) as f32 / span).clamp(0.0, 1.0);
     let can_dec = clamped > min;
     let can_inc = clamped < max;
-    let dec_val = clamped.saturating_sub(step).max(min);
-    let inc_val = clamped.saturating_add(step).min(max);
+    let step_val = step.max(1);
+    let dec_val = clamped.saturating_sub(step_val).max(min);
+    let inc_val = clamped.saturating_add(step_val).min(max);
+
+    let mut ticks = Vec::new();
+    let mut tick = min;
+    while tick < max {
+        ticks.push(tick);
+        tick = tick.saturating_add(step_val);
+    }
+    ticks.push(max);
+
+    let thumb_left = ((TRACK_W - THUMB_SIZE) * ratio).clamp(0.0, TRACK_W - THUMB_SIZE);
 
     div()
         .w_full()
@@ -2516,18 +2883,51 @@ fn glass_param_row(
                 )
                 .child(
                     div()
-                        .w(px(120.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(theme.input_bg)
-                        .overflow_hidden()
+                        .relative()
+                        .w(px(TRACK_W))
+                        .h(px(20.0))
+                        .flex()
+                        .items_center()
                         .child(
                             div()
-                                .h_full()
-                                .w(px(120.0 * ratio))
+                                .w_full()
+                                .h(px(6.0))
                                 .rounded_full()
-                                .bg(theme.accent),
-                        ),
+                                .bg(theme.input_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(TRACK_W * ratio))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(thumb_left))
+                                .top(px((20.0 - THUMB_SIZE) * 0.5))
+                                .size(px(THUMB_SIZE))
+                                .rounded_full()
+                                .bg(gpui::white())
+                                .border_2()
+                                .border_color(theme.accent)
+                                .shadow(theme.control_lift_shadow()),
+                        )
+                        .child(div().absolute().inset_0().flex().children(
+                            ticks.into_iter().enumerate().map(|(ix, tv)| {
+                                let cb_t = cb.clone();
+                                div()
+                                    .id(gpui::SharedString::from(format!("{id}-tick-{ix}")))
+                                    .flex_1()
+                                    .h_full()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cb_t(tv, cx);
+                                    })
+                            }),
+                        )),
                 )
                 .child(
                     div()

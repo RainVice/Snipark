@@ -89,12 +89,12 @@ impl ThemeTokens {
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            panel_bg: rgba(0xF6F8FCEE).into(),
+            panel_bg: rgba(0xF6F8FCFA).into(),
             solid_panel_bg: rgb(0xF8FAFC).into(),
             glass_veil_bg: rgba(0xF8FAFCC8).into(),
-            elevated_bg: rgba(0xFFFFFFF2).into(),
-            sidebar_bg: rgba(0xF1F5F9EB).into(),
-            card_bg: rgba(0xFFFFFFE0).into(),
+            elevated_bg: rgba(0xFFFFFFFA).into(),
+            sidebar_bg: rgba(0xEEF2F7F8).into(),
+            card_bg: rgba(0xFFFFFFFA).into(),
             // Borderless tonal wells for Liquid Glass (zero chalky white outlines)
             input_bg: rgba(0x0F172A14).into(),
             code_bg: rgba(0x0F172A10).into(),
@@ -128,12 +128,12 @@ impl ThemeTokens {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            panel_bg: rgba(0x141824EE).into(),
+            panel_bg: rgba(0x141824FA).into(),
             solid_panel_bg: rgb(0x151923).into(),
             glass_veil_bg: rgba(0x131724BA).into(),
-            elevated_bg: rgba(0x1D2230F5).into(),
-            sidebar_bg: rgba(0x111520EB).into(),
-            card_bg: rgba(0x1E2331E0).into(),
+            elevated_bg: rgba(0x1D2230FA).into(),
+            sidebar_bg: rgba(0x10141EF8).into(),
+            card_bg: rgba(0x1E2331FA).into(),
             // Borderless tonal wells for Dark Liquid Glass
             input_bg: rgba(0xFFFFFF1C).into(),
             code_bg: rgba(0x090C1470).into(),

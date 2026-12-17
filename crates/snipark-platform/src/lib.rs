@@ -145,18 +145,60 @@ pub fn configure_floating_window(
 
 /// Reliably surfaces and activates a floating overlay window above active apps (including
 /// dismissing Windows Search / overcoming Win32 foreground lock via `AttachThreadInput`).
-pub fn force_activate_floating_window(raw: RawWindowHandle) {
+/// Returns `true` when OS-level foreground focus is confirmed on this window.
+pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::force_activate_floating_window(raw);
+        windows_impl::force_activate_floating_window(raw)
     }
     #[cfg(target_os = "macos")]
     {
-        macos_impl::force_activate_floating_window(raw);
+        macos_impl::force_activate_floating_window(raw)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = raw;
+        false
+    }
+}
+
+/// Extracts an opaque non-dereferenced OS window identity token (Win32 `HWND` integer value or
+/// AppKit `NSWindow` pointer address) for safe main-thread foreground comparisons.
+pub fn native_window_token(raw: RawWindowHandle) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::native_window_token(raw)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::native_window_token(raw)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
+/// Checks OS-authoritative foreground window ownership (`GetForegroundWindow` on Windows,
+/// `NSApplication::isActive` + `keyWindow` on macOS) against our active floating window tokens.
+/// Returns `true` if `tokens` is empty (unsupported platform) or if any token matches foreground.
+pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::is_any_floating_window_foreground(tokens)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::is_any_floating_window_foreground(tokens)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = tokens;
+        true
     }
 }
 

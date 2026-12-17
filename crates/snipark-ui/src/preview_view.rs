@@ -60,6 +60,7 @@ impl PreviewBubbleView {
         window.on_window_should_close(cx, move |_, cx| {
             ws_close.update(cx, |ws, _| {
                 ws.preview_window = None;
+                ws.preview_native_token = None;
                 ws.preview_active = false;
                 ws.opening_preview = false;
                 ws.bubble_bounds = None;
