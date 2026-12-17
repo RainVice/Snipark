@@ -488,7 +488,7 @@ impl WorkspaceModel {
                 self.rebuild_bubble_glass_image();
                 let panel_h = self.panel_window;
                 let preview_h = self.preview_window;
-                let glass_cfg = self.settings.glass.clone();
+                let glass_cfg = self.settings.glass;
                 if panel_h.is_some() || preview_h.is_some() {
                     cx.defer(move |cx| {
                         if let Some(h) = panel_h {
@@ -1428,7 +1428,7 @@ fn open_bubble_window_now(
     cx: &mut App,
 ) {
     let win_pb = inflate_for_shadow(pb);
-    let glass_cfg = workspace.read(cx).settings.glass.clone();
+    let glass_cfg = workspace.read(cx).settings.glass;
     let captured_bg = if glass_cfg.engine != GlassEngine::Solid {
         capture_screen_region_rgba(win_pb, scale)
     } else {
@@ -1456,7 +1456,6 @@ fn open_bubble_window_now(
         GpuiSize::new(px(win_pb.size.width), px(win_pb.size.height)),
     );
     let ws_bubble = workspace.clone();
-    let glass_for_win = glass_cfg.clone();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bubble_bounds)),
@@ -1475,7 +1474,7 @@ fn open_bubble_window_now(
             let mut preview_token = None;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
-                configure_floating_window(raw_handle, true, &glass_for_win);
+                configure_floating_window(raw_handle, true, &glass_cfg);
                 position_floating_window(raw_handle, win_pb, scale);
                 preview_token = native_window_token(raw_handle);
             }
@@ -1753,13 +1752,7 @@ pub fn open_or_toggle_panel(
                 ws.panel_glass_image = None;
             }
 
-            (
-                panel_rect,
-                win_rect,
-                display_id,
-                scale,
-                ws.settings.glass.clone(),
-            )
+            (panel_rect, win_rect, display_id, scale, ws.settings.glass)
         });
 
     if is_open {
@@ -1773,7 +1766,6 @@ pub fn open_or_toggle_panel(
     );
 
     let ws_main = workspace.clone();
-    let glass_for_win = glass_cfg.clone();
 
     cx.open_window(
         WindowOptions {
@@ -1794,7 +1786,7 @@ pub fn open_or_toggle_panel(
             let mut panel_token = None;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
-                configure_floating_window(raw_handle, false, &glass_for_win);
+                configure_floating_window(raw_handle, false, &glass_cfg);
                 position_floating_window(raw_handle, win_bounds, target_scale);
                 activated_sync = force_activate_floating_window(raw_handle);
                 panel_token = native_window_token(raw_handle);

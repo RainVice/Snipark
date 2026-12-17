@@ -74,7 +74,7 @@ pub fn synthesize_liquid_glass_image(
         return None;
     }
 
-    let settings = settings.clone().clamped();
+    let settings = settings.clamped();
 
     // Render at crisp <=560px longest side (~<2.5ms CPU); GPUI GPU bilinear-upsamples smoothly
     // behind full-HiDPI vector text and icons.
@@ -537,6 +537,253 @@ fn sample_bilinear_rgb(buf: &[[f32; 3]], w: usize, h: usize, fx: f32, fy: f32) -
     lerp3(top, bot, ty)
 }
 
+/// Soft floating contact-shadow padding around inner Liquid Glass droplet pills & circular buttons.
+pub const PILL_SHADOW_PAD: f32 = 3.0;
+
+/// Soft floating drop-shadow padding around secondary-refraction Liquid Glass popover menus.
+pub const OVERLAY_SHADOW_PAD: f32 = 12.0;
+
+/// Synthesizes a borderless 3D optical Liquid Glass droplet capsule / circular button texture
+/// (straight BGRA8 for GPUI `RenderImage`) with smooth curved dome specular refraction, subtle
+/// chromatic prism caustic, soft contact shadow, and zero chalky white outline.
+/// Returns `None` when `GlassEngine::Solid` is selected.
+pub fn synthesize_glass_pill_image(
+    inner_w: f32,
+    inner_h: f32,
+    radius: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+    accent_tint: Option<[f32; 3]>,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid {
+        return None;
+    }
+
+    let pad = PILL_SHADOW_PAD;
+    let total_w = (inner_w + pad * 2.0).round().clamp(12.0, 260.0) as usize;
+    let total_h = (inner_h + pad * 2.0).round().clamp(12.0, 96.0) as usize;
+    let cfg = settings.clamped();
+    let refract_f = cfg.refraction as f32 / 100.0;
+    let disp_f = cfg.dispersion as f32 / 100.0;
+    let bevel_ratio = cfg.bevel_width as f32 / 100.0;
+
+    let cx = total_w as f32 * 0.5;
+    let cy = total_h as f32 * 0.5;
+    let bx = (total_w as f32 * 0.5 - pad).max(4.0);
+    let by = (total_h as f32 * 0.5 - pad).max(4.0);
+    let r = radius.min(bx).min(by).max(2.0);
+    let bevel_px = (by * (0.45 + bevel_ratio * 1.15)).clamp(3.0, by.max(3.0));
+
+    let mut bgra = vec![0u8; total_w * total_h * 4];
+    for y in 0..total_h {
+        let py = y as f32 + 0.5 - cy;
+        let row_base = y * total_w * 4;
+        for x in 0..total_w {
+            let px = x as f32 + 0.5 - cx;
+            let sd = sd_round_box(px, py, bx, by, r);
+            let out_idx = row_base + x * 4;
+
+            if sd > 0.65 {
+                // Soft contact drop shadow underneath floating droplet
+                let sh_sd = sd_round_box(px, py - 1.35, bx * 0.985, by * 0.985, r);
+                if sh_sd > 0.0 && sh_sd < pad * 1.35 {
+                    let t = (1.0 - sh_sd / (pad * 1.35)).clamp(0.0, 1.0);
+                    let a = t * t * if is_dark { 0.30 } else { 0.11 };
+                    bgra[out_idx] = 16;
+                    bgra[out_idx + 1] = 12;
+                    bgra[out_idx + 2] = 10;
+                    bgra[out_idx + 3] = (a * 255.0).round() as u8;
+                }
+                continue;
+            }
+
+            let in_shape = smoothstep(0.65, -0.65, sd);
+            let d_edge = (-sd).max(0.0);
+            let edge_t = (d_edge / bevel_px).clamp(0.0, 1.0);
+
+            // Smooth curved bevel intensity (liquidGL smooth power vs Apple spherical meniscus)
+            let rim_curve = match cfg.engine {
+                GlassEngine::LiquidGl => {
+                    let s = 1.0 - edge_t;
+                    s * s * (0.55 + 0.45 * refract_f)
+                }
+                GlassEngine::AppleMeniscus => {
+                    let s = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
+                    s * (0.65 + 0.35 * refract_f)
+                }
+                GlassEngine::Solid => 0.0,
+            };
+
+            let (nx, ny) = sdf_gradient(px, py, bx, by, r);
+            // Soft directional dome sheen (top-left grazing reflection + bottom-right internal caustic)
+            let top_light = (-nx * 0.45 - ny * 0.89).max(0.0);
+            let bot_caustic = (nx * 0.35 + ny * 0.94).max(0.0);
+            let v_grad = (0.5 - (py / (by * 2.0)).clamp(-0.5, 0.5)).clamp(0.0, 1.0);
+
+            let (mut rgb, mut alpha) = if let Some(accent) = accent_tint {
+                // Liquid jewel sapphire pill (active pinned toggle)
+                let body = lerp3(
+                    [accent[0] * 0.84, accent[1] * 0.86, accent[2] * 0.96],
+                    [
+                        (accent[0] + 0.14).min(1.0),
+                        (accent[1] + 0.14).min(1.0),
+                        (accent[2] + 0.10).min(1.0),
+                    ],
+                    v_grad * 0.65,
+                );
+                let spec = top_light * top_light * rim_curve * (0.34 + 0.24 * refract_f);
+                let caust = bot_caustic * rim_curve * 0.18;
+                let c = [
+                    (body[0] + spec * 0.95 + caust * 0.45).clamp(0.0, 1.0),
+                    (body[1] + spec * 0.98 + caust * 0.72).clamp(0.0, 1.0),
+                    (body[2] + spec + caust * 0.95).clamp(0.0, 1.0),
+                ];
+                (c, 0.92 + 0.06 * rim_curve)
+            } else if is_dark {
+                // Dark smoked crystal droplet (zero harsh white border)
+                let base_a = 0.15 + 0.07 * v_grad + rim_curve * (0.14 + 0.10 * refract_f);
+                let top_sheen = top_light * top_light * rim_curve * (0.28 + 0.18 * refract_f);
+                let caust = bot_caustic * rim_curve * (0.10 + 0.08 * disp_f);
+                let c = [
+                    (0.84 + top_sheen * 0.16 + caust * 0.08 * disp_f).clamp(0.0, 1.0),
+                    (0.89 + top_sheen * 0.11 + caust * 0.12).clamp(0.0, 1.0),
+                    (0.98 + top_sheen * 0.02 + caust * 0.16).clamp(0.0, 1.0),
+                ];
+                (c, (base_a + top_sheen * 0.42).clamp(0.0, 0.56))
+            } else {
+                // Light clear liquid dewdrop over light glass
+                let base_a = 0.46 + 0.14 * v_grad + rim_curve * (0.18 + 0.10 * refract_f);
+                let top_sheen = top_light * top_light * rim_curve * (0.32 + 0.16 * refract_f);
+                let caust = bot_caustic * rim_curve * (0.12 + 0.08 * disp_f);
+                // Subtle cool-warm refractive shading in the lower bevel so the droplet feels sculptural
+                let depth_shade = (1.0 - v_grad) * rim_curve * 0.08;
+                let c = [
+                    (0.96 - depth_shade + top_sheen * 0.06 + caust * 0.03 * disp_f).clamp(0.0, 1.0),
+                    (0.975 - depth_shade * 0.8 + top_sheen * 0.05 + caust * 0.04).clamp(0.0, 1.0),
+                    (1.0 - depth_shade * 0.4 + top_sheen * 0.04 + caust * 0.06).clamp(0.0, 1.0),
+                ];
+                (c, (base_a + top_sheen * 0.24).clamp(0.0, 0.86))
+            };
+
+            // Gentle chromatic dispersion shift across curved side bevels
+            if accent_tint.is_none() && disp_f > 0.05 && rim_curve > 0.08 {
+                let prism = nx * rim_curve * disp_f * if is_dark { 0.09 } else { 0.045 };
+                rgb[0] = (rgb[0] + prism).clamp(0.0, 1.0);
+                rgb[2] = (rgb[2] - prism).clamp(0.0, 1.0);
+            }
+
+            alpha *= in_shape;
+            bgra[out_idx] = (rgb[2] * 255.0).round() as u8;
+            bgra[out_idx + 1] = (rgb[1] * 255.0).round() as u8;
+            bgra[out_idx + 2] = (rgb[0] * 255.0).round() as u8;
+            bgra[out_idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
+/// Synthesizes a secondary-refraction borderless Liquid Glass backdrop for in-panel popover menus
+/// (Source dropdown, Context menu, Category assign, Edit modal).
+/// - On Windows (when `panel_backdrop` is available): crops the exact region behind the menu from
+///   the live desktop backdrop, blends a subtle primary-glass veil, and runs the exact same
+///   `synthesize_liquid_glass_image` optical engine with boosted `core_legibility` for crisp menu ink.
+/// - On macOS / Linux (`panel_backdrop` is `None`): synthesizes a sculptural neutral glass gradient
+///   through the same optical engine so borderless rounded Liquid Glass popovers match across OSes.
+///
+/// Returns `None` when `GlassEngine::Solid` is selected.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_popover_glass_image(
+    panel_backdrop: Option<&BackdropRgba>,
+    panel_w: f32,
+    panel_h: f32,
+    overlay_x: f32,
+    overlay_y: f32,
+    overlay_w: f32,
+    overlay_h: f32,
+    radius: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid {
+        return None;
+    }
+
+    let pad = OVERLAY_SHADOW_PAD;
+    let total_w = (overlay_w + pad * 2.0).max(32.0);
+    let total_h = (overlay_h + pad * 2.0).max(32.0);
+
+    // Boost Popover core legibility slightly so menu text stays razor-sharp over list rows
+    let mut menu_settings = settings.clamped();
+    menu_settings.core_legibility = menu_settings.core_legibility.saturating_add(14).min(96);
+
+    let crop = if let Some(bg) = panel_backdrop
+        && bg.width > 0
+        && bg.height > 0
+    {
+        let full_win_w = (panel_w + GLASS_SHADOW_PAD * 2.0).max(1.0);
+        let full_win_h = (panel_h + GLASS_SHADOW_PAD * 2.0).max(1.0);
+        let sx = bg.width as f32 / full_win_w;
+        let sy = bg.height as f32 / full_win_h;
+
+        let crop_x = ((GLASS_SHADOW_PAD + overlay_x - pad) * sx).round() as i32;
+        let crop_y = ((GLASS_SHADOW_PAD + overlay_y - pad) * sy).round() as i32;
+        let crop_w = ((total_w * sx).round() as u32).clamp(16, 640);
+        let crop_h = ((total_h * sy).round() as u32).clamp(16, 640);
+
+        let mut cropped = crop_backdrop_clamped(bg, crop_x, crop_y, crop_w, crop_h);
+        // Subtle 22% primary-glass veil so the popover reads as glass hovering over glass
+        let veil: [f32; 3] = if is_dark {
+            [0.09, 0.11, 0.17]
+        } else {
+            [0.95, 0.97, 1.0]
+        };
+        for px in cropped.rgba.as_chunks_mut::<4>().0.iter_mut() {
+            px[0] = ((px[0] as f32 / 255.0 * 0.78 + veil[0] * 0.22) * 255.0).round() as u8;
+            px[1] = ((px[1] as f32 / 255.0 * 0.78 + veil[1] * 0.22) * 255.0).round() as u8;
+            px[2] = ((px[2] as f32 / 255.0 * 0.78 + veil[2] * 0.22) * 255.0).round() as u8;
+        }
+        cropped
+    } else {
+        // Sculptural tonal fallback backdrop for macOS/Linux (native vibrancy behind main panel)
+        let cw = total_w.round().clamp(32.0, 360.0) as u32;
+        let ch = total_h.round().clamp(32.0, 360.0) as u32;
+        let mut rgba = vec![0u8; (cw * ch * 4) as usize];
+        for y in 0..ch {
+            let v = y as f32 / ch.max(1) as f32;
+            for x in 0..cw {
+                let u = x as f32 / cw.max(1) as f32;
+                let c = if is_dark {
+                    lerp3([0.11, 0.14, 0.22], [0.07, 0.09, 0.15], u * 0.4 + v * 0.6)
+                } else {
+                    lerp3([0.98, 0.99, 1.0], [0.91, 0.94, 0.99], u * 0.35 + v * 0.65)
+                };
+                let idx = ((y * cw + x) as usize) * 4;
+                rgba[idx] = (c[0] * 255.0).round() as u8;
+                rgba[idx + 1] = (c[1] * 255.0).round() as u8;
+                rgba[idx + 2] = (c[2] * 255.0).round() as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        BackdropRgba {
+            width: cw,
+            height: ch,
+            rgba,
+        }
+    };
+
+    synthesize_liquid_glass_image(
+        &crop,
+        total_w,
+        total_h,
+        radius,
+        pad,
+        is_dark,
+        &menu_settings,
+    )
+}
+
 /// Diagnostic wallpaper presets for the live optical Liquid Glass preview inside Settings.
 /// Generated purely in memory (zero bundled raster assets, zero disk writes, dropped on close).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -885,5 +1132,71 @@ mod tests {
         );
         assert!(solid.panel_glass_image.is_none());
         assert!(solid.bubble_glass_image.is_none());
+    }
+
+    #[test]
+    fn droplet_pill_synthesizes_for_glass_engines_and_skips_solid() {
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+            assert!(synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &cfg, None).is_some());
+            assert!(
+                synthesize_glass_pill_image(32.0, 32.0, 16.0, true, &cfg, Some([0.2, 0.5, 0.95]))
+                    .is_some()
+            );
+        }
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
+        assert!(synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &solid, None).is_none());
+    }
+
+    #[test]
+    fn popover_glass_synthesizes_with_and_without_live_backdrop() {
+        let bg = gradient_backdrop(508, 468);
+        let cfg = GlassSettings::default();
+        assert!(
+            synthesize_popover_glass_image(
+                Some(&bg),
+                480.0,
+                440.0,
+                232.0,
+                46.0,
+                236.0,
+                240.0,
+                16.0,
+                false,
+                &cfg,
+            )
+            .is_some()
+        );
+        assert!(
+            synthesize_popover_glass_image(
+                None, 480.0, 440.0, 238.0, 82.0, 228.0, 280.0, 16.0, true, &cfg,
+            )
+            .is_some()
+        );
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
+        assert!(
+            synthesize_popover_glass_image(
+                Some(&bg),
+                480.0,
+                440.0,
+                232.0,
+                46.0,
+                236.0,
+                240.0,
+                16.0,
+                false,
+                &solid,
+            )
+            .is_none()
+        );
     }
 }

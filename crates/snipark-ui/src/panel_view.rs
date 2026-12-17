@@ -1,27 +1,29 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
-    ease_out_quint, img, prelude::*, px, uniform_list,
+    MouseButton, ObjectFit, RenderImage, ScrollStrategy, Subscription, UniformListScrollHandle,
+    Window, div, ease_out_quint, img, prelude::*, px, uniform_list,
 };
 
 use snipark_application::TranslationViewState;
 use snipark_domain::{
-    CategoryFilter, CommandId, ContentKind, Entry, PlacementSide, PreviewDisplayMode,
-    ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
+    CategoryFilter, CommandId, ContentKind, Entry, GlassSettings, PlacementSide,
+    PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::icons::{Icon, icon};
-use crate::liquid_glass::GLASS_SHADOW_PAD;
+use crate::liquid_glass::{
+    GLASS_SHADOW_PAD, OVERLAY_SHADOW_PAD, PILL_SHADOW_PAD, synthesize_glass_pill_image,
+    synthesize_popover_glass_image,
+};
 use crate::preview_view::{
     content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
 };
 use crate::text_input::TextInput;
-use crate::theme::{
-    DEFAULT_ROW_HEIGHT, RADIUS_CARD, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens,
-};
+use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
     DismissPanel, WorkspaceModel, close_panel_and_preview_from, open_settings_window,
     schedule_dual_window_blur_check, spawn_idle_memory_trim,
@@ -36,6 +38,28 @@ enum ActiveOverlay {
     EditEntry(snipark_domain::EntryId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayKindTag {
+    SourceDropdown,
+    ContextMenu,
+    CategoryAssign,
+    EditEntry,
+}
+
+struct GlassPillCache {
+    key: (GlassSettings, bool),
+    tab_pill: Option<Arc<RenderImage>>,
+    source_pill: Option<Arc<RenderImage>>,
+    source_pill_active: Option<Arc<RenderImage>>,
+    circle_btn: Option<Arc<RenderImage>>,
+    circle_btn_accent: Option<Arc<RenderImage>>,
+}
+
+struct OverlayGlassCache {
+    key: (OverlayKindTag, u32, GlassSettings, bool),
+    image: Option<Arc<RenderImage>>,
+}
+
 /// Primary `480 × 440` borderless floating Snipark workbench panel (`doc/02-interaction.md`).
 pub struct MainPanelView {
     workspace: Entity<WorkspaceModel>,
@@ -45,6 +69,8 @@ pub struct MainPanelView {
     edit_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     overlay: ActiveOverlay,
+    pill_cache: Option<GlassPillCache>,
+    overlay_glass_cache: Option<OverlayGlassCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -195,8 +221,87 @@ impl MainPanelView {
             edit_input,
             list_scroll: UniformListScrollHandle::new(),
             overlay: ActiveOverlay::None,
+            pill_cache: None,
+            overlay_glass_cache: None,
             _subscriptions: vec![ws_obs, act_obs],
         }
+    }
+
+    fn ensure_pill_cache(&mut self, glass: &GlassSettings, is_dark: bool) {
+        let key = (*glass, is_dark);
+        if self.pill_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let accent_rgb = if is_dark {
+            [0.24, 0.56, 0.98]
+        } else {
+            [0.145, 0.388, 0.922]
+        };
+        let soft_accent_rgb = if is_dark {
+            [0.22, 0.44, 0.78]
+        } else {
+            [0.32, 0.56, 0.96]
+        };
+        self.pill_cache = Some(GlassPillCache {
+            key,
+            tab_pill: synthesize_glass_pill_image(72.0, 28.0, 14.0, is_dark, glass, None),
+            source_pill: synthesize_glass_pill_image(108.0, 34.0, 17.0, is_dark, glass, None),
+            source_pill_active: synthesize_glass_pill_image(
+                108.0,
+                34.0,
+                17.0,
+                is_dark,
+                glass,
+                Some(soft_accent_rgb),
+            ),
+            circle_btn: synthesize_glass_pill_image(32.0, 32.0, 16.0, is_dark, glass, None),
+            circle_btn_accent: synthesize_glass_pill_image(
+                32.0,
+                32.0,
+                16.0,
+                is_dark,
+                glass,
+                Some(accent_rgb),
+            ),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_overlay_glass(
+        &mut self,
+        tag: OverlayKindTag,
+        overlay_x: f32,
+        overlay_y: f32,
+        overlay_w: f32,
+        overlay_h: f32,
+        glass: &GlassSettings,
+        is_dark: bool,
+        cx: &Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let key = (tag, overlay_h.round().max(1.0) as u32, *glass, is_dark);
+        if let Some(cache) = &self.overlay_glass_cache
+            && cache.key == key
+        {
+            return cache.image.clone();
+        }
+        let ws = self.workspace.read(cx);
+        let image = synthesize_popover_glass_image(
+            ws.panel_backdrop.as_ref(),
+            ws.panel_bounds.size.width,
+            ws.panel_bounds.size.height,
+            overlay_x,
+            overlay_y,
+            overlay_w,
+            overlay_h,
+            16.0,
+            is_dark,
+            glass,
+        );
+        self.overlay_glass_cache = Some(OverlayGlassCache {
+            key,
+            image: image.clone(),
+        });
+        image
     }
 
     fn is_any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
@@ -544,10 +649,33 @@ impl MainPanelView {
                         )
                     }),
             )
-            // Compact borderless source filter pill
-            .child(
+            // Liquid Glass droplet source filter pill
+            .child({
+                let source_glass = self.pill_cache.as_ref().and_then(|c| {
+                    if has_source_filter {
+                        c.source_pill_active.clone()
+                    } else {
+                        c.source_pill.clone()
+                    }
+                });
+                let has_glass = source_glass.is_some();
+                let fg_color = if has_source_filter {
+                    if has_glass {
+                        theme.text_on_accent
+                    } else {
+                        theme.accent
+                    }
+                } else {
+                    theme.text_primary
+                };
+                let icon_color = if has_source_filter {
+                    fg_color
+                } else {
+                    theme.text_secondary
+                };
                 div()
                     .id("source-filter-btn")
+                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .max_w(px(112.0))
@@ -557,13 +685,17 @@ impl MainPanelView {
                     .items_center()
                     .gap(px(4.5))
                     .rounded_full()
-                    .bg(if has_source_filter {
+                    .bg(if has_glass {
+                        gpui::transparent_black()
+                    } else if has_source_filter {
                         theme.accent_soft
                     } else {
                         theme.input_bg
                     })
                     .hover(|s| {
-                        if has_source_filter {
+                        if has_glass {
+                            s.opacity(0.92)
+                        } else if has_source_filter {
                             s
                         } else {
                             s.bg(theme.row_selected_bg)
@@ -571,11 +703,7 @@ impl MainPanelView {
                     })
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if has_source_filter {
-                        theme.accent
-                    } else {
-                        theme.text_primary
-                    })
+                    .text_color(fg_color)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -588,30 +716,42 @@ impl MainPanelView {
                             cx.notify();
                         }),
                     )
-                    .child(icon(
-                        Icon::Filter,
-                        12.0,
-                        if has_source_filter {
-                            theme.accent
-                        } else {
-                            theme.text_secondary
-                        },
-                    ))
-                    .child(div().truncate().child(source_label))
-                    .child(icon(
-                        Icon::ChevronDown,
-                        11.0,
-                        if has_source_filter {
-                            theme.accent
-                        } else {
-                            theme.text_tertiary
-                        },
-                    )),
-            )
-            // Borderless circular Pin button
-            .child(
+                    .when_some(source_glass, |el, g_img| {
+                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .min_w_0()
+                            .child(icon(Icon::Filter, 12.0, icon_color))
+                            .child(div().truncate().child(source_label))
+                            .child(icon(
+                                Icon::ChevronDown,
+                                11.0,
+                                if has_source_filter {
+                                    fg_color
+                                } else {
+                                    theme.text_tertiary
+                                },
+                            )),
+                    )
+            })
+            // Liquid Glass circular Pin droplet button
+            .child({
+                let pin_glass = self.pill_cache.as_ref().and_then(|c| {
+                    if pinned_win {
+                        c.circle_btn_accent.clone()
+                    } else {
+                        c.circle_btn.clone()
+                    }
+                });
+                let has_glass = pin_glass.is_some();
                 div()
                     .id("pin-window-btn")
+                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
@@ -619,14 +759,16 @@ impl MainPanelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if pinned_win {
+                    .bg(if has_glass {
+                        gpui::transparent_black()
+                    } else if pinned_win {
                         theme.accent
                     } else {
                         theme.input_bg
                     })
                     .hover(|s| {
-                        if pinned_win {
-                            s.opacity(0.92)
+                        if has_glass || pinned_win {
+                            s.opacity(0.90)
                         } else {
                             s.bg(theme.row_selected_bg)
                         }
@@ -638,7 +780,10 @@ impl MainPanelView {
                             ws.apply_settings(next, false, cx);
                         });
                     })
-                    .child(icon(
+                    .when_some(pin_glass, |el, g_img| {
+                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    })
+                    .child(div().relative().child(icon(
                         if pinned_win {
                             Icon::PinFilled
                         } else {
@@ -650,12 +795,15 @@ impl MainPanelView {
                         } else {
                             theme.text_secondary
                         },
-                    )),
-            )
-            // Borderless circular Settings button
-            .child(
+                    )))
+            })
+            // Liquid Glass circular Settings droplet button
+            .child({
+                let cfg_glass = self.pill_cache.as_ref().and_then(|c| c.circle_btn.clone());
+                let has_glass = cfg_glass.is_some();
                 div()
                     .id("open-settings-btn")
+                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
@@ -663,13 +811,30 @@ impl MainPanelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme.input_bg)
-                    .hover(|s| s.bg(theme.row_selected_bg))
+                    .bg(if has_glass {
+                        gpui::transparent_black()
+                    } else {
+                        theme.input_bg
+                    })
+                    .hover(|s| {
+                        if has_glass {
+                            s.opacity(0.90)
+                        } else {
+                            s.bg(theme.row_selected_bg)
+                        }
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         open_settings_window(ws_cfg.clone(), cx);
                     })
-                    .child(icon(Icon::Settings, 14.0, theme.text_secondary)),
-            )
+                    .when_some(cfg_glass, |el, g_img| {
+                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .child(icon(Icon::Settings, 14.0, theme.text_secondary)),
+                    )
+            })
             .into_any_element()
     }
 
@@ -718,6 +883,7 @@ impl MainPanelView {
         }
 
         let ws_ent = self.workspace.clone();
+        let tab_pill_img = self.pill_cache.as_ref().and_then(|c| c.tab_pill.clone());
         div()
             .id("category-strip")
             .flex_shrink_0()
@@ -725,23 +891,31 @@ impl MainPanelView {
             .items_center()
             .gap(px(4.0))
             .px(px(12.0))
-            .pb(px(6.0))
+            .pt(px(2.0))
+            .pb(px(7.0))
             .overflow_x_scroll()
             .children(tabs.into_iter().map(move |(id, label, color_hex, filter)| {
                 let is_active = filter == active_cat;
                 let ws_click = ws_ent.clone();
                 let dot_color = color_hex.map(|hex| theme.parse_hex_or_accent(&hex));
+                let active_glass = if is_active {
+                    tab_pill_img.clone()
+                } else {
+                    None
+                };
+                let has_active_glass = active_glass.is_some();
                 div()
                     .id(gpui::SharedString::from(format!("cat-{id}")))
+                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .px(px(10.0))
-                    .py(px(4.5))
+                    .px(px(11.0))
+                    .py(px(5.0))
                     .rounded_full()
-                    .bg(if is_active {
+                    .bg(if is_active && !has_active_glass {
                         theme.row_selected_bg
                     } else {
                         gpui::transparent_black()
@@ -767,10 +941,13 @@ impl MainPanelView {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         ws_click.update(cx, |ws, cx| ws.select_category(filter.clone(), cx));
                     })
-                    .when_some(dot_color, |el, c| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(c))
+                    .when_some(active_glass, |el, g_img| {
+                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
                     })
-                    .child(label)
+                    .when_some(dot_color, |el, c| {
+                        el.child(div().relative().size(px(6.0)).rounded_full().bg(c))
+                    })
+                    .child(div().relative().child(label))
             }))
             .into_any_element()
     }
@@ -952,18 +1129,38 @@ impl MainPanelView {
     }
 
     fn render_overlay(
-        &self,
+        &mut self,
+        glass: &GlassSettings,
         theme: ThemeTokens,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        match &self.overlay {
-            ActiveOverlay::None => None,
+        let overlay = self.overlay.clone();
+        match overlay {
+            ActiveOverlay::None => {
+                self.overlay_glass_cache = None;
+                None
+            }
             ActiveOverlay::SourceDropdown => {
-                let (facets, current_filter) = {
+                let (facets, current_filter, panel_w) = {
                     let ws = self.workspace.read(cx);
-                    (ws.source_facets.clone(), ws.source_filter.clone())
+                    (
+                        ws.source_facets.clone(),
+                        ws.source_filter.clone(),
+                        ws.panel_bounds.size.width,
+                    )
                 };
+                let est_h = (74.0 + facets.len() as f32 * 30.0).clamp(86.0, 270.0);
+                let glass_img = self.ensure_overlay_glass(
+                    OverlayKindTag::SourceDropdown,
+                    (panel_w - 12.0 - 236.0).max(0.0),
+                    48.0,
+                    236.0,
+                    est_h,
+                    glass,
+                    theme.is_dark,
+                    cx,
+                );
                 let ws_all = self.workspace.clone();
                 let ws_unk = self.workspace.clone();
                 let ws_item = self.workspace.clone();
@@ -971,174 +1168,195 @@ impl MainPanelView {
                 let is_all = matches!(current_filter, SourceFilter::All);
                 let is_unknown = matches!(current_filter, SourceFilter::Unknown);
 
+                let menu_card = div()
+                    .w(px(236.0))
+                    .max_h(px(270.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(6.0))
+                    .child(
+                        div()
+                            .id("src-opt-all")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_ROW))
+                            .bg(if is_all {
+                                theme.row_selected_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| if is_all { s } else { s.bg(theme.row_hover_bg) })
+                            .text_size(px(12.0))
+                            .font_weight(if is_all {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(theme.text_primary)
+                            .on_mouse_down(MouseButton::Left, {
+                                let v = view_close.clone();
+                                move |_, _, cx| {
+                                    ws_all.update(cx, |ws, cx| {
+                                        ws.set_source_filter(SourceFilter::All, cx);
+                                    });
+                                    v.update(cx, |this, cx| {
+                                        this.overlay = ActiveOverlay::None;
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(t(locale, TextKey::FilterAllSources))
+                            .when(is_all, |el| el.child(icon(Icon::Check, 12.0, theme.accent))),
+                    )
+                    .child(
+                        div()
+                            .id("src-opt-unknown")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(RADIUS_ROW))
+                            .bg(if is_unknown {
+                                theme.row_selected_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| if is_unknown { s } else { s.bg(theme.row_hover_bg) })
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .on_mouse_down(MouseButton::Left, {
+                                let v = view_close.clone();
+                                move |_, _, cx| {
+                                    ws_unk.update(cx, |ws, cx| {
+                                        ws.set_source_filter(SourceFilter::Unknown, cx);
+                                    });
+                                    v.update(cx, |this, cx| {
+                                        this.overlay = ActiveOverlay::None;
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(t(locale, TextKey::FilterUnknownSource))
+                            .when(is_unknown, |el| {
+                                el.child(icon(Icon::Check, 12.0, theme.accent))
+                            }),
+                    )
+                    .when(!facets.is_empty(), |el| {
+                        el.child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
+                    })
+                    .child(
+                        div()
+                            .id("src-facet-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(facets.into_iter().map(move |facet| {
+                                let ws_c = ws_item.clone();
+                                let v = view_close.clone();
+                                let key = facet.app_key.clone();
+                                let active = matches!(
+                                    &current_filter,
+                                    SourceFilter::Apps(keys) if keys.len() == 1 && keys[0] == facet.app_key
+                                );
+                                div()
+                                    .id(gpui::SharedString::from(format!("src-{}", facet.app_key)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(RADIUS_ROW))
+                                    .bg(if active {
+                                        theme.row_selected_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        ws_c.update(cx, |ws, cx| {
+                                            ws.set_source_filter(
+                                                SourceFilter::Apps(vec![key.clone()]),
+                                                cx,
+                                            );
+                                        });
+                                        v.update(cx, |this, cx| {
+                                            this.overlay = ActiveOverlay::None;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(div().truncate().child(facet.display_name))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(RADIUS_CHIP))
+                                            .bg(theme.chip_bg)
+                                            .font_family("monospace")
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_tertiary)
+                                            .child(facet.entry_count.to_string()),
+                                    )
+                            })),
+                    );
+
                 Some(
                     div()
+                        .id("src-dropdown-dismiss")
                         .absolute()
-                        .top(px(46.0))
-                        .right(px(12.0))
-                        .w(px(236.0))
-                        .max_h(px(270.0))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(RADIUS_CARD))
-                        .bg(theme.elevated_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow(theme.popover_shadow())
-                        .p(px(5.0))
-                        .child(
-                            div()
-                                .id("src-opt-all")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(9.0))
-                                .py(px(6.0))
-                                .rounded(px(RADIUS_CHIP))
-                                .bg(if is_all {
-                                    theme.row_selected_bg
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .hover(|s| if is_all { s } else { s.bg(theme.row_hover_bg) })
-                                .text_size(px(12.0))
-                                .font_weight(if is_all {
-                                    gpui::FontWeight::MEDIUM
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(theme.text_primary)
-                                .on_mouse_down(MouseButton::Left, {
-                                    let v = view_close.clone();
-                                    move |_, _, cx| {
-                                        ws_all.update(cx, |ws, cx| {
-                                            ws.set_source_filter(SourceFilter::All, cx);
-                                        });
-                                        v.update(cx, |this, cx| {
-                                            this.overlay = ActiveOverlay::None;
-                                            cx.notify();
-                                        });
-                                    }
-                                })
-                                .child(t(locale, TextKey::FilterAllSources))
-                                .when(is_all, |el| el.child(icon(Icon::Check, 12.0, theme.accent))),
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
                         )
                         .child(
                             div()
-                                .id("src-opt-unknown")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(9.0))
-                                .py(px(6.0))
-                                .rounded(px(RADIUS_CHIP))
-                                .bg(if is_unknown {
-                                    theme.row_selected_bg
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .hover(|s| if is_unknown { s } else { s.bg(theme.row_hover_bg) })
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .on_mouse_down(MouseButton::Left, {
-                                    let v = view_close.clone();
-                                    move |_, _, cx| {
-                                        ws_unk.update(cx, |ws, cx| {
-                                            ws.set_source_filter(SourceFilter::Unknown, cx);
-                                        });
-                                        v.update(cx, |this, cx| {
-                                            this.overlay = ActiveOverlay::None;
-                                            cx.notify();
-                                        });
-                                    }
-                                })
-                                .child(t(locale, TextKey::FilterUnknownSource))
-                                .when(is_unknown, |el| {
-                                    el.child(icon(Icon::Check, 12.0, theme.accent))
-                                }),
-                        )
-                        .when(!facets.is_empty(), |el| {
-                            el.child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
-                        })
-                        .child(
-                            div()
-                                .id("src-facet-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .children(facets.into_iter().map(move |facet| {
-                                    let ws_c = ws_item.clone();
-                                    let v = view_close.clone();
-                                    let key = facet.app_key.clone();
-                                    let active = matches!(
-                                        &current_filter,
-                                        SourceFilter::Apps(keys) if keys.len() == 1 && keys[0] == facet.app_key
-                                    );
-                                    div()
-                                        .id(gpui::SharedString::from(format!(
-                                            "src-{}",
-                                            facet.app_key
-                                        )))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .px(px(9.0))
-                                        .py(px(6.0))
-                                        .rounded(px(RADIUS_CHIP))
-                                        .bg(if active {
-                                            theme.row_selected_bg
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_primary)
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            ws_c.update(cx, |ws, cx| {
-                                                ws.set_source_filter(
-                                                    SourceFilter::Apps(vec![key.clone()]),
-                                                    cx,
-                                                );
-                                            });
-                                            v.update(cx, |this, cx| {
-                                                this.overlay = ActiveOverlay::None;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(div().truncate().child(facet.display_name))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(RADIUS_CHIP))
-                                                .bg(theme.chip_bg)
-                                                .font_family("monospace")
-                                                .text_size(px(10.5))
-                                                .text_color(theme.text_tertiary)
-                                                .child(facet.entry_count.to_string()),
-                                        )
-                                })),
+                                .absolute()
+                                .top(px(48.0))
+                                .right(px(12.0))
+                                .child(glass_popover_surface(glass_img, theme, menu_card)),
                         )
                         .into_any_element(),
                 )
             }
             ActiveOverlay::ContextMenu(entry_id) => {
-                let entry_id = entry_id.clone();
-                let ws = self.workspace.read(cx);
-                let entry_opt = ws.entries.iter().find(|e| e.id == entry_id).cloned();
-                let trans_shortcut = ws
-                    .keybindings
-                    .primary_label(&CommandId::TranslateToggle)
-                    .unwrap_or_else(|| "Ctrl+T".into());
-                let cat_shortcut = ws
-                    .keybindings
-                    .primary_label(&CommandId::AssignCategory)
-                    .unwrap_or_else(|| "Ctrl+G".into());
+                let (entry_opt, trans_shortcut, cat_shortcut, panel_w) = {
+                    let ws = self.workspace.read(cx);
+                    (
+                        ws.entries.iter().find(|e| e.id == entry_id).cloned(),
+                        ws.keybindings
+                            .primary_label(&CommandId::TranslateToggle)
+                            .unwrap_or_else(|| "Ctrl+T".into()),
+                        ws.keybindings
+                            .primary_label(&CommandId::AssignCategory)
+                            .unwrap_or_else(|| "Ctrl+G".into()),
+                        ws.panel_bounds.size.width,
+                    )
+                };
                 let entry = entry_opt?;
+                let glass_img = self.ensure_overlay_glass(
+                    OverlayKindTag::ContextMenu,
+                    (panel_w - 14.0 - 228.0).max(0.0),
+                    82.0,
+                    228.0,
+                    290.0,
+                    glass,
+                    theme.is_dark,
+                    cx,
+                );
 
                 let source_name = entry
                     .latest_occurrence()
@@ -1169,7 +1387,7 @@ impl MainPanelView {
                         .gap(px(8.0))
                         .px(px(9.0))
                         .py(px(6.0))
-                        .rounded(px(RADIUS_CHIP))
+                        .rounded(px(RADIUS_ROW))
                         .hover(|s| {
                             if danger {
                                 s.bg(theme.danger_soft)
@@ -1198,203 +1416,214 @@ impl MainPanelView {
 
                 let can_translate = !matches!(entry.kind, ContentKind::Image | ContentKind::File);
 
-                Some(
-                    div()
-                        .absolute()
-                        .top(px(82.0))
-                        .right(px(14.0))
-                        .w(px(228.0))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(RADIUS_CARD))
-                        .bg(theme.elevated_bg)
-                        .border_1()
-                        .border_color(theme.border)
-                        .shadow(theme.popover_shadow())
-                        .p(px(5.0))
-                        .child(menu_item(
-                            "ctx-paste",
-                            Icon::Clipboard,
-                            t(locale, TextKey::CmdPaste).into(),
-                            false,
-                            Box::new(|this, window, cx| {
-                                this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(false, true, false, Some(window), cx);
-                                });
-                            }),
-                        ))
-                        .child(menu_item(
-                            "ctx-paste-plain",
-                            Icon::FileText,
-                            t(locale, TextKey::CmdPastePlain).into(),
-                            false,
-                            Box::new(|this, window, cx| {
-                                this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(true, true, false, Some(window), cx);
-                                });
-                            }),
-                        ))
-                        .child(menu_item(
-                            "ctx-copy",
-                            Icon::Copy,
-                            t(locale, TextKey::CmdCopy).into(),
-                            false,
-                            Box::new(|this, window, cx| {
-                                this.workspace.update(cx, |ws, cx| {
-                                    ws.execute_paste_or_copy(false, false, false, Some(window), cx);
-                                });
-                            }),
-                        ))
-                        .when(can_translate, |el| {
-                            el.child(menu_item(
-                                "ctx-translate",
-                                Icon::Languages,
-                                t_args(
-                                    locale,
-                                    TextKey::CmdTranslate,
-                                    &[("shortcut", &trans_shortcut)],
-                                ),
-                                false,
-                                Box::new(|this, _, cx| {
-                                    this.workspace
-                                        .update(cx, |ws, cx| ws.trigger_translation(false, cx));
-                                }),
-                            ))
-                        })
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
-                        .child(menu_item(
-                            "ctx-cat",
-                            Icon::Tag,
+                let menu_card = div()
+                    .w(px(228.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(6.0))
+                    .child(menu_item(
+                        "ctx-paste",
+                        Icon::Clipboard,
+                        t(locale, TextKey::CmdPaste).into(),
+                        false,
+                        Box::new(|this, window, cx| {
+                            this.workspace.update(cx, |ws, cx| {
+                                ws.execute_paste_or_copy(false, true, false, Some(window), cx);
+                            });
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-paste-plain",
+                        Icon::FileText,
+                        t(locale, TextKey::CmdPastePlain).into(),
+                        false,
+                        Box::new(|this, window, cx| {
+                            this.workspace.update(cx, |ws, cx| {
+                                ws.execute_paste_or_copy(true, true, false, Some(window), cx);
+                            });
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-copy",
+                        Icon::Copy,
+                        t(locale, TextKey::CmdCopy).into(),
+                        false,
+                        Box::new(|this, window, cx| {
+                            this.workspace.update(cx, |ws, cx| {
+                                ws.execute_paste_or_copy(false, false, false, Some(window), cx);
+                            });
+                        }),
+                    ))
+                    .when(can_translate, |el| {
+                        el.child(menu_item(
+                            "ctx-translate",
+                            Icon::Languages,
                             t_args(
                                 locale,
-                                TextKey::CmdAssignCategory,
-                                &[("shortcut", &cat_shortcut)],
+                                TextKey::CmdTranslate,
+                                &[("shortcut", &trans_shortcut)],
                             ),
                             false,
-                            Box::new(move |this, _, _| {
-                                this.overlay = ActiveOverlay::CategoryAssign(entry_id.clone());
+                            Box::new(|this, _, cx| {
+                                this.workspace
+                                    .update(cx, |ws, cx| ws.trigger_translation(false, cx));
                             }),
                         ))
-                        .child(menu_item(
-                            "ctx-pin",
+                    })
+                    .child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
+                    .child(menu_item(
+                        "ctx-cat",
+                        Icon::Tag,
+                        t_args(
+                            locale,
+                            TextKey::CmdAssignCategory,
+                            &[("shortcut", &cat_shortcut)],
+                        ),
+                        false,
+                        Box::new(move |this, _, _| {
+                            this.overlay = ActiveOverlay::CategoryAssign(entry_id.clone());
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-pin",
+                        if entry.pinned {
+                            Icon::PinFilled
+                        } else {
+                            Icon::Pin
+                        },
+                        t(
+                            locale,
                             if entry.pinned {
-                                Icon::PinFilled
+                                TextKey::CmdUnpin
                             } else {
-                                Icon::Pin
-                            },
-                            t(
-                                locale,
-                                if entry.pinned {
-                                    TextKey::CmdUnpin
-                                } else {
-                                    TextKey::CmdPin
-                                },
-                            )
-                            .into(),
-                            false,
-                            Box::new(|this, _, cx| {
-                                this.workspace
-                                    .update(cx, |ws, cx| ws.toggle_pin_selected(cx));
-                            }),
-                        ))
-                        .child(menu_item(
-                            "ctx-fav",
-                            if entry.favorited {
-                                Icon::StarFilled
-                            } else {
-                                Icon::Star
-                            },
-                            t(
-                                locale,
-                                if entry.favorited {
-                                    TextKey::CmdUnfavorite
-                                } else {
-                                    TextKey::CmdFavorite
-                                },
-                            )
-                            .into(),
-                            false,
-                            Box::new(|this, _, cx| {
-                                this.workspace
-                                    .update(cx, |ws, cx| ws.toggle_favorite_selected(cx));
-                            }),
-                        ))
-                        .child(menu_item(
-                            "ctx-lock",
-                            Icon::Lock,
-                            t(
-                                locale,
-                                if entry.locked {
-                                    TextKey::CmdUnlock
-                                } else {
-                                    TextKey::CmdLock
-                                },
-                            )
-                            .into(),
-                            false,
-                            Box::new(|this, _, cx| {
-                                this.workspace
-                                    .update(cx, |ws, cx| ws.toggle_lock_selected(cx));
-                            }),
-                        ))
-                        .when(
-                            matches!(entry.kind, ContentKind::Text | ContentKind::Code),
-                            |el| {
-                                let target_kind = if entry.kind == ContentKind::Code {
-                                    ContentKind::Text
-                                } else {
-                                    ContentKind::Code
-                                };
-                                let label = if target_kind == ContentKind::Text {
-                                    t(locale, TextKey::CmdReclassifyText)
-                                } else {
-                                    t(locale, TextKey::CmdReclassifyCode)
-                                };
-                                el.child(menu_item(
-                                    "ctx-reclassify",
-                                    if target_kind == ContentKind::Code {
-                                        Icon::Code
-                                    } else {
-                                        Icon::FileText
-                                    },
-                                    label.into(),
-                                    false,
-                                    Box::new(move |this, _, cx| {
-                                        this.workspace.update(cx, |ws, cx| {
-                                            ws.reclassify_selected(target_kind, cx);
-                                        });
-                                    }),
-                                ))
+                                TextKey::CmdPin
                             },
                         )
-                        .when_some(source_name, |el, app| {
+                        .into(),
+                        false,
+                        Box::new(|this, _, cx| {
+                            this.workspace
+                                .update(cx, |ws, cx| ws.toggle_pin_selected(cx));
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-fav",
+                        if entry.favorited {
+                            Icon::StarFilled
+                        } else {
+                            Icon::Star
+                        },
+                        t(
+                            locale,
+                            if entry.favorited {
+                                TextKey::CmdUnfavorite
+                            } else {
+                                TextKey::CmdFavorite
+                            },
+                        )
+                        .into(),
+                        false,
+                        Box::new(|this, _, cx| {
+                            this.workspace
+                                .update(cx, |ws, cx| ws.toggle_favorite_selected(cx));
+                        }),
+                    ))
+                    .child(menu_item(
+                        "ctx-lock",
+                        Icon::Lock,
+                        t(
+                            locale,
+                            if entry.locked {
+                                TextKey::CmdUnlock
+                            } else {
+                                TextKey::CmdLock
+                            },
+                        )
+                        .into(),
+                        false,
+                        Box::new(|this, _, cx| {
+                            this.workspace
+                                .update(cx, |ws, cx| ws.toggle_lock_selected(cx));
+                        }),
+                    ))
+                    .when(
+                        matches!(entry.kind, ContentKind::Text | ContentKind::Code),
+                        |el| {
+                            let target_kind = if entry.kind == ContentKind::Code {
+                                ContentKind::Text
+                            } else {
+                                ContentKind::Code
+                            };
+                            let label = if target_kind == ContentKind::Text {
+                                t(locale, TextKey::CmdReclassifyText)
+                            } else {
+                                t(locale, TextKey::CmdReclassifyCode)
+                            };
                             el.child(menu_item(
-                                "ctx-blacklist",
-                                Icon::Shield,
-                                t_args(locale, TextKey::CmdBlacklistSource, &[("app", &app)]),
+                                "ctx-reclassify",
+                                if target_kind == ContentKind::Code {
+                                    Icon::Code
+                                } else {
+                                    Icon::FileText
+                                },
+                                label.into(),
                                 false,
-                                Box::new(|this, _, cx| {
-                                    this.workspace
-                                        .update(cx, |ws, cx| ws.blacklist_selected_source(cx));
+                                Box::new(move |this, _, cx| {
+                                    this.workspace.update(cx, |ws, cx| {
+                                        ws.reclassify_selected(target_kind, cx);
+                                    });
                                 }),
                             ))
-                        })
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
-                        .child(menu_item(
-                            "ctx-delete",
-                            Icon::Trash,
-                            t(locale, TextKey::CmdDelete).into(),
-                            true,
+                        },
+                    )
+                    .when_some(source_name, |el, app| {
+                        el.child(menu_item(
+                            "ctx-blacklist",
+                            Icon::Shield,
+                            t_args(locale, TextKey::CmdBlacklistSource, &[("app", &app)]),
+                            false,
                             Box::new(|this, _, cx| {
-                                this.workspace.update(cx, |ws, cx| ws.delete_selected(cx));
+                                this.workspace
+                                    .update(cx, |ws, cx| ws.blacklist_selected_source(cx));
                             }),
                         ))
+                    })
+                    .child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
+                    .child(menu_item(
+                        "ctx-delete",
+                        Icon::Trash,
+                        t(locale, TextKey::CmdDelete).into(),
+                        true,
+                        Box::new(|this, _, cx| {
+                            this.workspace.update(cx, |ws, cx| ws.delete_selected(cx));
+                        }),
+                    ));
+
+                Some(
+                    div()
+                        .id("ctx-menu-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(82.0))
+                                .right(px(14.0))
+                                .child(glass_popover_surface(glass_img, theme, menu_card)),
+                        )
                         .into_any_element(),
                 )
             }
             ActiveOverlay::CategoryAssign(entry_id) => {
-                let entry_id = entry_id.clone();
-                let (cats, member_ids) = {
+                let (cats, member_ids, panel_w, panel_h) = {
                     let ws = self.workspace.read(cx);
                     let m = ws
                         .entries
@@ -1402,274 +1631,297 @@ impl MainPanelView {
                         .find(|e| e.id == entry_id)
                         .map(|e| e.category_ids.clone())
                         .unwrap_or_default();
-                    (ws.custom_categories.clone(), m)
+                    (
+                        ws.custom_categories.clone(),
+                        m,
+                        ws.panel_bounds.size.width,
+                        ws.panel_bounds.size.height,
+                    )
                 };
+                let est_h = (132.0 + cats.len() as f32 * 36.0).clamp(150.0, 320.0);
+                let glass_img = self.ensure_overlay_glass(
+                    OverlayKindTag::CategoryAssign,
+                    ((panel_w - 316.0) * 0.5).max(0.0),
+                    ((panel_h - est_h) * 0.5).max(0.0),
+                    316.0,
+                    est_h,
+                    glass,
+                    theme.is_dark,
+                    cx,
+                );
                 let ws_toggle = self.workspace.clone();
                 let entry_for_add = entry_id.clone();
 
+                let modal_card = div()
+                    .w(px(316.0))
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(icon(Icon::Tag, 14.0, theme.accent))
+                            .child(t(locale, TextKey::CatManage)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(cats.into_iter().map(move |cat| {
+                                let checked = member_ids.contains(&cat.id);
+                                let ws_c = ws_toggle.clone();
+                                let eid = entry_id.clone();
+                                let cid = cat.id.clone();
+                                let dot = theme.parse_hex_or_accent(&cat.color_hex);
+                                div()
+                                    .id(gpui::SharedString::from(format!("assign-{}", cat.id)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(RADIUS_ROW))
+                                    .bg(if checked {
+                                        theme.row_selected_bg
+                                    } else {
+                                        theme.input_bg
+                                    })
+                                    .hover(|s| if checked { s } else { s.bg(theme.row_hover_bg) })
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        ws_c.update(cx, |ws, cx| {
+                                            if checked {
+                                                let _ = ws.service.remove_category(&eid, &cid);
+                                            } else {
+                                                let _ = ws.service.assign_category(&eid, &cid);
+                                            }
+                                            ws.reload_data(true);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(div().size(px(7.0)).rounded_full().bg(dot))
+                                            .child(cat.name),
+                                    )
+                                    .when(checked, |el| {
+                                        el.child(icon(Icon::Check, 13.0, theme.accent))
+                                    })
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(self.new_cat_input.clone()))
+                            .child(
+                                div()
+                                    .id("btn-create-cat-inline")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(RADIUS_ROW))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.opacity(0.92))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_on_accent)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            let name =
+                                                this.new_cat_input.read(cx).text().to_string();
+                                            if !name.trim().is_empty() {
+                                                this.workspace.update(cx, |ws, cx| {
+                                                    if let Ok(cat) = ws
+                                                        .service
+                                                        .create_category(&name, "#1854B4", "tag")
+                                                    {
+                                                        let _ = ws.service.assign_category(
+                                                            &entry_for_add,
+                                                            &cat.id,
+                                                        );
+                                                        ws.reload_data(true);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                this.new_cat_input
+                                                    .update(cx, |i, cx| i.clear(window, cx));
+                                            }
+                                        }),
+                                    )
+                                    .child(icon(Icon::Plus, 12.0, theme.text_on_accent))
+                                    .child(t(locale, TextKey::CatAddCustom)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-close-cat-assign")
+                            .cursor_pointer()
+                            .self_end()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(RADIUS_ROW))
+                            .bg(theme.chip_bg)
+                            .hover(|s| s.bg(theme.row_hover_bg))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.overlay = ActiveOverlay::None;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t(locale, TextKey::SettingClose)),
+                    );
+
                 Some(
                     div()
+                        .id("cat-assign-dismiss")
                         .absolute()
                         .inset_0()
                         .bg(theme.overlay_scrim)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
-                            div()
-                                .w(px(316.0))
-                                .p(px(14.0))
-                                .rounded(px(RADIUS_CARD))
-                                .bg(theme.elevated_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .shadow(theme.popover_shadow())
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .text_size(px(13.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.text_primary)
-                                        .child(icon(Icon::Tag, 14.0, theme.accent))
-                                        .child(t(locale, TextKey::CatManage)),
-                                )
-                                .child(div().flex().flex_col().gap(px(4.0)).children(
-                                    cats.into_iter().map(move |cat| {
-                                        let checked = member_ids.contains(&cat.id);
-                                        let ws_c = ws_toggle.clone();
-                                        let eid = entry_id.clone();
-                                        let cid = cat.id.clone();
-                                        let dot = theme.parse_hex_or_accent(&cat.color_hex);
-                                        div()
-                                            .id(gpui::SharedString::from(format!(
-                                                "assign-{}",
-                                                cat.id
-                                            )))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .px(px(10.0))
-                                            .py(px(7.0))
-                                            .rounded(px(RADIUS_ROW))
-                                            .bg(if checked {
-                                                theme.row_selected_bg
-                                            } else {
-                                                theme.input_bg
-                                            })
-                                            .border_1()
-                                            .border_color(if checked {
-                                                theme.row_selected_border
-                                            } else {
-                                                theme.divider
-                                            })
-                                            .text_size(px(12.5))
-                                            .text_color(theme.text_primary)
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                ws_c.update(cx, |ws, cx| {
-                                                    if checked {
-                                                        let _ =
-                                                            ws.service.remove_category(&eid, &cid);
-                                                    } else {
-                                                        let _ =
-                                                            ws.service.assign_category(&eid, &cid);
-                                                    }
-                                                    ws.reload_data(true);
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(7.0))
-                                                    .child(
-                                                        div().size(px(7.0)).rounded_full().bg(dot),
-                                                    )
-                                                    .child(cat.name),
-                                            )
-                                            .when(checked, |el| {
-                                                el.child(icon(Icon::Check, 13.0, theme.accent))
-                                            })
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(div().flex_1().child(self.new_cat_input.clone()))
-                                        .child(
-                                            div()
-                                                .id("btn-create-cat-inline")
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .h(px(32.0))
-                                                .px(px(10.0))
-                                                .rounded(px(RADIUS_ROW))
-                                                .bg(theme.accent)
-                                                .hover(|s| s.opacity(0.92))
-                                                .text_size(px(12.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme.text_on_accent)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        let name = this
-                                                            .new_cat_input
-                                                            .read(cx)
-                                                            .text()
-                                                            .to_string();
-                                                        if !name.trim().is_empty() {
-                                                            this.workspace.update(cx, |ws, cx| {
-                                                                if let Ok(cat) =
-                                                                    ws.service.create_category(
-                                                                        &name, "#1854B4", "tag",
-                                                                    )
-                                                                {
-                                                                    let _ =
-                                                                        ws.service.assign_category(
-                                                                            &entry_for_add,
-                                                                            &cat.id,
-                                                                        );
-                                                                    ws.reload_data(true);
-                                                                    cx.notify();
-                                                                }
-                                                            });
-                                                            this.new_cat_input
-                                                                .update(cx, |i, cx| {
-                                                                    i.clear(window, cx)
-                                                                });
-                                                        }
-                                                    }),
-                                                )
-                                                .child(icon(Icon::Plus, 12.0, theme.text_on_accent))
-                                                .child(t(locale, TextKey::CatAddCustom)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-close-cat-assign")
-                                        .cursor_pointer()
-                                        .self_end()
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(RADIUS_ROW))
-                                        .bg(theme.chip_bg)
-                                        .hover(|s| s.bg(theme.row_hover_bg))
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_secondary)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.overlay = ActiveOverlay::None;
-                                                window.focus(&this.focus_handle, cx);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(t(locale, TextKey::SettingClose)),
-                                ),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
                         )
+                        .child(glass_popover_surface(glass_img, theme, modal_card))
                         .into_any_element(),
                 )
             }
-            ActiveOverlay::EditEntry(_) => Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.overlay_scrim)
+            ActiveOverlay::EditEntry(_) => {
+                let (panel_w, panel_h) = {
+                    let ws = self.workspace.read(cx);
+                    (ws.panel_bounds.size.width, ws.panel_bounds.size.height)
+                };
+                let glass_img = self.ensure_overlay_glass(
+                    OverlayKindTag::EditEntry,
+                    ((panel_w - 396.0) * 0.5).max(0.0),
+                    ((panel_h - 156.0) * 0.5).max(0.0),
+                    396.0,
+                    156.0,
+                    glass,
+                    theme.is_dark,
+                    cx,
+                );
+                let modal_card = div()
+                    .w(px(396.0))
+                    .p(px(14.0))
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .w(px(396.0))
-                            .p(px(14.0))
-                            .rounded(px(RADIUS_CARD))
-                            .bg(theme.elevated_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .shadow(theme.popover_shadow())
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(t(locale, TextKey::CmdEditAsNew)),
-                            )
-                            .child(self.edit_input.clone())
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("btn-edit-cancel")
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(RADIUS_ROW))
-                                            .bg(theme.chip_bg)
-                                            .hover(|s| s.bg(theme.row_hover_bg))
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.overlay = ActiveOverlay::None;
-                                                    window.focus(&this.focus_handle, cx);
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(t(locale, TextKey::PreviewCancel)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-edit-save")
-                                            .cursor_pointer()
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(RADIUS_ROW))
-                                            .bg(theme.accent)
-                                            .hover(|s| s.opacity(0.92))
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme.text_on_accent)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    let text =
-                                                        this.edit_input.read(cx).text().to_string();
-                                                    if !text.is_empty() {
-                                                        this.workspace.update(cx, |ws, cx| {
-                                                            let _ =
-                                                                ws.service.save_edited_as_new(text);
-                                                            ws.reload_data(false);
-                                                            cx.notify();
-                                                        });
-                                                    }
-                                                    this.overlay = ActiveOverlay::None;
-                                                    window.focus(&this.focus_handle, cx);
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(t(locale, TextKey::CmdEditAsNew)),
-                                    ),
-                            ),
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(t(locale, TextKey::CmdEditAsNew)),
                     )
-                    .into_any_element(),
-            ),
+                    .child(self.edit_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-edit-cancel")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(RADIUS_ROW))
+                                    .bg(theme.chip_bg)
+                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.overlay = ActiveOverlay::None;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(t(locale, TextKey::PreviewCancel)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-edit-save")
+                                    .cursor_pointer()
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(RADIUS_ROW))
+                                    .bg(theme.accent)
+                                    .hover(|s| s.opacity(0.92))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text_on_accent)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            let text = this.edit_input.read(cx).text().to_string();
+                                            if !text.is_empty() {
+                                                this.workspace.update(cx, |ws, cx| {
+                                                    let _ = ws.service.save_edited_as_new(text);
+                                                    ws.reload_data(false);
+                                                    cx.notify();
+                                                });
+                                            }
+                                            this.overlay = ActiveOverlay::None;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(t(locale, TextKey::CmdEditAsNew)),
+                            ),
+                    );
+
+                Some(
+                    div()
+                        .id("edit-entry-dismiss")
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.overlay_scrim)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(glass_popover_surface(glass_img, theme, modal_card))
+                        .into_any_element(),
+                )
+            }
         }
     }
 }
@@ -1684,7 +1936,7 @@ impl Render for MainPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             resolved_dark,
-            glass_engine,
+            glass_settings,
             panel_glass_image,
             locale,
             is_paused,
@@ -1709,7 +1961,7 @@ impl Render for MainPanelView {
             };
             (
                 dark,
-                ws.settings.glass.engine,
+                ws.settings.glass.clamped(),
                 ws.panel_glass_image.clone(),
                 ws.locale,
                 ws.is_paused(),
@@ -1731,15 +1983,16 @@ impl Render for MainPanelView {
         } else {
             ThemeTokens::light()
         };
+        self.ensure_pill_cache(&glass_settings, resolved_dark);
         let has_optical_backing =
             panel_glass_image.is_some() || snipark_platform::has_native_liquid_glass();
-        let surface_bg = theme.floating_surface_bg(glass_engine, has_optical_backing);
+        let surface_bg = theme.floating_surface_bg(glass_settings.engine, has_optical_backing);
 
         let ws_resume = self.workspace.clone();
         let ws_onb_ok = self.workspace.clone();
         let ws_onb_priv = self.workspace.clone();
         let ws_undo = self.workspace.clone();
-        let overlay = self.render_overlay(theme, locale, cx);
+        let overlay = self.render_overlay(&glass_settings, theme, locale, cx);
 
         // Borderless Liquid Glass floating panel (zero white borders, soft optical drop shadow)
         let card = div()
@@ -2011,6 +2264,43 @@ impl Render for MainPanelView {
                 |el, delta| el.opacity(0.25 + 0.75 * delta).mt(px((1.0 - delta) * 6.0)),
             )
     }
+}
+
+fn glass_bleed_layer(g_img: Arc<RenderImage>, pad: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(-pad))
+        .bottom(px(-pad))
+        .left(px(-pad))
+        .right(px(-pad))
+        .child(img(g_img).size_full().object_fit(ObjectFit::Fill))
+}
+
+fn glass_popover_surface(
+    glass_img: Option<Arc<RenderImage>>,
+    theme: ThemeTokens,
+    inner_card: gpui::Div,
+) -> AnyElement {
+    let has_glass = glass_img.is_some();
+    div()
+        .relative()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(glass_img, |el, g_img| {
+            el.child(glass_bleed_layer(g_img, OVERLAY_SHADOW_PAD))
+        })
+        .child(
+            inner_card
+                .relative()
+                .rounded(px(16.0))
+                .overflow_hidden()
+                .bg(if has_glass {
+                    gpui::transparent_black()
+                } else {
+                    theme.solid_panel_bg
+                })
+                .when(!has_glass, |el| el.shadow(theme.popover_shadow())),
+        )
+        .into_any_element()
 }
 
 fn compact_key_label(raw: &str) -> String {

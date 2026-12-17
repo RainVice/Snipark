@@ -336,7 +336,7 @@ impl SettingsWindowView {
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cache_key = (glass.clone(), theme.is_dark, self.preview_preset);
+        let cache_key = (*glass, theme.is_dark, self.preview_preset);
         let cache_hit = self
             .preview_cache
             .as_ref()

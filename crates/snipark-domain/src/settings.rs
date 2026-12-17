@@ -194,7 +194,7 @@ pub enum GlassEngine {
     Solid,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlassSettings {
     pub engine: GlassEngine,
     /// Edge bevel refraction intensity (`0..=100`, default `74`).
