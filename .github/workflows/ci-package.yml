@@ -1,0 +1,157 @@
+name: CI & Package Snipark
+
+on:
+  push:
+    branches: ["main", "**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build-and-package:
+    name: Windows (x86_64) Verify & Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests (incl. i18n parity & M4 image contract)
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --workspace --release --locked
+
+      - name: Package Windows portable archive
+        shell: pwsh
+        run: |
+          $pkgDir = "dist/Snipark-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "target/release/snipark.exe" "$pkgDir/snipark.exe"
+          Copy-Item "LICENSE" "$pkgDir/LICENSE"
+          Copy-Item "README.md" "$pkgDir/README.md"
+          @"
+          Snipark v0.1.0 (Windows x86_64 — Unsigned CI Build)
+          Run snipark.exe to start Snipark in the system tray.
+          Default global hotkey: Ctrl + ` (Backquote).
+          "@ | Set-Content -Encoding UTF8 "$pkgDir/NOTICE.txt"
+
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath "dist/Snipark-0.1.0-windows-x86_64.zip" -Force
+          $hash = (Get-FileHash "dist/Snipark-0.1.0-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  Snipark-0.1.0-windows-x86_64.zip" | Set-Content -Encoding ASCII "dist/SHA256SUMS-windows.txt"
+
+      - name: Upload Windows artifact (no release published)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snipark-windows-x86_64
+          path: |
+            dist/Snipark-0.1.0-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
+          retention-days: 90
+
+  macos-build-and-package:
+    name: macOS (arm64) Verify & Package
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests (incl. i18n parity & M4 image contract)
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --workspace --release --locked
+
+      - name: Assemble Snipark.app, DMG, and ZIP
+        run: |
+          set -euo pipefail
+          APP="dist/Snipark.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/snipark "$APP/Contents/MacOS/snipark"
+          chmod +x "$APP/Contents/MacOS/snipark"
+
+          python3 scripts/gen_macos_icon.py dist/AppIcon.iconset
+          iconutil -c icns dist/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Snipark</string>
+            <key>CFBundleDisplayName</key>
+            <string>Snipark</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.rainvice.snipark</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>snipark</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP"
+
+          mkdir -p dist/dmg-stage
+          cp -R "$APP" dist/dmg-stage/
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create -volname "Snipark" -srcfolder dist/dmg-stage -ov -format UDZO dist/Snipark-0.1.0-macos-arm64.dmg
+
+          (cd dist && zip -r -y Snipark-0.1.0-macos-arm64.zip Snipark.app)
+          (cd dist && shasum -a 256 Snipark-0.1.0-macos-arm64.dmg Snipark-0.1.0-macos-arm64.zip > SHA256SUMS-macos.txt)
+
+      - name: Upload macOS artifact (no release published)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snipark-macos-arm64
+          path: |
+            dist/Snipark-0.1.0-macos-arm64.dmg
+            dist/Snipark-0.1.0-macos-arm64.zip
+            dist/SHA256SUMS-macos.txt
+          retention-days: 90

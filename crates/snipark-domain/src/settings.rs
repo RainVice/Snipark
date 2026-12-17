@@ -1,0 +1,233 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageSetting {
+    #[default]
+    System,
+    ZhCn,
+    EnUs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedLocale {
+    ZhCn,
+    #[default]
+    EnUs,
+}
+
+impl ResolvedLocale {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PanelPlacementMode {
+    #[default]
+    CaretFirst,
+    MouseCursor,
+    ScreenCenter,
+    RememberLast,
+    Fixed {
+        x: f32,
+        y: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewDisplayMode {
+    #[default]
+    FloatingBubble,
+    Embedded,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionLimits {
+    /// Days to keep unprotected history (`None` = unlimited). Default: 30 days.
+    pub retention_days: Option<u32>,
+    /// Maximum unprotected entry count (`None` = unlimited). Default: 1000.
+    pub max_entries: Option<u32>,
+    /// Maximum total storage bytes (`None` = unlimited). Default: 1 GiB.
+    pub max_total_bytes: Option<u64>,
+    /// Circuit breaker max size for a single text payload. Default: 5 MiB.
+    pub max_text_bytes: u64,
+    /// Circuit breaker max size for a single image payload. Default: 30 MiB.
+    pub max_image_bytes: u64,
+}
+
+impl Default for RetentionLimits {
+    fn default() -> Self {
+        Self {
+            retention_days: Some(30),
+            max_entries: Some(1000),
+            max_total_bytes: Some(1024 * 1024 * 1024),
+            max_text_bytes: 5 * 1024 * 1024,
+            max_image_bytes: 30 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrivacySettings {
+    /// D07: Default false — capture everything and tag `is_sensitive` for downstream gates.
+    pub skip_sensitive_content: bool,
+    pub app_blacklist: Vec<String>,
+    pub hide_preview_content: bool,
+    pub paused_until: Option<DateTime<Utc>>,
+    pub paused_indefinitely: bool,
+}
+
+impl PrivacySettings {
+    pub fn is_paused_at(&self, now: DateTime<Utc>) -> bool {
+        if self.paused_indefinitely {
+            return true;
+        }
+        self.paused_until.is_some_and(|until| until > now)
+    }
+
+    pub fn is_app_blacklisted(&self, app_key: &str, display_name: &str) -> bool {
+        let key_lower = app_key.to_lowercase();
+        let name_lower = display_name.to_lowercase();
+        self.app_blacklist.iter().any(|entry| {
+            let needle = entry.trim().to_lowercase();
+            !needle.is_empty() && (key_lower == needle || name_lower == needle)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationTargetLanguage {
+    #[default]
+    FollowUi,
+    ZhCn,
+    EnUs,
+    JaJp,
+    KoKr,
+    FrFr,
+    DeDe,
+    EsEs,
+}
+
+impl TranslationTargetLanguage {
+    pub fn resolve_name(self, ui_locale: ResolvedLocale) -> &'static str {
+        match self {
+            Self::FollowUi => match ui_locale {
+                ResolvedLocale::ZhCn => "Simplified Chinese",
+                ResolvedLocale::EnUs => "English",
+            },
+            Self::ZhCn => "Simplified Chinese",
+            Self::EnUs => "English",
+            Self::JaJp => "Japanese",
+            Self::KoKr => "Korean",
+            Self::FrFr => "French",
+            Self::DeDe => "German",
+            Self::EsEs => "Spanish",
+        }
+    }
+
+    pub fn code(self, ui_locale: ResolvedLocale) -> &'static str {
+        match self {
+            Self::FollowUi => ui_locale.code(),
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+            Self::JaJp => "ja-JP",
+            Self::KoKr => "ko-KR",
+            Self::FrFr => "fr-FR",
+            Self::DeDe => "de-DE",
+            Self::EsEs => "es-ES",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationSettings {
+    pub enabled: bool,
+    pub offline_only: bool,
+    pub endpoint_url: String,
+    pub model: String,
+    pub target_language: TranslationTargetLanguage,
+    pub timeout_secs: u64,
+    pub consent_accepted: bool,
+    pub require_sensitive_confirm: bool,
+}
+
+impl Default for TranslationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            offline_only: false,
+            endpoint_url: String::new(),
+            model: "gpt-4o-mini".to_string(),
+            target_language: TranslationTargetLanguage::FollowUi,
+            timeout_secs: 15,
+            consent_accepted: false,
+            require_sensitive_confirm: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub language: LanguageSetting,
+    pub theme: ThemeMode,
+    pub launch_at_login: bool,
+    pub remember_last_category: bool,
+    pub last_category_id: Option<String>,
+    pub deduplicate: bool,
+    pub placement: PanelPlacementMode,
+    pub preview_mode: PreviewDisplayMode,
+    pub panel_width: f32,
+    pub panel_height: f32,
+    pub preview_width: f32,
+    pub row_height: f32,
+    pub pinned_window: bool,
+    pub last_window_pos: Option<(f32, f32)>,
+    pub onboarding_completed: bool,
+    pub retention: RetentionLimits,
+    pub privacy: PrivacySettings,
+    pub translation: TranslationSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: LanguageSetting::System,
+            theme: ThemeMode::System,
+            launch_at_login: false,
+            remember_last_category: false,
+            last_category_id: None,
+            deduplicate: true,
+            placement: PanelPlacementMode::CaretFirst,
+            preview_mode: PreviewDisplayMode::FloatingBubble,
+            panel_width: 480.0,
+            panel_height: 420.0,
+            preview_width: 320.0,
+            row_height: 44.0,
+            pinned_window: false,
+            last_window_pos: None,
+            onboarding_completed: false,
+            retention: RetentionLimits::default(),
+            privacy: PrivacySettings::default(),
+            translation: TranslationSettings::default(),
+        }
+    }
+}

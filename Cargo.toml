@@ -1,0 +1,106 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snipark-domain",
+    "crates/snipark-i18n",
+    "crates/snipark-storage",
+    "crates/snipark-translation",
+    "crates/snipark-application",
+    "crates/snipark-platform",
+    "crates/snipark-ui",
+    "crates/snipark-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+snipark-domain = { path = "crates/snipark-domain" }
+snipark-i18n = { path = "crates/snipark-i18n" }
+snipark-storage = { path = "crates/snipark-storage" }
+snipark-translation = { path = "crates/snipark-translation" }
+snipark-application = { path = "crates/snipark-application" }
+snipark-platform = { path = "crates/snipark-platform" }
+snipark-ui = { path = "crates/snipark-ui" }
+
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+unicode-segmentation = "1.14"
+raw-window-handle = "0.6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.29", features = ["v7", "v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.11"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+directories = "6.0"
+url = "2.5"
+sys-locale = "0.3"
+keyring = "4.2"
+tempfile = "3.20"
+
+tray-icon = "0.28"
+global-hotkey = "0.11"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

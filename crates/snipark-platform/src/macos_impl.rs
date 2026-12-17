@@ -1,0 +1,432 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::Duration;
+
+use chrono::Utc;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEvent,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG,
+    NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication,
+    NSScreen, NSView, NSWindowCollectionBehavior, NSWorkspace,
+};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
+use objc2_foundation::{NSData, NSString, NSURL};
+use raw_window_handle::RawWindowHandle;
+
+use snipark_application::{
+    ClipboardWritePayload, ClipboardWriteReceipt, PasteResult, PlatformClipboardBridge,
+    TargetWindowContext,
+};
+use snipark_domain::{
+    ClipboardSnapshot, DisplayWorkArea, FileRef, Point, Rect, Representation, SourceApp,
+    SourceConfidence, SourceMethod,
+};
+
+use crate::ListenerEvent;
+
+// macOS ApplicationServices Accessibility trust check
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+const NSPOPUP_MENU_WINDOW_LEVEL: isize = 101;
+
+#[derive(Default)]
+pub struct MacosPlatformBridge;
+
+impl MacosPlatformBridge {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PlatformClipboardBridge for MacosPlatformBridge {
+    fn write_clipboard(
+        &self,
+        payload: &ClipboardWritePayload,
+        plain_only: bool,
+    ) -> Result<ClipboardWriteReceipt, String> {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+
+        if let Some(text) = &payload.plain_text {
+            let ns_text = NSString::from_str(text);
+            // SAFETY: `NSPasteboardTypeString` is a valid static AppKit pasteboard type.
+            let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+            if !ok {
+                return Err("NSPasteboard setString_forType failed".into());
+            }
+        }
+
+        if !plain_only && let Some(html) = &payload.html {
+            let ns_html = NSString::from_str(html);
+            // SAFETY: `NSPasteboardTypeHTML` is a valid static AppKit pasteboard type.
+            let _ = unsafe { pb.setString_forType(&ns_html, NSPasteboardTypeHTML) };
+        }
+
+        if !plain_only && let Some(rtf) = &payload.rtf {
+            let ns_rtf = NSString::from_str(rtf);
+            // SAFETY: `NSPasteboardTypeRTF` is a valid static AppKit pasteboard type.
+            let _ = unsafe { pb.setString_forType(&ns_rtf, NSPasteboardTypeRTF) };
+        }
+
+        if !plain_only && let Some(png) = &payload.image_png {
+            let data = NSData::with_bytes(png);
+            // SAFETY: `NSPasteboardTypePNG` is a valid static AppKit pasteboard type.
+            let _ = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
+        }
+
+        let seq = pb.changeCount().max(0) as u64;
+        Ok(ClipboardWriteReceipt {
+            operation_token: payload.operation_token.clone(),
+            sequence_number: Some(seq),
+        })
+    }
+
+    fn paste_into_target(&self, expected_target: Option<&TargetWindowContext>) -> PasteResult {
+        let Some(target) = expected_target else {
+            return PasteResult::CopiedOnlyFallback("no verified target app".into());
+        };
+
+        // SAFETY: `AXIsProcessTrusted` is a pure read-only Accessibility permission query.
+        if !unsafe { AXIsProcessTrusted() } {
+            return PasteResult::CopiedOnlyFallback(
+                "Accessibility permission not granted; manual Cmd+V required".into(),
+            );
+        }
+
+        if let Some(app) =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(target.process_id as i32)
+        {
+            #[allow(deprecated)]
+            let _ =
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            std::thread::sleep(Duration::from_millis(45));
+        }
+
+        // Verify target app actually regained frontmost focus before injecting Cmd+V (Q10)
+        let ws = NSWorkspace::sharedWorkspace();
+        let current_pid = ws
+            .frontmostApplication()
+            .map(|a| a.processIdentifier() as u32);
+        if current_pid != Some(target.process_id) {
+            return PasteResult::CopiedOnlyFallback("target application focus changed".into());
+        }
+
+        // Keycode 9 is 'V' on ANSI macOS layouts; post Cmd+V down/up
+        let Some(key_down) = CGEvent::new_keyboard_event(None, 9, true) else {
+            return PasteResult::CopiedOnlyFallback("failed to create CGEvent key_down".into());
+        };
+        let Some(key_up) = CGEvent::new_keyboard_event(None, 9, false) else {
+            return PasteResult::CopiedOnlyFallback("failed to create CGEvent key_up".into());
+        };
+        CGEvent::set_flags(Some(&key_down), CGEventFlags::MaskCommand);
+        CGEvent::set_flags(Some(&key_up), CGEventFlags::MaskCommand);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&key_down));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&key_up));
+        PasteResult::Pasted
+    }
+
+    fn capture_target_context(&self) -> Option<TargetWindowContext> {
+        let ws = NSWorkspace::sharedWorkspace();
+        let app = ws.frontmostApplication()?;
+        let pid = app.processIdentifier() as u32;
+        if pid == std::process::id() {
+            return None;
+        }
+        let name = app.localizedName().map(|n| n.to_string());
+        Some(TargetWindowContext {
+            window_token: u64::from(pid),
+            process_id: pid,
+            app_name: name,
+        })
+    }
+
+    fn current_displays(&self) -> Vec<DisplayWorkArea> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return vec![default_display()];
+        };
+        let screens = NSScreen::screens(mtm);
+        if screens.is_empty() {
+            return vec![default_display()];
+        }
+        let primary_height = screens
+            .firstObject()
+            .map(|s| s.frame().size.height)
+            .unwrap_or(900.0);
+
+        let mut out = Vec::new();
+        for (idx, screen) in screens.iter().enumerate() {
+            let vis = screen.visibleFrame();
+            // Convert AppKit bottom-left origin into unified top-left logical coordinates
+            let top_y = primary_height - (vis.origin.y + vis.size.height);
+            out.push(DisplayWorkArea {
+                id: format!("screen-{idx}"),
+                work_area: Rect::new(
+                    vis.origin.x as f32,
+                    top_y as f32,
+                    vis.size.width as f32,
+                    vis.size.height as f32,
+                ),
+                scale_factor: screen.backingScaleFactor() as f32,
+                is_primary: idx == 0,
+            });
+        }
+        out
+    }
+
+    fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>) {
+        let loc = NSEvent::mouseLocation();
+        let primary_height = MainThreadMarker::new()
+            .and_then(|mtm| NSScreen::screens(mtm).firstObject())
+            .map(|s| s.frame().size.height)
+            .unwrap_or(900.0);
+        let cursor = Point {
+            x: loc.x as f32,
+            y: (primary_height - loc.y) as f32,
+        };
+        (None, Some(cursor))
+    }
+
+    fn apply_launch_at_login(&self, enabled: bool) -> Result<(), String> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Err("HOME environment variable unset".into());
+        };
+        let agent_dir = Path::new(&home).join("Library/LaunchAgents");
+        let plist_path = agent_dir.join("io.github.rainvice.snipark.plist");
+        if !enabled {
+            if plist_path.exists() {
+                let _ = fs::remove_file(&plist_path);
+            }
+            return Ok(());
+        }
+        fs::create_dir_all(&agent_dir).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.rainvice.snipark</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#,
+            exe.display()
+        );
+        fs::write(&plist_path, plist).map_err(|e| e.to_string())
+    }
+}
+
+/// P07: Hides Dock icon on macOS so Snipark runs as a pure menu-bar accessory utility.
+pub fn configure_accessory_app() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+}
+
+/// P09: Configures the GPUI NSWindow to float directly over native macOS fullscreen Spaces
+/// without switching Spaces or hiding unexpectedly when interacting with the side bubble.
+pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    let ns_view_ptr = handle.ns_view.as_ptr().cast::<NSView>();
+    if ns_view_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread.
+    let ns_view = unsafe { &*ns_view_ptr };
+    if let Some(window) = ns_view.window() {
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window.setLevel(NSPOPUP_MENU_WINDOW_LEVEL);
+        window.setHidesOnDeactivate(false);
+    }
+}
+
+pub fn spawn_clipboard_listener(
+    tx: SyncSender<ListenerEvent>,
+    stop_flag: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("snipark-mac-clipboard".into())
+        .spawn(move || {
+            let pb = NSPasteboard::generalPasteboard();
+            let mut last_count = pb.changeCount();
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                let current = pb.changeCount();
+                if current == last_count {
+                    continue;
+                }
+                last_count = current;
+                if let Some(snap) = read_macos_pasteboard(&pb, current) {
+                    let _ = tx.try_send(ListenerEvent::Snapshot(snap));
+                }
+            }
+        })
+        .unwrap_or_else(|_| std::thread::spawn(|| {}))
+}
+
+fn read_macos_pasteboard(pb: &NSPasteboard, change_count: isize) -> Option<ClipboardSnapshot> {
+    let type_names: Vec<String> = pb
+        .types()
+        .map(|arr| arr.iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default();
+
+    let is_sensitive = type_names.iter().any(|t| {
+        t == "org.nspasteboard.ConcealedType"
+            || t == "org.nspasteboard.AutoGeneratedType"
+            || t == "org.nspasteboard.TransientType"
+            || t == "com.agilebits.onepassword"
+    });
+
+    let (source_app, source_method, source_confidence) = detect_macos_source(pb);
+
+    let mut reps = Vec::new();
+
+    // Priority 1: File URL
+    // SAFETY: Static AppKit pasteboard type constants.
+    unsafe {
+        if let Some(file_url_str) = pb.stringForType(NSPasteboardTypeFileURL) {
+            let raw = file_url_str.to_string();
+            let ns_url = NSURL::URLWithString(&NSString::from_str(&raw));
+            let path = ns_url
+                .and_then(|u| u.path())
+                .map(|p| p.to_string())
+                .unwrap_or(raw);
+            let name = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            reps.push(Representation::file_list(vec![FileRef { path, name }]));
+        }
+
+        // Priority 2: Single lossless image (PNG first, fallback TIFF -> PNG)
+        if reps.is_empty() {
+            if let Some(png_data) = pb.dataForType(NSPasteboardTypePNG) {
+                let bytes = png_data.to_vec();
+                if !bytes.is_empty() {
+                    reps.push(Representation::image_bytes(bytes, 0, 0, "image/png"));
+                }
+            } else if let Some(tiff_data) = pb.dataForType(NSPasteboardTypeTIFF) {
+                let raw = tiff_data.to_vec();
+                if let Ok(img) = image::load_from_memory(&raw) {
+                    let mut png = Vec::new();
+                    if img
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .is_ok()
+                    {
+                        reps.push(Representation::image_bytes(
+                            png,
+                            img.width(),
+                            img.height(),
+                            "image/png",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Priority 3: UTF-8 string + optional HTML/RTF
+        if reps.is_empty()
+            && let Some(text) = pb.stringForType(NSPasteboardTypeString)
+        {
+            reps.push(Representation::plain_text(text.to_string()));
+            if let Some(html) = pb.stringForType(NSPasteboardTypeHTML) {
+                reps.push(Representation::html(html.to_string()));
+            }
+            if let Some(rtf) = pb.stringForType(NSPasteboardTypeRTF) {
+                reps.push(Representation::rtf(rtf.to_string()));
+            }
+        }
+    }
+
+    // Discard torn read if changeCount mutated mid-read
+    if pb.changeCount() != change_count || reps.is_empty() {
+        return None;
+    }
+
+    Some(ClipboardSnapshot {
+        representations: reps,
+        captured_at: Utc::now(),
+        source_app,
+        source_method,
+        source_confidence,
+        is_sensitive,
+        operation_token: None,
+        sequence_number: Some(change_count.max(0) as u64),
+    })
+}
+
+fn detect_macos_source(pb: &NSPasteboard) -> (Option<SourceApp>, SourceMethod, SourceConfidence) {
+    let source_type = NSString::from_str("org.nspasteboard.source");
+    if let Some(declared) = pb.stringForType(&source_type) {
+        let bundle_id = declared.to_string();
+        if !bundle_id.trim().is_empty() {
+            let short = bundle_id
+                .rsplit('.')
+                .next()
+                .unwrap_or(&bundle_id)
+                .to_string();
+            return (
+                Some(SourceApp {
+                    app_key: bundle_id,
+                    display_name: short,
+                    icon_key: None,
+                }),
+                SourceMethod::PasteboardDeclared,
+                SourceConfidence::Exact,
+            );
+        }
+    }
+
+    let ws = NSWorkspace::sharedWorkspace();
+    if let Some(app) = ws.frontmostApplication() {
+        let bundle = app
+            .bundleIdentifier()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| format!("pid:{}", app.processIdentifier()));
+        let name = app
+            .localizedName()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| bundle.clone());
+        return (
+            Some(SourceApp {
+                app_key: bundle,
+                display_name: name,
+                icon_key: None,
+            }),
+            SourceMethod::ForegroundWindow,
+            SourceConfidence::Inferred,
+        );
+    }
+
+    (None, SourceMethod::Unknown, SourceConfidence::Unknown)
+}
+
+fn default_display() -> DisplayWorkArea {
+    DisplayWorkArea {
+        id: "primary".into(),
+        work_area: Rect::new(0.0, 25.0, 1440.0, 875.0),
+        scale_factor: 2.0,
+        is_primary: true,
+    }
+}

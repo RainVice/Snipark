@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+*.dmg
+*.zip
+*.msi
+.DS_Store
+Thumbs.db
+*.db
+*.db-wal
+*.db-shm
+.snipark-test-data/

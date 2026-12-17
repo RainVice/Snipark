@@ -1,0 +1,99 @@
+use snipark_domain::{DisplayWorkArea, Point, Rect};
+
+/// Snapshot of the target external window captured BEFORE Snipark opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWindowContext {
+    pub window_token: u64,
+    pub process_id: u32,
+    pub app_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardWritePayload {
+    pub plain_text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+    pub file_paths: Option<Vec<String>>,
+    pub operation_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardWriteReceipt {
+    pub operation_token: String,
+    pub sequence_number: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteResult {
+    Pasted,
+    CopiedOnlyFallback(String),
+    WriteFailed(String),
+}
+
+/// Narrow platform boundary trait implemented by `snipark-platform`.
+pub trait PlatformClipboardBridge: Send + Sync {
+    fn write_clipboard(
+        &self,
+        payload: &ClipboardWritePayload,
+        plain_only: bool,
+    ) -> Result<ClipboardWriteReceipt, String>;
+
+    /// Restores focus to `expected_target` if valid and sends OS paste shortcut;
+    /// if target changed, closed, elevated, or permission is denied, returns `CopiedOnlyFallback`.
+    fn paste_into_target(&self, expected_target: Option<&TargetWindowContext>) -> PasteResult;
+
+    fn capture_target_context(&self) -> Option<TargetWindowContext>;
+
+    fn current_displays(&self) -> Vec<DisplayWorkArea>;
+
+    fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>);
+
+    fn apply_launch_at_login(&self, enabled: bool) -> Result<(), String>;
+}
+
+/// Deterministic test/headless bridge.
+#[derive(Debug, Default)]
+pub struct NoopPlatformBridge;
+
+impl PlatformClipboardBridge for NoopPlatformBridge {
+    fn write_clipboard(
+        &self,
+        payload: &ClipboardWritePayload,
+        _plain_only: bool,
+    ) -> Result<ClipboardWriteReceipt, String> {
+        Ok(ClipboardWriteReceipt {
+            operation_token: payload.operation_token.clone(),
+            sequence_number: None,
+        })
+    }
+
+    fn paste_into_target(&self, expected_target: Option<&TargetWindowContext>) -> PasteResult {
+        if expected_target.is_some() {
+            PasteResult::Pasted
+        } else {
+            PasteResult::CopiedOnlyFallback("no verified target window".into())
+        }
+    }
+
+    fn capture_target_context(&self) -> Option<TargetWindowContext> {
+        None
+    }
+
+    fn current_displays(&self) -> Vec<DisplayWorkArea> {
+        vec![DisplayWorkArea {
+            id: "primary".into(),
+            work_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            scale_factor: 1.0,
+            is_primary: true,
+        }]
+    }
+
+    fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>) {
+        (None, Some(Point { x: 960.0, y: 540.0 }))
+    }
+
+    fn apply_launch_at_login(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
