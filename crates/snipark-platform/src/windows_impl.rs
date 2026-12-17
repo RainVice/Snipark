@@ -571,8 +571,10 @@ unsafe fn read_unicode_text() -> Option<String> {
         return None;
     }
     let u16_slice: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&w| w != 0)
         .collect();
     Some(String::from_utf16_lossy(&u16_slice))

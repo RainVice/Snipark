@@ -5370,7 +5370,6 @@ dependencies = [
  "snipark-domain",
  "tempfile",
  "thiserror",
- "tracing",
  "uuid",
 ]
 

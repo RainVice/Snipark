@@ -1,4 +1,6 @@
-use std::fs::{self, File};
+use std::fs;
+#[cfg(not(target_os = "windows"))]
+use std::fs::File;
 use std::path::Path;
 
 /// Holds a process-lifetime OS lock preventing duplicate Snipark listeners.
