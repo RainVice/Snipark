@@ -608,11 +608,11 @@ fn detect_windows_target_input_kind(
             uia_ctrl_type = unsafe { focused.CurrentControlType() }.ok().map(|id| id.0);
             uia_cls = unsafe { focused.CurrentClassName() }
                 .ok()
-                .map(|b| b.to_string())
+                .map(|b| String::from_utf16_lossy(&b))
                 .filter(|s| !s.is_empty());
             uia_aria = unsafe { focused.CurrentAriaRole() }
                 .ok()
-                .map(|b| b.to_string())
+                .map(|b| String::from_utf16_lossy(&b))
                 .filter(|s| !s.is_empty());
             has_value = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.is_ok();
             has_text = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }.is_ok()
