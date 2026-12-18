@@ -12,10 +12,10 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+    DWMNCRP_DISABLED, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
     DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -23,7 +23,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -55,8 +58,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetActiveWindow,
-    SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    SetActiveWindow, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_V,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -310,7 +313,8 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
     }
 
     fn capture_target_context(&self) -> Option<TargetWindowContext> {
-        // SAFETY: Read-only query of foreground window, GUI thread focus child, and UIA control kind.
+        // SAFETY: Fast read-only query of foreground window, GUI thread focus child, and window
+        // class names (<0.2ms, zero COM/UIA overhead on panel open).
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() {
@@ -335,7 +339,7 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
             }
 
             let input_kind =
-                detect_windows_target_input_kind(hwnd, focus_child_hwnd, app_name.as_deref());
+                detect_windows_target_input_kind_fast(hwnd, focus_child_hwnd, app_name.as_deref());
 
             Some(TargetWindowContext {
                 window_token: hwnd.0 as usize as u64,
@@ -345,6 +349,23 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
                 input_kind,
             })
         }
+    }
+
+    fn refine_target_input_kind(&self, target: &TargetWindowContext) -> TargetInputKind {
+        if target.input_kind != TargetInputKind::RichOrUnknown || target.window_token == 0 {
+            return target.input_kind;
+        }
+        let top_hwnd = HWND(target.window_token as *mut core::ffi::c_void);
+        // SAFETY: Read-only foreground check before running UIA `GetFocusedElement()`.
+        if unsafe { GetForegroundWindow() } != top_hwnd {
+            let _ = self.restore_target_focus(Some(target));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let focus_child_hwnd = target
+            .focus_child_token
+            .filter(|&tok| tok != 0)
+            .map(|tok| HWND(tok as *mut core::ffi::c_void));
+        detect_windows_target_input_kind_uia(top_hwnd, focus_child_hwnd, target.app_name.as_deref())
     }
 
     fn current_displays(&self) -> Vec<DisplayWorkArea> {
@@ -396,14 +417,13 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
             }
         };
 
-        // Priority order:
-        // 1. MSAA `OBJID_CARET` (works in JetBrains IDEs / Android Studio `studio64`, Java Swing,
-        //    Chromium/Electron/WeChat, and Win32 controls)
-        // 2. UI Automation `TextPattern2` / `TextPattern` (Win11 Notepad, Office, VS Code, Edge)
-        // 3. Win32 `GetGUIThreadInfo` caret (classic Edit/RichEdit controls)
-        let caret = query_msaa_caret_rect_physical()
+        // Fastest-first priority order:
+        // 1. Win32 `GetGUIThreadInfo` caret (<0.05ms, classic Edit/RichEdit/Notepad with strict non-zero check)
+        // 2. MSAA `OBJID_CARET` (<1ms, JetBrains IDEs / Android Studio `studio64`, Java Swing, Chromium/Electron/WeChat)
+        // 3. UI Automation `TextPattern2` / `TextPattern` (bounded 25ms timeout for Win11 Notepad, Office, VS Code, Edge)
+        let caret = query_gui_thread_caret_rect_physical()
+            .or_else(query_msaa_caret_rect_physical)
             .or_else(query_uia_caret_rect_physical)
-            .or_else(query_gui_thread_caret_rect_physical)
             .map(|(left, top, right, bottom)| {
                 let anchor_pt = POINT {
                     x: left.round() as i32,
@@ -567,7 +587,7 @@ fn read_window_class_name(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(slice))
 }
 
-fn detect_windows_target_input_kind(
+fn detect_windows_target_input_kind_fast(
     top_hwnd: HWND,
     focus_child_hwnd: Option<HWND>,
     app_name: Option<&str>,
@@ -575,7 +595,26 @@ fn detect_windows_target_input_kind(
     let win_cls = read_window_class_name(top_hwnd);
     let child_cls = focus_child_hwnd.and_then(read_window_class_name);
 
-    // Fast path: dedicated terminals, Notepad, classic Win32 Edit/Scintilla need no COM call
+    classify_target_input_kind(
+        app_name,
+        win_cls.as_deref(),
+        child_cls.as_deref(),
+        None,
+        None,
+        None,
+        false,
+        false,
+    )
+}
+
+fn detect_windows_target_input_kind_uia(
+    top_hwnd: HWND,
+    focus_child_hwnd: Option<HWND>,
+    app_name: Option<&str>,
+) -> TargetInputKind {
+    let win_cls = read_window_class_name(top_hwnd);
+    let child_cls = focus_child_hwnd.and_then(read_window_class_name);
+
     let fast_check = classify_target_input_kind(
         app_name,
         win_cls.as_deref(),
@@ -586,24 +625,28 @@ fn detect_windows_target_input_kind(
         false,
         false,
     );
-    if fast_check == TargetInputKind::PlainTextOnly {
-        return TargetInputKind::PlainTextOnly;
+    if fast_check != TargetInputKind::RichOrUnknown {
+        return fast_check;
     }
 
-    // Bounded 40ms UIA inspection of the currently focused control (e.g. Omnibox, searchbox,
-    // Explorer address bar, single-line ValuePattern Edit) while keeping rich/AI chat boxes intact.
+    // Bounded 35ms UIA inspection of the currently focused control (e.g. Omnibox, searchbox,
+    // Explorer address bar, single-line ValuePattern Edit) on the background paste thread.
+    // SAFETY: Initializes COM on the worker thread if needed and pairs every successful
+    // `CoInitializeEx` with `CoUninitialize`.
+    let com_inited = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+
     let mut uia_ctrl_type: Option<i32> = None;
     let mut uia_cls: Option<String> = None;
     let mut uia_aria: Option<String> = None;
     let mut has_value = false;
     let mut has_text = false;
 
-    // SAFETY: Read-only UIA query with tight 40ms COM timeouts.
+    // SAFETY: Read-only UIA query with tight 35ms COM timeouts.
     if let Ok(automation) = unsafe {
         CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
     } {
-        let _ = unsafe { automation.SetConnectionTimeout(40) };
-        let _ = unsafe { automation.SetTransactionTimeout(40) };
+        let _ = unsafe { automation.SetConnectionTimeout(35) };
+        let _ = unsafe { automation.SetTransactionTimeout(35) };
         if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
             uia_ctrl_type = unsafe { focused.CurrentControlType() }.ok().map(|id| id.0);
             uia_cls = unsafe { focused.CurrentClassName() }
@@ -618,6 +661,11 @@ fn detect_windows_target_input_kind(
             has_text = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }.is_ok()
                 || unsafe { focused.GetCurrentPattern(UIA_TextPattern2Id) }.is_ok();
         }
+    }
+
+    if com_inited {
+        // SAFETY: Paired 1:1 with successful `CoInitializeEx` above on the same thread.
+        unsafe { CoUninitialize() };
     }
 
     classify_target_input_kind(
@@ -706,6 +754,27 @@ pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
     }
 }
 
+pub fn set_floating_window_cloaked(raw: RawWindowHandle, cloaked: bool) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Toggles DWM cloaking on our own floating HWND; flushes DWM once when cloaking so
+    // an immediate desktop `BitBlt` reads the unobstructed background cleanly.
+    unsafe {
+        let val = BOOL(i32::from(cloaked));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const val).cast(),
+            std::mem::size_of_val(&val) as u32,
+        );
+        if cloaked {
+            let _ = DwmFlush();
+        }
+    }
+}
+
 pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
         return false;
@@ -734,8 +803,8 @@ pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: 
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Configures Win11 rounded corners, immersive dark mode, and live Acrylic vs Solid
-    // system backdrop on our Settings window HWND.
+    // SAFETY: Configures Win11 rounded corners, immersive dark mode, and hardware-composited
+    // Mica Alt (`DWMSBT_TABBEDWINDOW`) for zero-lag dragging vs `DWMSBT_NONE` for Solid mode.
     unsafe {
         let dark = BOOL(i32::from(is_dark));
         let _ = DwmSetWindowAttribute(
@@ -752,7 +821,7 @@ pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: 
             std::mem::size_of_val(&corner_pref) as u32,
         );
         let backdrop = if is_glass {
-            DWMSBT_TRANSIENTWINDOW
+            DWMSBT_TABBEDWINDOW
         } else {
             DWMSBT_NONE
         };
@@ -841,6 +910,55 @@ pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
     let fg = unsafe { GetForegroundWindow() };
     let fg_tok = fg.0 as usize;
     fg_tok != 0 && tokens.contains(&fg_tok)
+}
+
+pub fn sample_floating_pointer_click(tokens: &[usize], shadow_pad_logical: f32) -> (bool, bool) {
+    // SAFETY: Pure read-only Win32 key-state, cursor, and window-rect queries on live HWNDs.
+    unsafe {
+        let left_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let right_down = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let button_down = left_down || right_down;
+        if !button_down {
+            return (false, false);
+        }
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return (true, false);
+        }
+
+        let mut inside_any = false;
+        for &tok in tokens {
+            if tok == 0 {
+                continue;
+            }
+            let hwnd = HWND(tok as *mut core::ffi::c_void);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() {
+                continue;
+            }
+            let center = POINT {
+                x: (rc.left + rc.right) / 2,
+                y: (rc.top + rc.bottom) / 2,
+            };
+            let scale = scale_factor_for_physical_point(center);
+            // Strip transparent drop-shadow apron so clicking even 4px outside the visible card
+            // dismisses cleanly instead of being swallowed by the invisible shadow window margin.
+            let pad_px = (shadow_pad_logical * scale).round() as i32;
+            let left = rc.left + pad_px;
+            let top = rc.top + pad_px;
+            let right = rc.right - pad_px;
+            let bottom = rc.bottom - pad_px;
+            if pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom {
+                inside_any = true;
+                break;
+            }
+        }
+        (true, !inside_any)
+    }
 }
 
 pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scale_factor: f32) {
@@ -1554,17 +1672,17 @@ fn query_msaa_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
 }
 
 /// Queries the focused text caret via Windows UI Automation (`TextPattern2::GetCaretRange`,
-/// falling back to `TextPattern::GetSelection`) with a strict 50ms timeout so hung foreground
+/// falling back to `TextPattern::GetSelection`) with a strict 25ms timeout so hung foreground
 /// apps never stall the UI thread.
 fn query_uia_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
     // SAFETY: GPUI initializes OLE/COM on the main UI thread; if called on an uninitialized
     // thread `CoCreateInstance` simply returns `CO_E_NOTINITIALIZED` and falls back cleanly.
     let automation: IUIAutomation2 =
         unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    // SAFETY: Bound COM cross-process timeouts to 50ms.
-    let _ = unsafe { automation.SetConnectionTimeout(50) };
-    // SAFETY: Bound COM cross-process timeouts to 50ms.
-    let _ = unsafe { automation.SetTransactionTimeout(50) };
+    // SAFETY: Bound COM cross-process timeouts to 25ms.
+    let _ = unsafe { automation.SetConnectionTimeout(25) };
+    // SAFETY: Bound COM cross-process timeouts to 25ms.
+    let _ = unsafe { automation.SetTransactionTimeout(25) };
 
     // SAFETY: Read-only UIA query of the currently focused UI element.
     let focused = unsafe { automation.GetFocusedElement() }.ok()?;

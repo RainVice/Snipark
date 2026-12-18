@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  APP_VERSION: "0.1.0"
+  APP_VERSION: "0.1.1"
 
 jobs:
   windows-build-and-package:
@@ -108,7 +108,7 @@ jobs:
         with:
           name: Snipark-windows-x86_64-installer
           path: |
-            dist/Snipark-0.1.0-x86_64-Setup.exe
+            dist/Snipark-${{ env.APP_VERSION }}-x86_64-Setup.exe
             dist/SHA256SUMS-windows.txt
           retention-days: 90
 
@@ -214,7 +214,7 @@ jobs:
         with:
           name: Snipark-macos-arm64
           path: |
-            dist/Snipark-0.1.0-macos-arm64.dmg
-            dist/Snipark-0.1.0-macos-arm64.zip
+            dist/Snipark-${{ env.APP_VERSION }}-macos-arm64.dmg
+            dist/Snipark-${{ env.APP_VERSION }}-macos-arm64.zip
             dist/SHA256SUMS-macos.txt
           retention-days: 90

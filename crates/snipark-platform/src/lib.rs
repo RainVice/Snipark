@@ -202,6 +202,27 @@ pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
     }
 }
 
+/// Samples live pointer button state and whether the cursor lies outside all visible floating
+/// window surfaces (after stripping transparent `shadow_pad_logical` margins).
+/// Returns `(mouse_button_down, cursor_outside_all)`.
+/// Used purely while the unpinned floating panel is open so clicking anywhere outside (including
+/// transparent shadow edges, desktop, taskbar, or elevated windows) dismisses immediately without
+/// installing any global OS hook.
+pub fn sample_floating_pointer_click(tokens: &[usize], shadow_pad_logical: f32) -> (bool, bool) {
+    if tokens.is_empty() {
+        return (false, false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::sample_floating_pointer_click(tokens, shadow_pad_logical)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (tokens, shadow_pad_logical);
+        (false, false)
+    }
+}
+
 /// Applies exact virtual-screen physical positioning to a floating overlay window on Windows
 /// compensating for Win32 non-client `border_offset` (`GetWindowRect - GetClientRect`) so the
 /// client area aligns 1:1 with `logical_bounds` without right-edge clipping or backdrop drift.
@@ -235,6 +256,19 @@ pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
     }
 }
 
+/// Toggles DWM cloaking on an already-visible floating window (`cloaked = true` calls `DwmFlush`
+/// so a subsequent desktop `BitBlt` captures a 100% unobstructed backdrop at a new dragged position).
+pub fn set_floating_window_cloaked(raw: RawWindowHandle, cloaked: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::set_floating_window_cloaked(raw, cloaked);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (raw, cloaked);
+    }
+}
+
 /// Uncloaks and reveals a floating window once its first transparent frame is ready, optionally
 /// activating foreground keyboard focus (`activate = true` for MainPanel, `false` for PreviewBubble).
 pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
@@ -258,8 +292,7 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
 }
 
 /// Configures the Settings window OS backdrop and rounded corners dynamically when toggling
-/// between Liquid Glass (real-time Acrylic on Windows 11 / `NSGlassEffectView` on macOS 26+)
-/// and Solid opaque mode.
+/// between Liquid Glass (zero-lag Win11 Mica Alt / macOS 26+ `NSGlassEffectView`) and Solid mode.
 pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
     #[cfg(target_os = "windows")]
     {

@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
+use gpui::rgb;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, RenderImage, SpringAnimation, Subscription, Window,
-    WindowControlArea, div, ease_out_quint, img, prelude::*, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage,
+    SpringAnimation, SpringPlayback, Subscription, Window, WindowControlArea, div, ease_out_quint,
+    img, prelude::*, px, rgba,
 };
-#[cfg(not(target_os = "macos"))]
-use gpui::{rgb, rgba};
 
 use snipark_domain::{
     CommandId, GlassEngine, GlassSettings, KeyChord, KeybindingProfile, LanguageSetting, Modifiers,
@@ -29,8 +30,7 @@ use crate::liquid_glass::{
     PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT, PREVIEW_PANEL_TOP,
     PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W, PreviewBackdropPreset,
     SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB,
-    synthesize_glass_capsule_thumb_image, synthesize_glass_pill_image,
-    synthesize_settings_glass_preview,
+    synthesize_glass_capsule_thumb_image, synthesize_settings_glass_preview,
 };
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
@@ -96,9 +96,65 @@ struct SettingsControlGlassCache {
     key: (GlassSettings, bool),
     toggle_thumb_rest: Option<Arc<RenderImage>>,
     toggle_thumb_clear: Option<Arc<RenderImage>>,
-    slider_thumb: Option<Arc<RenderImage>>,
-    segment_pill: Option<Arc<RenderImage>>,
-    nav_pill: Option<Arc<RenderImage>>,
+    slider_thumb_rest: Option<Arc<RenderImage>>,
+    slider_thumb_clear: Option<Arc<RenderImage>>,
+    segment_pill_clear: Option<Arc<RenderImage>>,
+}
+
+type ToggleClickHandler = Rc<dyn Fn(&mut gpui::App) + 'static>;
+type SliderChangeHandler = Rc<dyn Fn(u8, &mut gpui::App) + 'static>;
+type SegmentClickHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static>;
+
+struct ActiveToggleDrag {
+    id: &'static str,
+    track_left: f32,
+    travel: f32,
+    thumb_half: f32,
+    start_x: f32,
+    initial_checked: bool,
+    current_t: f32,
+    moved: bool,
+    allow_drag: bool,
+    on_toggle: ToggleClickHandler,
+}
+
+struct ActiveSliderDrag {
+    id: &'static str,
+    track_left: f32,
+    track_width: f32,
+    min: u8,
+    max: u8,
+    step: u8,
+    current_ratio: f32,
+    last_emitted: u8,
+    on_change: SliderChangeHandler,
+}
+
+struct ActiveSegmentDrag {
+    control_id: &'static str,
+    track_left: f32,
+    rects: Vec<(f32, f32)>,
+    initial_idx: usize,
+    hover_idx: usize,
+    pill_x: f32,
+    pill_w: f32,
+    start_x: f32,
+    moved: bool,
+    commits: Vec<SegmentClickHandler>,
+}
+
+enum ActiveControlDrag {
+    Toggle(ActiveToggleDrag),
+    Slider(ActiveSliderDrag),
+    Segment(ActiveSegmentDrag),
+}
+
+#[derive(Default)]
+struct SettingsDragController {
+    active: Option<ActiveControlDrag>,
+    toggle_tracks: HashMap<&'static str, (f32, f32)>,
+    slider_tracks: HashMap<&'static str, (f32, f32)>,
+    segment_origins: HashMap<String, f32>,
 }
 
 type SegmentRectStore = Rc<RefCell<HashMap<String, Vec<(f32, f32, f32)>>>>;
@@ -109,13 +165,12 @@ struct SettingsVisualStyle {
     is_glass: bool,
     toggle_thumb_rest: Option<Arc<RenderImage>>,
     toggle_thumb_clear: Option<Arc<RenderImage>>,
-    slider_thumb: Option<Arc<RenderImage>>,
-    segment_pill: Option<Arc<RenderImage>>,
-    nav_pill: Option<Arc<RenderImage>>,
+    slider_thumb_rest: Option<Arc<RenderImage>>,
+    slider_thumb_clear: Option<Arc<RenderImage>>,
+    segment_pill_clear: Option<Arc<RenderImage>>,
     segment_rects: SegmentRectStore,
+    drag: Rc<RefCell<SettingsDragController>>,
 }
-
-type SegmentClickHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static>;
 
 struct SegmentChoice {
     id: String,
@@ -124,9 +179,19 @@ struct SegmentChoice {
     on_mouse_down: SegmentClickHandler,
 }
 
+fn snap_slider_value(min: u8, max: u8, step: u8, ratio: f32) -> u8 {
+    let clamped_r = ratio.clamp(0.0, 1.0);
+    let span = f32::from(max.saturating_sub(min));
+    let raw = f32::from(min) + clamped_r * span;
+    let step_f = f32::from(step.max(1));
+    let snapped = f32::from(min) + ((raw - f32::from(min)) / step_f).round() * step_f;
+    (snapped.round() as i32).clamp(i32::from(min), i32::from(max)) as u8
+}
+
 /// Tabbed Preferences Window (`840 × 600`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
-/// Renders Apple macOS 26 Liquid Glass window & controls when Liquid Glass is active, reverting
-/// cleanly to crisp opaque Solid surfaces & classic controls when `GlassEngine::Solid` is selected.
+/// Renders refined Apple macOS Sequoia/Tahoe frosted surfaces over zero-lag hardware Mica Alt /
+/// `NSGlassEffectView` with interactive press-drag-release Liquid Glass switches, sliders, and
+/// segmented pills; reverts cleanly to crisp opaque Solid surfaces when `GlassEngine::Solid` is selected.
 pub struct SettingsWindowView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -157,10 +222,11 @@ pub struct SettingsWindowView {
         LiveGlassPreviewFrame,
     )>,
 
-    // Cached 2x-HiDPI Apple Liquid Glass control textures + measured layout rects for sliding pills
+    // Cached 2x-HiDPI Apple Liquid Glass control textures + interactive drag controller
     control_glass_cache: Option<SettingsControlGlassCache>,
     segment_rects: SegmentRectStore,
     nav_rects: Rc<RefCell<Vec<(f32, f32)>>>,
+    drag: Rc<RefCell<SettingsDragController>>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -254,6 +320,7 @@ impl SettingsWindowView {
             control_glass_cache: None,
             segment_rects: Rc::new(RefCell::new(HashMap::new())),
             nav_rects: Rc::new(RefCell::new(Vec::new())),
+            drag: Rc::new(RefCell::new(SettingsDragController::default())),
             _subscriptions: vec![ws_obs],
         }
     }
@@ -274,16 +341,16 @@ impl SettingsWindowView {
                 .then(|| synthesize_glass_capsule_thumb_image(26.0, 20.0, is_dark, &glass, false))
                 .flatten(),
             toggle_thumb_clear: is_glass
-                .then(|| synthesize_glass_capsule_thumb_image(30.0, 22.0, is_dark, &glass, true))
+                .then(|| synthesize_glass_capsule_thumb_image(32.0, 24.0, is_dark, &glass, true))
                 .flatten(),
-            slider_thumb: is_glass
-                .then(|| synthesize_glass_capsule_thumb_image(24.0, 14.0, is_dark, &glass, false))
+            slider_thumb_rest: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(24.0, 15.0, is_dark, &glass, false))
                 .flatten(),
-            segment_pill: is_glass
-                .then(|| synthesize_glass_capsule_thumb_image(76.0, 24.0, is_dark, &glass, true))
+            slider_thumb_clear: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(30.0, 20.0, is_dark, &glass, true))
                 .flatten(),
-            nav_pill: is_glass
-                .then(|| synthesize_glass_pill_image(176.0, 32.0, 10.0, is_dark, &glass, None))
+            segment_pill_clear: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(76.0, 26.0, is_dark, &glass, true))
                 .flatten(),
         });
     }
@@ -297,11 +364,144 @@ impl SettingsWindowView {
             is_glass: clamped.engine != GlassEngine::Solid,
             toggle_thumb_rest: cache.and_then(|c| c.toggle_thumb_rest.clone()),
             toggle_thumb_clear: cache.and_then(|c| c.toggle_thumb_clear.clone()),
-            slider_thumb: cache.and_then(|c| c.slider_thumb.clone()),
-            segment_pill: cache.and_then(|c| c.segment_pill.clone()),
-            nav_pill: cache.and_then(|c| c.nav_pill.clone()),
+            slider_thumb_rest: cache.and_then(|c| c.slider_thumb_rest.clone()),
+            slider_thumb_clear: cache.and_then(|c| c.slider_thumb_clear.clone()),
+            segment_pill_clear: cache.and_then(|c| c.segment_pill_clear.clone()),
             segment_rects: self.segment_rects.clone(),
+            drag: self.drag.clone(),
         }
+    }
+
+    fn handle_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.borrow().active.is_none() {
+            return;
+        }
+        if !event.dragging() {
+            self.finish_pointer_drag(window, cx);
+            return;
+        }
+
+        let px_x = event.position.x.as_f32();
+        let mut slider_emit: Option<(SliderChangeHandler, u8)> = None;
+        let mut changed = false;
+
+        if let Some(active) = self.drag.borrow_mut().active.as_mut() {
+            match active {
+                ActiveControlDrag::Toggle(t) => {
+                    if t.allow_drag && (px_x - t.start_x).abs() > 2.5 {
+                        t.moved = true;
+                    }
+                    let next_t = if t.moved {
+                        ((px_x - t.track_left - t.thumb_half) / t.travel.max(1.0))
+                            .clamp(-0.08, 1.08)
+                    } else if t.initial_checked {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    if (next_t - t.current_t).abs() > 0.002 {
+                        t.current_t = next_t;
+                        changed = true;
+                    }
+                }
+                ActiveControlDrag::Slider(s) => {
+                    let next_ratio =
+                        ((px_x - s.track_left) / s.track_width.max(1.0)).clamp(0.0, 1.0);
+                    if (next_ratio - s.current_ratio).abs() > 0.001 {
+                        s.current_ratio = next_ratio;
+                        changed = true;
+                    }
+                    let snapped = snap_slider_value(s.min, s.max, s.step, next_ratio);
+                    if snapped != s.last_emitted {
+                        s.last_emitted = snapped;
+                        slider_emit = Some((s.on_change.clone(), snapped));
+                    }
+                }
+                ActiveControlDrag::Segment(seg) => {
+                    if (px_x - seg.start_x).abs() > 2.5 {
+                        seg.moved = true;
+                    }
+                    let rel_x = px_x - seg.track_left;
+                    let total_end = seg.rects.last().map(|(x, w)| x + w).unwrap_or(seg.pill_w);
+                    let mut best_idx = seg.hover_idx;
+                    let mut best_dist = f32::INFINITY;
+                    for (idx, &(rx, rw)) in seg.rects.iter().enumerate() {
+                        let center = rx + rw * 0.5;
+                        let d = (rel_x - center).abs();
+                        if d < best_dist {
+                            best_dist = d;
+                            best_idx = idx;
+                        }
+                    }
+                    let target_w = seg
+                        .rects
+                        .get(best_idx)
+                        .map(|&(_, rw)| rw)
+                        .unwrap_or(seg.pill_w);
+                    let target_x = if seg.moved {
+                        (rel_x - target_w * 0.5).clamp(0.0, (total_end - target_w).max(0.0))
+                    } else {
+                        seg.rects
+                            .get(seg.initial_idx)
+                            .map(|&(rx, _)| rx)
+                            .unwrap_or(0.0)
+                    };
+                    if best_idx != seg.hover_idx
+                        || (target_x - seg.pill_x).abs() > 0.4
+                        || (target_w - seg.pill_w).abs() > 0.4
+                    {
+                        seg.hover_idx = best_idx;
+                        seg.pill_x = target_x;
+                        seg.pill_w = target_w;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some((cb, val)) = slider_emit {
+            cb(val, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn finish_pointer_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = self.drag.borrow_mut().active.take();
+        let Some(active) = taken else {
+            return;
+        };
+        match active {
+            ActiveControlDrag::Toggle(t) => {
+                let target_checked = if t.moved {
+                    t.current_t >= 0.5
+                } else {
+                    !t.initial_checked
+                };
+                if target_checked != t.initial_checked {
+                    (t.on_toggle)(cx);
+                }
+            }
+            ActiveControlDrag::Slider(_) => {}
+            ActiveControlDrag::Segment(seg) => {
+                let commit_idx = if seg.moved {
+                    seg.hover_idx
+                } else {
+                    seg.initial_idx
+                };
+                if let Some(cb) = seg.commits.get(commit_idx) {
+                    let dummy = MouseDownEvent::default();
+                    cb(&dummy, window, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn is_any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
@@ -474,7 +674,7 @@ impl SettingsWindowView {
             id: format!("glass-bg-{preset:?}"),
             label: t(locale, key).to_string(),
             active: current_preset == preset,
-            on_mouse_down: Box::new(cx.listener(move |this, _, _, cx| {
+            on_mouse_down: Rc::new(cx.listener(move |this, _, _, cx| {
                 this.preview_preset = preset;
                 cx.notify();
             })),
@@ -778,7 +978,7 @@ impl SettingsWindowView {
                             id: format!("glass-engine-{val:?}"),
                             label: t(locale, key).to_string(),
                             active: glass.engine == val,
-                            on_mouse_down: Box::new(move |_, _, cx| {
+                            on_mouse_down: Rc::new(move |_, _, cx| {
                                 ws_c.update(cx, |ws, cx| {
                                     let mut next = ws.settings.clone();
                                     next.glass.engine = val;
@@ -922,7 +1122,7 @@ impl SettingsWindowView {
                                     id: format!("lang-{val:?}"),
                                     label: t(locale, key).to_string(),
                                     active: settings.language == val,
-                                    on_mouse_down: Box::new(move |_, _, cx| {
+                                    on_mouse_down: Rc::new(move |_, _, cx| {
                                         ws_c.update(cx, |ws, cx| {
                                             let mut next = ws.settings.clone();
                                             next.language = val;
@@ -952,7 +1152,7 @@ impl SettingsWindowView {
                                     id: format!("theme-{val:?}"),
                                     label: t(locale, key).to_string(),
                                     active: settings.theme == val,
-                                    on_mouse_down: Box::new(move |_, _, cx| {
+                                    on_mouse_down: Rc::new(move |_, _, cx| {
                                         ws_c.update(cx, |ws, cx| {
                                             let mut next = ws.settings.clone();
                                             next.theme = val;
@@ -1305,7 +1505,7 @@ impl SettingsWindowView {
                     id: format!("{prefix}-{i}"),
                     label: lbl,
                     active: current == val,
-                    on_mouse_down: Box::new(cx.listener(move |this, _, _, cx| {
+                    on_mouse_down: Rc::new(cx.listener(move |this, _, _, cx| {
                         apply(&mut this.draft_limits, val);
                         this.pending_prune_count = this
                             .workspace
@@ -2072,7 +2272,7 @@ impl SettingsWindowView {
                                         id: format!("tlang-{i}"),
                                         label: lbl.to_string(),
                                         active: ts.target_language == lang,
-                                        on_mouse_down: Box::new(move |_, _, cx| {
+                                        on_mouse_down: Rc::new(move |_, _, cx| {
                                             ws_c.update(cx, |ws, cx| {
                                                 let mut next = ws.settings.clone();
                                                 next.translation.target_language = lang;
@@ -2388,7 +2588,6 @@ impl Render for SettingsWindowView {
             SPRING_SOLID_SNAP
         };
         let nav_rects_store = self.nav_rects.clone();
-        let nav_pill_img = style.nav_pill.clone();
         let is_glass = style.is_glass;
 
         let nav_items_col = div()
@@ -2429,9 +2628,9 @@ impl Render for SettingsWindowView {
                     .gap(px(9.0))
                     .px(px(10.0))
                     .py(px(7.5))
-                    .rounded(px(if is_glass { 10.0 } else { RADIUS_ROW }))
+                    .rounded(px(if is_glass { 9.0 } else { RADIUS_ROW }))
                     .bg(if active && !has_nav_slider {
-                        theme.row_selected_bg
+                        theme.accent_soft
                     } else {
                         gpui::transparent_black()
                     })
@@ -2473,21 +2672,20 @@ impl Render for SettingsWindowView {
             .flex()
             .flex_col()
             .when_some(measured_nav, |el, (target_y, target_h)| {
-                let has_pill = nav_pill_img.is_some();
                 let indicator = div()
                     .relative()
                     .size_full()
-                    .rounded(px(if is_glass { 10.0 } else { RADIUS_ROW }))
-                    .bg(if has_pill {
-                        gpui::transparent_black()
+                    .rounded(px(if is_glass { 9.0 } else { RADIUS_ROW }))
+                    .bg(if is_glass {
+                        theme.accent_soft
                     } else {
                         theme.row_selected_bg
                     })
-                    .when(!has_pill && !is_glass, |p| {
-                        p.border_1().border_color(theme.divider)
-                    })
-                    .when_some(nav_pill_img, |p, g_img| {
-                        p.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    .border_1()
+                    .border_color(if is_glass {
+                        theme.accent.opacity(0.22)
+                    } else {
+                        theme.divider
                     });
                 el.child(
                     div()
@@ -2535,16 +2733,50 @@ impl Render for SettingsWindowView {
                 row = row.child(div().flex_shrink_0().w(px(68.0)).h(px(18.0)));
             }
 
-            row.child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            let drag_spacer = div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag);
+            #[cfg(target_os = "macos")]
+            let drag_spacer = drag_spacer.on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            });
+            row.child(drag_spacer)
         };
 
+        let brand_header = div()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .px(px(8.0))
+            .pt(px(4.0))
+            .pb(px(10.0))
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .size(px(24.0))
+                    .rounded(px(7.0))
+                    .bg(theme.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Clipboard, 13.5, theme.text_on_accent)),
+            )
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .truncate()
+                    .child(t(locale, TextKey::AppName)),
+            );
+        #[cfg(target_os = "macos")]
+        let brand_header = brand_header.on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        });
+
         let sidebar_inner = div()
-            .w(px(if is_glass { 204.0 } else { 212.0 }))
+            .w(px(if is_glass { 206.0 } else { 212.0 }))
             .h_full()
             .flex()
             .flex_col()
@@ -2553,11 +2785,11 @@ impl Render for SettingsWindowView {
             .pt(px(if is_glass { 6.0 } else { 10.0 }))
             .pb(px(12.0))
             .when(is_glass, |el| {
-                el.rounded(px(16.0))
+                el.rounded(px(14.0))
                     .bg(theme.settings_glass_sidebar_bg)
                     .border_1()
                     .border_color(theme.settings_glass_rim)
-                    .shadow(theme.popover_shadow())
+                    .shadow(theme.control_lift_shadow())
             })
             .when(!is_glass, |el| {
                 el.bg(theme.solid_sidebar_bg)
@@ -2565,34 +2797,7 @@ impl Render for SettingsWindowView {
                     .border_color(theme.divider)
             })
             .child(sidebar_top_bar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .px(px(8.0))
-                    .pt(px(4.0))
-                    .pb(px(10.0))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .size(px(24.0))
-                            .rounded(px(7.0))
-                            .bg(theme.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::Clipboard, 13.5, theme.text_on_accent)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .truncate()
-                            .child(t(locale, TextKey::AppName)),
-                    ),
-            )
+            .child(brand_header)
             .child(nav_section);
 
         let sidebar_slot = if is_glass {
@@ -2605,6 +2810,28 @@ impl Render for SettingsWindowView {
         } else {
             div().flex_shrink_0().h_full().child(sidebar_inner)
         };
+
+        let content_header = div()
+            .w_full()
+            .h(px(48.0))
+            .flex_shrink_0()
+            .px(px(24.0))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .window_control_area(WindowControlArea::Drag)
+            .child(icon(self.active_tab.icon(), 17.5, theme.accent))
+            .child(
+                div()
+                    .text_size(px(17.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child(t(locale, self.active_tab.title_key())),
+            );
+        #[cfg(target_os = "macos")]
+        let content_header = content_header.on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        });
 
         div()
             .id("snipark-settings-window")
@@ -2619,9 +2846,22 @@ impl Render for SettingsWindowView {
             .text_color(theme.text_primary)
             .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
-            // macOS 26 Tahoe floating Liquid Glass sidebar (or docked Solid sidebar)
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_pointer_drag(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_pointer_drag(window, cx);
+                }),
+            )
+            // macOS 26 Tahoe floating frosted sidebar (or docked Solid sidebar)
             .child(sidebar_slot)
-            // Right content workspace with frameless draggable titlebar header
+            // Right content workspace with frameless zero-lag draggable titlebar header
             .child(
                 div()
                     .flex_1()
@@ -2629,25 +2869,7 @@ impl Render for SettingsWindowView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(48.0))
-                            .flex_shrink_0()
-                            .px(px(24.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(icon(self.active_tab.icon(), 17.5, theme.accent))
-                            .child(
-                                div()
-                                    .text_size(px(17.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(t(locale, self.active_tab.title_key())),
-                            ),
-                    )
+                    .child(content_header)
                     .child(
                         div()
                             .id("settings-content-scroll")
@@ -2885,7 +3107,8 @@ fn section_label(theme: ThemeTokens, label: &'static str) -> AnyElement {
 }
 
 /// Grouped setting card with crisp 1px internal dividers between rows (never nested).
-/// Translucent Liquid Glass card when glass mode is active; crisp opaque card in Solid mode.
+/// Translucent frosted card over hardware Mica Alt / NSGlassEffectView in Glass mode;
+/// crisp opaque card in Solid mode.
 fn setting_card(style: &SettingsVisualStyle, rows: Vec<AnyElement>) -> AnyElement {
     let theme = style.theme;
     let mut container = div()
@@ -2903,7 +3126,6 @@ fn setting_card(style: &SettingsVisualStyle, rows: Vec<AnyElement>) -> AnyElemen
         } else {
             theme.border
         })
-        .when(style.is_glass, |el| el.shadow(theme.control_lift_shadow()))
         .flex()
         .flex_col()
         .overflow_hidden();
@@ -2944,7 +3166,9 @@ fn card_control_row(
         .into_any_element()
 }
 
-/// Apple Liquid Glass continuous sliding segmented control (with full Solid fallback).
+/// Apple macOS 26 / iOS 26 press-drag-release Liquid Glass segmented control (with full Solid fallback).
+/// At rest renders a crisp high-contrast elevated capsule; on press or drag morphs into a clear
+/// refractive Liquid Glass lens that tracks the pointer 1:1 and Q弹 springs into place on release.
 /// Automatically falls back to per-item active highlight if a narrow viewport wraps onto 2+ rows.
 fn segmented_control(
     control_id: &'static str,
@@ -2956,7 +3180,19 @@ fn segmented_control(
     let item_count = choices.len();
     let active_idx = choices.iter().position(|c| c.active);
 
-    let measured_active = {
+    let active_seg_drag = {
+        let ctrl = style.drag.borrow();
+        match &ctrl.active {
+            Some(ActiveControlDrag::Segment(seg)) if seg.control_id == control_id => {
+                Some((seg.hover_idx, seg.pill_x, seg.pill_w))
+            }
+            _ => None,
+        }
+    };
+    let is_dragging = active_seg_drag.is_some();
+    let highlighted_idx = active_seg_drag.map(|(h, _, _)| h).or(active_idx);
+
+    let measured_single_row: Option<Vec<(f32, f32)>> = {
         let map = style.segment_rects.borrow();
         map.get(control_id).and_then(|rects| {
             if rects.len() != item_count || rects.is_empty() {
@@ -2967,9 +3203,15 @@ fn segmented_control(
             if (max_y - min_y).abs() > 4.0 {
                 return None;
             }
-            active_idx.and_then(|idx| rects.get(idx).map(|&(x, w, _)| (x, w)))
+            Some(rects.iter().map(|&(x, w, _)| (x, w)).collect())
         })
     };
+
+    let measured_active = active_seg_drag.map(|(_, x, w)| (x, w)).or_else(|| {
+        measured_single_row
+            .as_ref()
+            .and_then(|rects| active_idx.and_then(|idx| rects.get(idx).copied()))
+    });
 
     let has_slider = measured_active.is_some();
     let spring_cfg = if is_glass {
@@ -2977,9 +3219,29 @@ fn segmented_control(
     } else {
         SPRING_SOLID_SNAP
     };
-    let pill_img = style.segment_pill.clone();
+    let rest_pill_bg = if !is_glass {
+        theme.solid_card_bg
+    } else if theme.is_dark {
+        rgba(0xFFFFFF24).into()
+    } else {
+        rgba(0xFFFFFFEB).into()
+    };
+    let rest_pill_rim = if !is_glass {
+        theme.divider
+    } else if theme.is_dark {
+        rgba(0xFFFFFF2E).into()
+    } else {
+        rgba(0xFFFFFFF2).into()
+    };
+
     let rects_store = style.segment_rects.clone();
+    let drag_store_prepaint = style.drag.clone();
     let key_owned = control_id.to_string();
+
+    let all_commits: Vec<SegmentClickHandler> =
+        choices.iter().map(|c| c.on_mouse_down.clone()).collect();
+    let drag_for_choices = style.drag.clone();
+    let single_row_for_choices = measured_single_row.clone();
 
     let items_row = div()
         .relative()
@@ -2993,6 +3255,10 @@ fn segmented_control(
             }
             let origin_x = bounds[0].origin.x.as_f32();
             let origin_y = bounds[0].origin.y.as_f32();
+            drag_store_prepaint
+                .borrow_mut()
+                .segment_origins
+                .insert(key_owned.clone(), origin_x);
             let next: Vec<(f32, f32, f32)> = bounds
                 .iter()
                 .map(|b| {
@@ -3019,15 +3285,12 @@ fn segmented_control(
                 window.refresh();
             }
         })
-        .children(choices.into_iter().map(move |choice| {
-            let active = choice.active;
+        .children(choices.into_iter().enumerate().map(move |(idx, choice)| {
+            let active = highlighted_idx == Some(idx);
             let on_click = choice.on_mouse_down;
-            let fallback_pill = if active && !has_slider {
-                pill_img.clone()
-            } else {
-                None
-            };
-            let has_fallback_pill = fallback_pill.is_some();
+            let commits_clone = all_commits.clone();
+            let drag_c = drag_for_choices.clone();
+            let rects_opt = single_row_for_choices.clone();
             div()
                 .id(gpui::SharedString::from(choice.id))
                 .relative()
@@ -3036,15 +3299,21 @@ fn segmented_control(
                 .py(px(4.5))
                 .when(is_glass, |el| el.rounded_full())
                 .when(!is_glass, |el| el.rounded(px(6.0)))
-                .bg(if active && !has_slider && !has_fallback_pill {
-                    theme.solid_card_bg
+                .bg(if active && !has_slider {
+                    rest_pill_bg
                 } else {
                     gpui::transparent_black()
                 })
-                .when(active && !has_slider && !has_fallback_pill, |el| {
+                .when(active && !has_slider, |el| {
                     el.shadow(theme.control_lift_shadow())
                 })
-                .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                .hover(|s| {
+                    if active || is_dragging {
+                        s
+                    } else {
+                        s.bg(theme.row_hover_bg)
+                    }
+                })
                 .text_size(px(12.0))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
@@ -3057,15 +3326,43 @@ fn segmented_control(
                     theme.text_secondary
                 })
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    on_click(ev, window, cx);
-                })
-                .when_some(fallback_pill, |el, g_img| {
-                    el.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    if let Some(rects) = rects_opt.as_ref()
+                        && let Some(&(pill_x, pill_w)) = rects.get(idx)
+                    {
+                        let mut ctrl = drag_c.borrow_mut();
+                        let track_left = ctrl
+                            .segment_origins
+                            .get(control_id)
+                            .copied()
+                            .unwrap_or_else(|| ev.position.x.as_f32() - pill_x - pill_w * 0.5);
+                        ctrl.active = Some(ActiveControlDrag::Segment(ActiveSegmentDrag {
+                            control_id,
+                            track_left,
+                            rects: rects.clone(),
+                            initial_idx: idx,
+                            hover_idx: idx,
+                            pill_x,
+                            pill_w,
+                            start_x: ev.position.x.as_f32(),
+                            moved: false,
+                            commits: commits_clone.clone(),
+                        }));
+                        drop(ctrl);
+                        window.refresh();
+                    } else {
+                        on_click(ev, window, cx);
+                    }
                 })
                 .child(div().relative().child(choice.label))
         }));
 
-    let slider_img = style.segment_pill.clone();
+    let clear_pill_img = style.segment_pill_clear.clone();
+    let playback = if is_dragging {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+
     div()
         .relative()
         .p(px(3.0))
@@ -3074,7 +3371,7 @@ fn segmented_control(
         .bg(theme.input_bg)
         .border_1()
         .border_color(if is_glass {
-            theme.settings_glass_rim.opacity(0.55)
+            theme.settings_glass_rim.opacity(0.65)
         } else {
             theme.divider
         })
@@ -3082,42 +3379,68 @@ fn segmented_control(
             div()
                 .relative()
                 .when_some(measured_active, |el, (target_x, target_w)| {
-                    let has_glass_pill = slider_img.is_some();
-                    let inner_pill = div()
-                        .relative()
-                        .size_full()
-                        .when(is_glass, |p| p.rounded_full())
-                        .when(!is_glass, |p| p.rounded(px(6.0)))
-                        .bg(if has_glass_pill {
-                            gpui::transparent_black()
-                        } else {
-                            theme.solid_card_bg
-                        })
-                        .when(!has_glass_pill, |p| p.shadow(theme.control_lift_shadow()))
-                        .when_some(slider_img, |p, g_img| {
-                            p.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                        });
                     el.child(
                         div()
                             .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .child(div().h_full().with_spring(
-                                gpui::SharedString::from(format!("seg-w-{control_id}")),
-                                SpringAnimation::new(spring_cfg).to(target_w.max(24.0)),
-                                |el, w| el.w(px(w.max(20.0))),
-                            ))
-                            .child(div().absolute().inset_0().child(inner_pill))
+                            .top(px(if is_dragging && is_glass { -1.5 } else { 0.0 }))
+                            .bottom(px(if is_dragging && is_glass { -1.5 } else { 0.0 }))
+                            .child(
+                                div().h_full().with_spring(
+                                    gpui::SharedString::from(format!("seg-w-{control_id}")),
+                                    SpringAnimation::new(spring_cfg)
+                                        .to(target_w.max(24.0))
+                                        .playback(playback),
+                                    move |el, w| {
+                                        let bonus = if is_dragging && is_glass { 4.0 } else { 0.0 };
+                                        el.w(px(w.max(20.0) + bonus))
+                                    },
+                                ),
+                            )
                             .with_spring(
                                 gpui::SharedString::from(format!("seg-x-{control_id}")),
-                                SpringAnimation::new(spring_cfg).to(target_x),
+                                SpringAnimation::new(spring_cfg)
+                                    .to(target_x)
+                                    .playback(playback),
                                 move |el, x| {
-                                    let stretch = if is_glass {
-                                        ((x - target_x).abs() * 0.14).min(7.0)
+                                    let dist = (x - target_x).abs();
+                                    let use_clear_lens = is_glass && (is_dragging || dist > 7.5);
+                                    let stretch = if is_glass && !is_dragging {
+                                        (dist * 0.14).min(6.0)
                                     } else {
                                         0.0
                                     };
-                                    el.left(px((x - stretch * 0.5).max(0.0))).pr(px(stretch))
+                                    let drag_nudge =
+                                        if is_dragging && is_glass { 2.0 } else { 0.0 };
+                                    let lens_img = if use_clear_lens {
+                                        clear_pill_img.clone()
+                                    } else {
+                                        None
+                                    };
+                                    let has_lens = lens_img.is_some();
+                                    let inner_pill = div()
+                                        .relative()
+                                        .size_full()
+                                        .when(is_glass, |p| p.rounded_full())
+                                        .when(!is_glass, |p| p.rounded(px(6.0)))
+                                        .when(!has_lens, |p| {
+                                            p.bg(rest_pill_bg)
+                                                .border_1()
+                                                .border_color(if is_dragging && !is_glass {
+                                                    theme.accent.opacity(0.45)
+                                                } else {
+                                                    rest_pill_rim
+                                                })
+                                                .shadow(theme.control_lift_shadow())
+                                        })
+                                        .when_some(lens_img, |p, g_img| {
+                                            p.child(control_glass_bleed_layer(
+                                                g_img,
+                                                PILL_SHADOW_PAD,
+                                            ))
+                                        });
+                                    el.left(px((x - stretch * 0.5 - drag_nudge).max(-2.0)))
+                                        .pr(px(stretch))
+                                        .child(div().absolute().inset_0().child(inner_pill))
                                 },
                             ),
                     )
@@ -3188,8 +3511,10 @@ fn radio_card_row(
         .into_any_element()
 }
 
-/// Apple iOS 26 / macOS 26 Liquid Glass capsule toggle switch with velocity-driven clear-lens
-/// elongation during spring bounce; reverts to classic opaque circular switch in Solid mode.
+/// Apple iOS 26 / macOS 26 interactive press-drag-release Liquid Glass capsule toggle switch.
+/// At rest renders a crisp opaque pearl capsule; pressing inflates into a crystal-clear refractive
+/// Liquid Glass droplet that tracks 1:1 horizontally and Q弹 springs into place on release.
+/// Reverts cleanly to a crisp opaque circular switch in Solid mode.
 fn toggle_card_row(
     id: &'static str,
     label: &'static str,
@@ -3201,7 +3526,23 @@ fn toggle_card_row(
     let theme = style.theme;
     let is_glass = style.is_glass;
     let spring_id = gpui::SharedString::from(format!("switch-knob-{id}"));
-    let target_x = if checked { 16.0 } else { 0.0 };
+    let on_toggle_rc: Rc<dyn Fn(&mut gpui::App)> = Rc::new(on_toggle);
+
+    let active_drag_t = {
+        let ctrl = style.drag.borrow();
+        match &ctrl.active {
+            Some(ActiveControlDrag::Toggle(t)) if t.id == id => Some(t.current_t),
+            _ => None,
+        }
+    };
+    let is_dragging = active_drag_t.is_some();
+    let visual_checked = active_drag_t.map_or(checked, |t| t >= 0.5);
+    let target_x = active_drag_t.map_or(if checked { 16.0 } else { 0.0 }, |t| t * 16.0);
+    let playback = if is_dragging {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
 
     let switch_track = if is_glass {
         let rest_img = style.toggle_thumb_rest.clone();
@@ -3212,74 +3553,104 @@ fn toggle_card_row(
             .w(px(48.0))
             .h(px(26.0))
             .rounded_full()
-            .bg(if checked {
+            .bg(if visual_checked {
                 theme.accent
             } else {
                 theme.toggle_track_off
             })
             .border_1()
-            .border_color(if checked {
-                theme.accent.opacity(0.50)
+            .border_color(if visual_checked {
+                theme.accent.opacity(0.55)
             } else {
-                theme.settings_glass_rim.opacity(0.45)
+                theme.settings_glass_rim.opacity(0.50)
             })
-            .child(div().absolute().rounded_full().with_spring(
-                spring_id,
-                SpringAnimation::new(SPRING_TOGGLE_THUMB).to(target_x),
-                move |el, x| {
-                    let travel = x.clamp(-1.8, 17.8);
-                    let vel = ((x - target_x).abs() / 11.0).clamp(0.0, 1.0);
-                    let stretch_w = vel * 4.5;
-                    let stretch_h = vel * 2.0;
-                    let thumb_w = 26.0 + stretch_w;
-                    let thumb_h = 20.0 + stretch_h;
-                    let left_px = (3.0 + travel - stretch_w * 0.5).clamp(1.0, 48.0 - thumb_w - 1.0);
-                    let top_px = (26.0 - thumb_h) * 0.5;
-                    let chosen_img = if vel > 0.16 {
-                        clear_img.or(rest_img)
-                    } else {
-                        rest_img
-                    };
-                    let has_img = chosen_img.is_some();
-                    el.left(px(left_px))
-                        .top(px(top_px))
-                        .w(px(thumb_w))
-                        .h(px(thumb_h))
-                        .when(!has_img, |k| {
-                            k.bg(gpui::white()).shadow(theme.control_lift_shadow())
-                        })
-                        .when_some(chosen_img, |k, g_img| {
-                            k.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                        })
-                },
-            ))
+            .child(
+                div().absolute().rounded_full().with_spring(
+                    spring_id,
+                    SpringAnimation::new(SPRING_TOGGLE_THUMB)
+                        .to(target_x)
+                        .playback(playback),
+                    move |el, x| {
+                        let travel = x.clamp(-1.8, 17.8);
+                        let (thumb_w, thumb_h, use_clear) = if is_dragging {
+                            (32.0, 24.0, true)
+                        } else {
+                            let vel = ((x - target_x).abs() / 11.0).clamp(0.0, 1.0);
+                            (26.0 + vel * 5.0, 20.0 + vel * 2.5, vel > 0.16)
+                        };
+                        let extra_w = thumb_w - 26.0;
+                        let left_px =
+                            (3.0 + travel - extra_w * 0.5).clamp(-1.0, 48.0 - thumb_w + 1.0);
+                        let top_px = (26.0 - thumb_h) * 0.5;
+                        let chosen_img = if use_clear {
+                            clear_img.or(rest_img)
+                        } else {
+                            rest_img
+                        };
+                        let has_img = chosen_img.is_some();
+                        el.left(px(left_px))
+                            .top(px(top_px))
+                            .w(px(thumb_w))
+                            .h(px(thumb_h))
+                            .when(!has_img, |k| {
+                                k.bg(gpui::white()).shadow(theme.control_lift_shadow())
+                            })
+                            .when_some(chosen_img, |k, g_img| {
+                                k.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                            })
+                    },
+                ),
+            )
     } else {
+        let knob_w = if is_dragging { 20.0 } else { 18.0 };
+        let knob_extra = knob_w - 18.0;
         div()
             .flex_shrink_0()
+            .relative()
             .w(px(38.0))
             .h(px(22.0))
             .rounded_full()
-            .p(px(2.0))
-            .flex()
-            .items_center()
-            .bg(if checked {
+            .bg(if visual_checked {
                 theme.accent
             } else {
                 theme.toggle_track_off
             })
             .child(
                 div()
-                    .size(px(18.0))
+                    .absolute()
+                    .top(px(2.0))
+                    .w(px(knob_w))
+                    .h(px(18.0))
                     .rounded_full()
                     .bg(gpui::white())
                     .shadow(theme.control_lift_shadow())
                     .with_spring(
                         spring_id,
-                        SpringAnimation::new(SPRING_SOLID_SNAP).to(target_x),
-                        |el, x| el.ml(px(x.clamp(0.0, 16.0))),
+                        SpringAnimation::new(SPRING_SOLID_SNAP)
+                            .to(target_x)
+                            .playback(playback),
+                        move |el, x| {
+                            let left_px =
+                                (2.0 + x - knob_extra * 0.5).clamp(1.0, 38.0 - knob_w - 1.0);
+                            el.left(px(left_px))
+                        },
                     ),
             )
     };
+
+    let drag_prepaint = style.drag.clone();
+    let drag_down = style.drag.clone();
+    let track_wrapper = div()
+        .flex_shrink_0()
+        .on_children_prepainted(move |bounds, _, _| {
+            if let Some(b) = bounds.first() {
+                drag_prepaint
+                    .borrow_mut()
+                    .toggle_tracks
+                    .insert(id, (b.origin.x.as_f32(), b.size.width.as_f32()));
+            }
+        })
+        .child(switch_track);
 
     div()
         .id(id)
@@ -3293,7 +3664,30 @@ fn toggle_card_row(
         .px(px(14.0))
         .py(px(11.0))
         .hover(|s| s.bg(theme.row_hover_bg))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_toggle(cx))
+        .on_mouse_down(MouseButton::Left, move |ev, window, _| {
+            let px_x = ev.position.x.as_f32();
+            let mut ctrl = drag_down.borrow_mut();
+            let (track_left, track_w) = ctrl
+                .toggle_tracks
+                .get(id)
+                .copied()
+                .unwrap_or((px_x - 24.0, if is_glass { 48.0 } else { 38.0 }));
+            let allow_drag = px_x >= track_left - 12.0 && px_x <= track_left + track_w + 12.0;
+            ctrl.active = Some(ActiveControlDrag::Toggle(ActiveToggleDrag {
+                id,
+                track_left,
+                travel: 16.0,
+                thumb_half: if is_glass { 16.0 } else { 11.0 },
+                start_x: px_x,
+                initial_checked: checked,
+                current_t: if checked { 1.0 } else { 0.0 },
+                moved: false,
+                allow_drag,
+                on_toggle: on_toggle_rc.clone(),
+            }));
+            drop(ctrl);
+            window.refresh();
+        })
         .child(
             div()
                 .flex_1()
@@ -3322,7 +3716,7 @@ fn toggle_card_row(
                     )
                 }),
         )
-        .child(switch_track)
+        .child(track_wrapper)
         .into_any_element()
 }
 
@@ -3393,7 +3787,10 @@ fn stat_card_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyE
         .into_any_element()
 }
 
-/// Apple Liquid Glass capsule slider with bouncy spring gliding (or classic circular knob in Solid mode).
+/// Apple iOS 26 / macOS 26 interactive press-drag-release Liquid Glass slider.
+/// At rest renders an opaque-core sculptural pearl capsule; pressing/dragging inflates into a
+/// crystal-clear refractive Liquid Glass droplet that tracks the pointer 1:1 and Q弹 settles on release.
+/// Reverts cleanly to a crisp circular knob in Solid mode.
 #[allow(clippy::too_many_arguments)]
 fn glass_param_row(
     id: &'static str,
@@ -3410,40 +3807,73 @@ fn glass_param_row(
 
     let theme = style.theme;
     let is_glass = style.is_glass;
-    let thumb_w = if is_glass { 24.0 } else { 14.0 };
-    let thumb_h = 14.0;
+    let base_w = if is_glass { 24.0 } else { 14.0 };
+    let base_h = if is_glass { 15.0 } else { 14.0 };
     let spring_cfg = if is_glass {
         SPRING_TOGGLE_THUMB
     } else {
         SPRING_SOLID_SNAP
     };
 
-    let cb = Rc::new(on_change);
+    let cb: SliderChangeHandler = Rc::new(on_change);
     let cb_dec = cb.clone();
     let cb_inc = cb.clone();
+    let cb_drag = cb.clone();
 
     let clamped = value.clamp(min, max);
     let span = max.saturating_sub(min).max(1) as f32;
-    let ratio = ((clamped.saturating_sub(min)) as f32 / span).clamp(0.0, 1.0);
+    let rest_ratio = ((clamped.saturating_sub(min)) as f32 / span).clamp(0.0, 1.0);
     let can_dec = clamped > min;
     let can_inc = clamped < max;
     let step_val = step.max(1);
     let dec_val = clamped.saturating_sub(step_val).max(min);
     let inc_val = clamped.saturating_add(step_val).min(max);
 
-    let mut ticks = Vec::new();
-    let mut tick = min;
-    while tick < max {
-        ticks.push(tick);
-        tick = tick.saturating_add(step_val);
-    }
-    ticks.push(max);
+    let active_drag_ratio = {
+        let ctrl = style.drag.borrow();
+        match &ctrl.active {
+            Some(ActiveControlDrag::Slider(s)) if s.id == id => Some(s.current_ratio),
+            _ => None,
+        }
+    };
+    let is_dragging = active_drag_ratio.is_some();
+    let live_ratio = active_drag_ratio.unwrap_or(rest_ratio);
+    let playback = if is_dragging {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
 
-    let max_thumb_x = (TRACK_W - thumb_w).max(0.0);
-    let thumb_left = (max_thumb_x * ratio).clamp(0.0, max_thumb_x);
-    let slider_img = style.slider_thumb.clone();
+    let max_thumb_x = (TRACK_W - base_w).max(0.0);
+    let thumb_target_x = (max_thumb_x * live_ratio).clamp(0.0, max_thumb_x);
+    let (thumb_w, thumb_h) = if is_glass {
+        if is_dragging {
+            (30.0, 20.0)
+        } else {
+            (base_w, base_h)
+        }
+    } else if is_dragging {
+        (16.0, 16.0)
+    } else {
+        (base_w, base_h)
+    };
+    let extra_w = thumb_w - base_w;
+
+    let chosen_img = if !is_glass {
+        None
+    } else if is_dragging {
+        style
+            .slider_thumb_clear
+            .clone()
+            .or_else(|| style.slider_thumb_rest.clone())
+    } else {
+        style.slider_thumb_rest.clone()
+    };
     let fill_spring_id = gpui::SharedString::from(format!("{id}-fill"));
     let thumb_spring_id = gpui::SharedString::from(format!("{id}-thumb"));
+
+    let drag_prepaint = style.drag.clone();
+    let drag_down = style.drag.clone();
 
     div()
         .w_full()
@@ -3503,6 +3933,14 @@ fn glass_param_row(
                         .h(px(TRACK_H))
                         .flex()
                         .items_center()
+                        .on_children_prepainted(move |bounds, _, _| {
+                            if let Some(b) = bounds.first() {
+                                drag_prepaint
+                                    .borrow_mut()
+                                    .slider_tracks
+                                    .insert(id, (b.origin.x.as_f32(), b.size.width.as_f32()));
+                            }
+                        })
                         .child(
                             div()
                                 .w_full()
@@ -3510,14 +3948,18 @@ fn glass_param_row(
                                 .rounded_full()
                                 .bg(theme.input_bg)
                                 .overflow_hidden()
-                                .child(div().h_full().rounded_full().bg(theme.accent).with_spring(
-                                    fill_spring_id,
-                                    SpringAnimation::new(spring_cfg).to(TRACK_W * ratio),
-                                    |el, w| el.w(px(w.clamp(0.0, TRACK_W))),
-                                )),
+                                .child(
+                                    div().h_full().rounded_full().bg(theme.accent).with_spring(
+                                        fill_spring_id,
+                                        SpringAnimation::new(spring_cfg)
+                                            .to(TRACK_W * live_ratio)
+                                            .playback(playback),
+                                        |el, w| el.w(px(w.clamp(0.0, TRACK_W))),
+                                    ),
+                                ),
                         )
                         .child({
-                            let has_glass_knob = is_glass && slider_img.is_some();
+                            let has_glass_knob = chosen_img.is_some();
                             div()
                                 .absolute()
                                 .top(px((TRACK_H - thumb_h) * 0.5))
@@ -3530,28 +3972,57 @@ fn glass_param_row(
                                         .border_color(theme.accent)
                                         .shadow(theme.control_lift_shadow())
                                 })
-                                .when_some(if is_glass { slider_img } else { None }, |k, g_img| {
+                                .when_some(chosen_img, |k, g_img| {
                                     k.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
                                 })
                                 .with_spring(
                                     thumb_spring_id,
-                                    SpringAnimation::new(spring_cfg).to(thumb_left),
-                                    move |el, x| el.left(px(x.clamp(0.0, max_thumb_x))),
+                                    SpringAnimation::new(spring_cfg)
+                                        .to(thumb_target_x)
+                                        .playback(playback),
+                                    move |el, x| {
+                                        let left_px = (x - extra_w * 0.5)
+                                            .clamp(-3.0, TRACK_W - thumb_w + 3.0);
+                                        el.left(px(left_px))
+                                    },
                                 )
                         })
-                        .child(div().absolute().inset_0().flex().children(
-                            ticks.into_iter().enumerate().map(|(ix, tv)| {
-                                let cb_t = cb.clone();
-                                div()
-                                    .id(gpui::SharedString::from(format!("{id}-tick-{ix}")))
-                                    .flex_1()
-                                    .h_full()
-                                    .cursor_pointer()
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        cb_t(tv, cx);
-                                    })
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("{id}-track")))
+                                .absolute()
+                                .inset_0()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                    let px_x = ev.position.x.as_f32();
+                                    let (track_left, track_width) = {
+                                        let ctrl = drag_down.borrow();
+                                        ctrl.slider_tracks
+                                            .get(id)
+                                            .copied()
+                                            .unwrap_or((px_x - TRACK_W * rest_ratio, TRACK_W))
+                                    };
+                                    let next_ratio = ((px_x - track_left) / track_width.max(1.0))
+                                        .clamp(0.0, 1.0);
+                                    let snapped = snap_slider_value(min, max, step_val, next_ratio);
+                                    drag_down.borrow_mut().active =
+                                        Some(ActiveControlDrag::Slider(ActiveSliderDrag {
+                                            id,
+                                            track_left,
+                                            track_width,
+                                            min,
+                                            max,
+                                            step: step_val,
+                                            current_ratio: next_ratio,
+                                            last_emitted: snapped,
+                                            on_change: cb_drag.clone(),
+                                        }));
+                                    if snapped != clamped {
+                                        cb_drag(snapped, cx);
+                                    }
+                                    window.refresh();
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -3593,4 +4064,23 @@ fn glass_param_row(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap_slider_value;
+
+    #[test]
+    fn snap_slider_value_quantizes_and_clamps_ranges() {
+        assert_eq!(snap_slider_value(0, 100, 5, -0.5), 0);
+        assert_eq!(snap_slider_value(0, 100, 5, 0.0), 0);
+        assert_eq!(snap_slider_value(0, 100, 5, 0.52), 50);
+        assert_eq!(snap_slider_value(0, 100, 5, 0.53), 55);
+        assert_eq!(snap_slider_value(0, 100, 5, 1.5), 100);
+
+        // Bevel width range: 8..=42 step 2
+        assert_eq!(snap_slider_value(8, 42, 2, 0.0), 8);
+        assert_eq!(snap_slider_value(8, 42, 2, 0.5), 26);
+        assert_eq!(snap_slider_value(8, 42, 2, 1.0), 42);
+    }
 }

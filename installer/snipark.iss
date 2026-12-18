@@ -1,8 +1,8 @@
-﻿; Snipark Windows x86_64 Installer Script (Inno Setup 6+)
+; Snipark Windows x86_64 Installer Script (Inno Setup 6+)
 ; Produces dist\Snipark-<AppVersion>-x86_64-Setup.exe
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 [Setup]

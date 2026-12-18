@@ -203,6 +203,8 @@ impl Render for PreviewBubbleView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .rounded(px(RADIUS_BUBBLE))
@@ -234,11 +236,12 @@ impl Render for PreviewBubbleView {
             ));
 
         // Wrap optical glass texture + content card together inside a relative box whose insets
-        // spring dynamically so the refracted glass bevel stretches, overshoots, and settles
-        // like liquid glass without clipping against the window frame!
+        // spring dynamically so the refracted glass bevel blooms crisply from the panel edge.
         let glass_shell = div()
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .when_some(glass_image, |el, img_arc| {
                 el.child(
                     div()
@@ -257,11 +260,11 @@ impl Render for PreviewBubbleView {
         if anim_phase == BubbleAnimPhase::Closing {
             root.with_animation(
                 ("bubble-close", transition_epoch),
-                Animation::new(Duration::from_millis(80)),
+                Animation::new(Duration::from_millis(55)),
                 move |el, delta| {
                     let ease = delta * delta;
                     let pad_x = GLASS_SHADOW_PAD + ease * 10.0;
-                    let pad_y = GLASS_SHADOW_PAD + ease * 12.0;
+                    let pad_y = GLASS_SHADOW_PAD + ease * 10.0;
                     let shift = slide_dir * 10.0 * ease;
                     el.opacity((1.0 - ease).max(0.0))
                         .pl(px((pad_x + shift).max(2.0)))
@@ -277,25 +280,33 @@ impl Render for PreviewBubbleView {
             } else {
                 SPRING_BUBBLE_ENTER
             };
-            let (dur, easing) = sampled_easing(spring_cfg, 0.002);
-            let stretch_x = if is_solid { 8.0 } else { 15.0 };
+            let (dur, easing) = sampled_easing(spring_cfg, 0.008);
+            let stretch_x = if is_solid { 8.0 } else { 18.0 };
             let stretch_y = if is_solid { 10.0 } else { 20.0 };
-            let slide_amp = if is_solid { 9.0 } else { 14.0 };
             let min_pad = (GLASS_SHADOW_PAD * 0.25).max(0.0);
+
+            // Bloom outward directly from the panel-facing edge (left edge when bubble sits on right,
+            // right edge when bubble sits on left) for natural Liquid Glass continuity.
+            let anchor_x = if preview_side == PlacementSide::Left {
+                1.0f32
+            } else {
+                0.0f32
+            };
 
             root.with_animation(
                 ("bubble-open", transition_epoch),
                 Animation::new(dur).with_easing(easing),
                 move |el, delta| {
                     let remain = 1.0 - delta;
-                    let pad_x = (GLASS_SHADOW_PAD + remain * stretch_x).max(min_pad);
-                    let pad_y = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
-                    let shift = slide_dir * slide_amp * remain;
-                    el.opacity((delta * 1.55).clamp(0.0, 1.0))
-                        .pl(px((pad_x + shift).max(min_pad)))
-                        .pr(px((pad_x - shift).max(min_pad)))
-                        .pt(px(pad_y))
-                        .pb(px(pad_y))
+                    let pl = (GLASS_SHADOW_PAD + remain * anchor_x * stretch_x * 2.0).max(min_pad);
+                    let pr = (GLASS_SHADOW_PAD + remain * (1.0 - anchor_x) * stretch_x * 2.0)
+                        .max(min_pad);
+                    let py = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
+                    el.opacity((delta * 1.65).clamp(0.0, 1.0))
+                        .pl(px(pl))
+                        .pr(px(pr))
+                        .pt(px(py))
+                        .pb(px(py))
                 },
             )
             .into_any_element()
@@ -820,9 +831,12 @@ fn render_original_entry_content(
                 }
 
                 let full_path = data_dir.join("attachments").join(&att.rel_path);
-                // Tight pure-content image frame: zero grey inner box, zero border!
+                // Tight pure-content image frame: strictly bounded in both axes so large
+                // screenshots (e.g. 802x602, 1080x2400) always scale cleanly to 100% visibility.
                 return div()
                     .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .size_full()
                     .p(px(8.0))
                     .flex()
@@ -832,6 +846,10 @@ fn render_original_entry_content(
                     .child(
                         img(full_path)
                             .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .max_w_full()
+                            .max_h_full()
                             .object_fit(ObjectFit::Contain)
                             .rounded(px(11.0)),
                     )

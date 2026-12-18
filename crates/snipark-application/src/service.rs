@@ -440,7 +440,17 @@ impl ClipboardService {
         };
 
         let target_kind = if perform_paste {
-            target.map(|t| t.input_kind).unwrap_or_default()
+            match target {
+                Some(t)
+                    if !plain_only
+                        && t.input_kind == TargetInputKind::RichOrUnknown
+                        && matches!(entry.kind, ContentKind::Image | ContentKind::File) =>
+                {
+                    self.platform.refine_target_input_kind(t)
+                }
+                Some(t) => t.input_kind,
+                None => TargetInputKind::RichOrUnknown,
+            }
         } else {
             TargetInputKind::RichOrUnknown
         };

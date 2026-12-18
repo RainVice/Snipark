@@ -66,6 +66,13 @@ pub trait PlatformClipboardBridge: Send + Sync {
 
     fn capture_target_context(&self) -> Option<TargetWindowContext>;
 
+    /// Performs deeper OS control inspection (e.g. Windows UIA) ONLY right before pasting
+    /// rich media/files when the fast open-time check returned `RichOrUnknown`, keeping panel
+    /// open latency at zero COM/UIA overhead.
+    fn refine_target_input_kind(&self, target: &TargetWindowContext) -> TargetInputKind {
+        target.input_kind
+    }
+
     fn current_displays(&self) -> Vec<DisplayWorkArea>;
 
     fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>);

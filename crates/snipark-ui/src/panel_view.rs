@@ -6,16 +6,17 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, ObjectFit, RenderImage, ScrollStrategy, SpringAnimation, Subscription,
-    UniformListScrollHandle, Window, div, ease_out_quint, img, prelude::*, px, sampled_easing,
-    uniform_list,
+    UniformListScrollHandle, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px,
+    sampled_easing, uniform_list,
 };
 
 use snipark_application::TranslationViewState;
 use snipark_domain::{
     CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
-    PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
+    Point, PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
+use snipark_platform::{BackdropRgba, capture_screen_region_rgba};
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
@@ -30,8 +31,8 @@ use crate::preview_view::{
 use crate::text_input::TextInput;
 use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
-    DismissPanel, WorkspaceModel, close_panel_and_preview_from, open_settings_window,
-    schedule_dual_window_blur_check, spawn_idle_memory_trim,
+    DismissPanel, WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
+    open_settings_window, schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +75,9 @@ pub struct MainPanelView {
     edit_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     overlay: ActiveOverlay,
+    /// Live snapshot of the visible MainPanel card captured right before opening any overlay so
+    /// dropdowns and context menus refract the actual clipboard rows directly underneath them.
+    live_panel_surface: Option<BackdropRgba>,
     pill_cache: Option<GlassPillCache>,
     overlay_glass_cache: Option<OverlayGlassCache>,
     /// Measured `(left_offset, width)` for each category tab so the Apple Liquid Glass capsule
@@ -209,6 +213,29 @@ impl MainPanelView {
             }
         });
 
+        let ws_bounds = workspace.clone();
+        let bounds_obs = cx.observe_window_bounds(window, move |this, window, cx| {
+            let win_bounds = window.bounds();
+            let new_origin = Point {
+                x: win_bounds.origin.x.as_f32() + GLASS_SHADOW_PAD,
+                y: win_bounds.origin.y.as_f32() + GLASS_SHADOW_PAD,
+            };
+            let moved_far = {
+                let prev = ws_bounds.read(cx).panel_bounds.origin;
+                (prev.x - new_origin.x).abs() > 1.5 || (prev.y - new_origin.y).abs() > 1.5
+            };
+            if moved_far && !matches!(this.overlay, ActiveOverlay::None) {
+                this.set_overlay(ActiveOverlay::None, cx);
+            }
+            handle_panel_window_moved(
+                ws_bounds.clone(),
+                new_origin,
+                window.scale_factor(),
+                window.window_handle(),
+                cx,
+            );
+        });
+
         let ws_close = workspace.clone();
         window.on_window_should_close(cx, move |window, cx| {
             let trim_gen = ws_close.update(cx, |ws, cx| {
@@ -229,11 +256,42 @@ impl MainPanelView {
             edit_input,
             list_scroll: UniformListScrollHandle::new(),
             overlay: ActiveOverlay::None,
+            live_panel_surface: None,
             pill_cache: None,
             overlay_glass_cache: None,
             tab_rects: Rc::new(RefCell::new(Vec::new())),
-            _subscriptions: vec![ws_obs, act_obs],
+            _subscriptions: vec![ws_obs, act_obs, bounds_obs],
         }
+    }
+
+    fn set_overlay(&mut self, next: ActiveOverlay, cx: &mut Context<Self>) {
+        if matches!(next, ActiveOverlay::None) {
+            self.overlay = ActiveOverlay::None;
+            self.live_panel_surface = None;
+            self.overlay_glass_cache = None;
+            cx.notify();
+            return;
+        }
+        // Capture the live composited MainPanel card BEFORE the overlay renders so dropdowns and
+        // context menus optically refract the actual clipboard rows/icons directly underneath them.
+        if matches!(self.overlay, ActiveOverlay::None) {
+            let (panel_rect, scale, is_glass) = {
+                let ws = self.workspace.read(cx);
+                (
+                    ws.panel_bounds,
+                    ws.target_scale,
+                    ws.settings.glass.engine != GlassEngine::Solid,
+                )
+            };
+            self.live_panel_surface = if is_glass {
+                capture_screen_region_rgba(panel_rect, scale)
+            } else {
+                None
+            };
+        }
+        self.overlay = next;
+        self.overlay_glass_cache = None;
+        cx.notify();
     }
 
     fn ensure_pill_cache(&mut self, glass: &GlassSettings, is_dark: bool) {
@@ -295,7 +353,7 @@ impl MainPanelView {
         }
         let ws = self.workspace.read(cx);
         let image = synthesize_popover_glass_image(
-            ws.panel_backdrop.as_ref(),
+            self.live_panel_surface.as_ref(),
             ws.panel_bounds.size.width,
             ws.panel_bounds.size.height,
             overlay_x,
@@ -333,9 +391,8 @@ impl MainPanelView {
             return;
         }
         if !matches!(self.overlay, ActiveOverlay::None) {
-            self.overlay = ActiveOverlay::None;
+            self.set_overlay(ActiveOverlay::None, cx);
             window.focus(&self.focus_handle, cx);
-            cx.notify();
             return;
         }
         let in_translation = !matches!(
@@ -396,9 +453,8 @@ impl MainPanelView {
                         cx.notify();
                     });
                 }
-                self.overlay = ActiveOverlay::None;
+                self.set_overlay(ActiveOverlay::None, cx);
                 window.focus(&self.focus_handle, cx);
-                cx.notify();
                 cx.stop_propagation();
                 return;
             }
@@ -491,8 +547,7 @@ impl MainPanelView {
             }
             "g" if primary => {
                 if let Some(id) = self.workspace.read(cx).selected_entry_id.clone() {
-                    self.overlay = ActiveOverlay::CategoryAssign(id);
-                    cx.notify();
+                    self.set_overlay(ActiveOverlay::CategoryAssign(id), cx);
                 }
                 cx.stop_propagation();
             }
@@ -513,10 +568,9 @@ impl MainPanelView {
                     let initial = text.to_string();
                     self.edit_input
                         .update(cx, |inp, cx| inp.set_text(initial, cx));
-                    self.overlay = ActiveOverlay::EditEntry(entry.id);
+                    self.set_overlay(ActiveOverlay::EditEntry(entry.id), cx);
                     let fh = self.edit_input.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
-                    cx.notify();
                 }
                 cx.stop_propagation();
             }
@@ -605,7 +659,7 @@ impl MainPanelView {
             .items_center()
             .gap(px(6.0))
             .px(px(12.0))
-            .pt(px(12.0))
+            .pt(px(1.0))
             .pb(px(8.0))
             // Borderless pill search well over Liquid Glass (strictly min_w_0 so right icons never clip)
             .child(
@@ -716,13 +770,12 @@ impl MainPanelView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.overlay = if matches!(this.overlay, ActiveOverlay::SourceDropdown)
-                            {
+                            let next = if matches!(this.overlay, ActiveOverlay::SourceDropdown) {
                                 ActiveOverlay::None
                             } else {
                                 ActiveOverlay::SourceDropdown
                             };
-                            cx.notify();
+                            this.set_overlay(next, cx);
                         }),
                     )
                     .when_some(source_glass, |el, g_img| {
@@ -1226,8 +1279,8 @@ impl MainPanelView {
             .unwrap_or_else(|| t(locale, TextKey::FooterClose))
             .to_string();
 
-        // Transparent borderless keycap rail floating cleanly over Liquid Glass
-        div()
+        // Transparent borderless keycap rail floating cleanly over Liquid Glass (also draggable!)
+        let footer = div()
             .h(px(34.0))
             .flex_shrink_0()
             .flex()
@@ -1235,6 +1288,7 @@ impl MainPanelView {
             .justify_between()
             .gap(px(8.0))
             .px(px(14.0))
+            .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
                     .flex()
@@ -1249,8 +1303,12 @@ impl MainPanelView {
                 div()
                     .flex_shrink_0()
                     .child(keycap_hint(theme, "Esc".into(), close_lbl)),
-            )
-            .into_any_element()
+            );
+        #[cfg(target_os = "macos")]
+        let footer = footer.on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        });
+        footer.into_any_element()
     }
 
     fn render_overlay(
@@ -1263,6 +1321,7 @@ impl MainPanelView {
         let overlay = self.overlay.clone();
         match overlay {
             ActiveOverlay::None => {
+                self.live_panel_surface = None;
                 self.overlay_glass_cache = None;
                 None
             }
@@ -1279,7 +1338,7 @@ impl MainPanelView {
                 let glass_img = self.ensure_overlay_glass(
                     OverlayKindTag::SourceDropdown,
                     (panel_w - 12.0 - 236.0).max(0.0),
-                    48.0,
+                    52.0,
                     236.0,
                     est_h,
                     glass,
@@ -1329,8 +1388,7 @@ impl MainPanelView {
                                         ws.set_source_filter(SourceFilter::All, cx);
                                     });
                                     v.update(cx, |this, cx| {
-                                        this.overlay = ActiveOverlay::None;
-                                        cx.notify();
+                                        this.set_overlay(ActiveOverlay::None, cx);
                                     });
                                 }
                             })
@@ -1362,8 +1420,7 @@ impl MainPanelView {
                                         ws.set_source_filter(SourceFilter::Unknown, cx);
                                     });
                                     v.update(cx, |this, cx| {
-                                        this.overlay = ActiveOverlay::None;
-                                        cx.notify();
+                                        this.set_overlay(ActiveOverlay::None, cx);
                                     });
                                 }
                             })
@@ -1414,8 +1471,7 @@ impl MainPanelView {
                                             );
                                         });
                                         v.update(cx, |this, cx| {
-                                            this.overlay = ActiveOverlay::None;
-                                            cx.notify();
+                                            this.set_overlay(ActiveOverlay::None, cx);
                                         });
                                     })
                                     .child(div().truncate().child(facet.display_name))
@@ -1442,15 +1498,14 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                this.overlay = ActiveOverlay::None;
+                                this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
-                                cx.notify();
                             }),
                         )
                         .child(
                             div()
                                 .absolute()
-                                .top(px(48.0))
+                                .top(px(52.0))
                                 .right(px(12.0))
                                 .child(glass_popover_surface(glass_img, theme, menu_card)),
                         )
@@ -1530,9 +1585,8 @@ impl MainPanelView {
                                     this.overlay,
                                     ActiveOverlay::CategoryAssign(_) | ActiveOverlay::EditEntry(_)
                                 ) {
-                                    this.overlay = ActiveOverlay::None;
+                                    this.set_overlay(ActiveOverlay::None, cx);
                                 }
-                                cx.notify();
                             }),
                         )
                         .child(icon(ic, 13.0, ic_color))
@@ -1605,8 +1659,8 @@ impl MainPanelView {
                             &[("shortcut", &cat_shortcut)],
                         ),
                         false,
-                        Box::new(move |this, _, _| {
-                            this.overlay = ActiveOverlay::CategoryAssign(entry_id.clone());
+                        Box::new(move |this, _, cx| {
+                            this.set_overlay(ActiveOverlay::CategoryAssign(entry_id.clone()), cx);
                         }),
                     ))
                     .child(menu_item(
@@ -1732,9 +1786,8 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                this.overlay = ActiveOverlay::None;
+                                this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
-                                cx.notify();
                             }),
                         )
                         .child(
@@ -1910,9 +1963,8 @@ impl MainPanelView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
-                                    this.overlay = ActiveOverlay::None;
+                                    this.set_overlay(ActiveOverlay::None, cx);
                                     window.focus(&this.focus_handle, cx);
-                                    cx.notify();
                                 }),
                             )
                             .child(t(locale, TextKey::SettingClose)),
@@ -1930,9 +1982,8 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                this.overlay = ActiveOverlay::None;
+                                this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
-                                cx.notify();
                             }),
                         )
                         .child(glass_popover_surface(glass_img, theme, modal_card))
@@ -1987,9 +2038,8 @@ impl MainPanelView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.overlay = ActiveOverlay::None;
+                                            this.set_overlay(ActiveOverlay::None, cx);
                                             window.focus(&this.focus_handle, cx);
-                                            cx.notify();
                                         }),
                                     )
                                     .child(t(locale, TextKey::PreviewCancel)),
@@ -2017,9 +2067,8 @@ impl MainPanelView {
                                                     cx.notify();
                                                 });
                                             }
-                                            this.overlay = ActiveOverlay::None;
+                                            this.set_overlay(ActiveOverlay::None, cx);
                                             window.focus(&this.focus_handle, cx);
-                                            cx.notify();
                                         }),
                                     )
                                     .child(t(locale, TextKey::CmdEditAsNew)),
@@ -2038,9 +2087,8 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
-                                this.overlay = ActiveOverlay::None;
+                                this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
-                                cx.notify();
                             }),
                         )
                         .child(glass_popover_surface(glass_img, theme, modal_card))
@@ -2075,6 +2123,8 @@ impl Render for MainPanelView {
             translation_state,
             force_load_id,
             data_dir,
+            panel_open_anchor,
+            panel_revealed_epoch,
         ) = {
             let ws = self.workspace.read(cx);
             let show_emb = ws.settings.preview_mode == PreviewDisplayMode::Embedded
@@ -2106,6 +2156,8 @@ impl Render for MainPanelView {
                 ws.translation.state().clone(),
                 ws.force_load_large_image_id.clone(),
                 ws.data_dir.clone(),
+                ws.panel_open_anchor,
+                ws.panel_revealed_epoch,
             )
         };
         let theme = if resolved_dark {
@@ -2125,12 +2177,37 @@ impl Render for MainPanelView {
         let ws_undo = self.workspace.clone();
         let overlay = self.render_overlay(&glass_settings, theme, locale, cx);
 
+        // Sleek top drag handle strip so the floating clipboard panel can be repositioned smoothly
+        let drag_handle = div()
+            .id("panel-drag-handle")
+            .w_full()
+            .h(px(14.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_grab()
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .w(px(36.0))
+                    .h(px(3.5))
+                    .rounded_full()
+                    .bg(theme.text_muted.opacity(0.45)),
+            );
+        #[cfg(target_os = "macos")]
+        let drag_handle = drag_handle.on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.start_window_move();
+        });
+
         // Borderless Liquid Glass floating panel (reverts to crisp Solid frame when Solid selected)
         let card = div()
             .id("snipark-main-panel")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .rounded(px(RADIUS_PANEL))
@@ -2144,6 +2221,7 @@ impl Render for MainPanelView {
             .overflow_hidden()
             .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
+            .child(drag_handle)
             .when(show_onboarding, |el| {
                 el.child(
                     div()
@@ -2419,10 +2497,10 @@ impl Render for MainPanelView {
         } else {
             SPRING_PANEL_ENTER
         };
-        let (dur, easing) = sampled_easing(spring_cfg, 0.002);
-        let stretch_x = if is_solid { 10.0 } else { 18.0 };
-        let stretch_y = if is_solid { 12.0 } else { 26.0 };
-        let lift_amp = if is_solid { 6.0 } else { 11.0 };
+        let (dur, easing) = sampled_easing(spring_cfg, 0.008);
+        let shrink_w = if is_solid { 24.0 } else { 54.0 };
+        let shrink_h = if is_solid { 22.0 } else { 48.0 };
+        let (ax, ay) = panel_open_anchor;
         let min_pad = (GLASS_SHADOW_PAD * 0.22).max(0.0);
 
         div()
@@ -2430,18 +2508,21 @@ impl Render for MainPanelView {
             .size_full()
             .child(glass_shell)
             .with_animation(
-                "panel-enter",
+                ("panel-enter", panel_revealed_epoch),
                 Animation::new(dur).with_easing(easing),
                 move |el, delta| {
                     let remain = 1.0 - delta;
-                    let pad_x = (GLASS_SHADOW_PAD + remain * stretch_x).max(min_pad);
-                    let pad_y = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
-                    let lift = remain * lift_amp;
-                    el.opacity((delta * 1.45).clamp(0.0, 1.0))
-                        .pl(px(pad_x))
-                        .pr(px(pad_x))
-                        .pt(px((pad_y + lift).max(min_pad)))
-                        .pb(px((pad_y - lift * 0.5).max(min_pad)))
+                    // Bloom outward directly from the caret/mouse/target anchor `(ax, ay)` with
+                    // crisp Q弹 overshoot into `GLASS_SHADOW_PAD` (~175ms settle).
+                    let pl = (GLASS_SHADOW_PAD + remain * ax * shrink_w).max(min_pad);
+                    let pr = (GLASS_SHADOW_PAD + remain * (1.0 - ax) * shrink_w).max(min_pad);
+                    let pt = (GLASS_SHADOW_PAD + remain * ay * shrink_h).max(min_pad);
+                    let pb = (GLASS_SHADOW_PAD + remain * (1.0 - ay) * shrink_h).max(min_pad);
+                    el.opacity((delta * 1.8).clamp(0.0, 1.0))
+                        .pl(px(pl))
+                        .pr(px(pr))
+                        .pt(px(pt))
+                        .pb(px(pb))
                 },
             )
     }
@@ -2468,7 +2549,7 @@ fn glass_popover_surface(
     } else {
         SPRING_SOLID_SNAP
     };
-    let (dur, easing) = sampled_easing(spring_cfg, 0.002);
+    let (dur, easing) = sampled_easing(spring_cfg, 0.008);
 
     div()
         .relative()
@@ -2648,8 +2729,7 @@ fn render_entry_row(
             ws_rclick.update(cx, |ws, cx| ws.select_index(ix, cx));
             let eid = entry_id_ctx.clone();
             panel_view.update(cx, |this, cx| {
-                this.overlay = ActiveOverlay::ContextMenu(eid);
-                cx.notify();
+                this.set_overlay(ActiveOverlay::ContextMenu(eid), cx);
             });
         })
         // Crisp 3px left accent rail when selected for instant keyboard focus tracking

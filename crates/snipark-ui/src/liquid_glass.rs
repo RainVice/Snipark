@@ -14,16 +14,17 @@ pub const GLASS_SHADOW_PAD: f32 = 20.0;
 #[cfg(not(target_os = "windows"))]
 pub const GLASS_SHADOW_PAD: f32 = 0.0;
 
-/// Underdamped Q弹 spring presets tuned for Apple-grade Liquid Glass feel (~8-11% elastic bounce).
-pub const SPRING_PANEL_ENTER: SpringConfig = SpringConfig::new(460.0, 25.5, 1.0);
-pub const SPRING_BUBBLE_ENTER: SpringConfig = SpringConfig::new(480.0, 24.5, 1.0);
-pub const SPRING_POPOVER_ENTER: SpringConfig = SpringConfig::new(520.0, 26.0, 1.0);
-pub const SPRING_SLIDE_CAPSULE: SpringConfig = SpringConfig::new(430.0, 25.5, 1.0);
-pub const SPRING_TOGGLE_THUMB: SpringConfig = SpringConfig::new(440.0, 23.5, 1.0);
+/// Crisp, underdamped Q弹 spring presets tuned for responsive Apple Liquid Glass feel
+/// (~155–195ms settle with a punchy ~7–9% elastic bounce, zero sluggish tail).
+pub const SPRING_PANEL_ENTER: SpringConfig = SpringConfig::new(980.0, 39.0, 1.0);
+pub const SPRING_BUBBLE_ENTER: SpringConfig = SpringConfig::new(1050.0, 40.0, 1.0);
+pub const SPRING_POPOVER_ENTER: SpringConfig = SpringConfig::new(1120.0, 42.0, 1.0);
+pub const SPRING_SLIDE_CAPSULE: SpringConfig = SpringConfig::new(720.0, 34.0, 1.0);
+pub const SPRING_TOGGLE_THUMB: SpringConfig = SpringConfig::new(780.0, 33.0, 1.0);
 /// Crisper, subtly damped spring used when `GlassEngine::Solid` is selected.
-pub const SPRING_SOLID_SNAP: SpringConfig = SpringConfig::new(520.0, 34.0, 1.0);
+pub const SPRING_SOLID_SNAP: SpringConfig = SpringConfig::new(1150.0, 56.0, 1.0);
 
-const MAX_GLASS_RENDER_DIM: u32 = 560;
+const MAX_GLASS_RENDER_DIM: u32 = 360;
 
 /// Measures the average perceptual luminance (`0.0..=1.0`) of a captured desktop backdrop in `< 5µs`.
 pub fn measure_average_luminance(backdrop: &BackdropRgba) -> f32 {
@@ -372,7 +373,11 @@ fn apple_displacement(inside_dist: f32, amount: f32, bevel_px: f32) -> f32 {
 
 #[inline]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-6 {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -760,40 +765,42 @@ pub fn synthesize_glass_capsule_thumb_image(
             let bot_caustic = (nx * 0.30 + ny * 0.95).max(0.0).powi(2);
             let v_grad = (0.5 - (py / (by * 2.0)).clamp(-0.5, 0.5)).clamp(0.0, 1.0);
 
-            // Clear lens (active/sliding Apple glass droplet) vs frosted milky-crystal resting thumb
+            // Clear lens (pressed/dragging Apple glass droplet letting track color shine vividly)
+            // vs sculptural crisp white resting pill (hiding slider fill bar cleanly behind it).
             let (mut rgb, mut alpha) = if clear_lens {
-                let core_a = if is_dark { 0.26 } else { 0.42 };
-                let rim_a = meniscus * (0.42 + 0.20 * refract_f) + rim_narrow * 0.34;
-                let spec = top_spec * (meniscus * 0.48 + rim_narrow * 0.42);
-                let caust = bot_caustic * meniscus * 0.24;
+                let core_a = if is_dark { 0.14 } else { 0.22 };
+                let rim_a = meniscus * (0.46 + 0.24 * refract_f) + rim_narrow * 0.42;
+                let spec = top_spec * (meniscus * 0.56 + rim_narrow * 0.48);
+                let caust = bot_caustic * meniscus * 0.30;
                 let c = if is_dark {
                     [
-                        (0.88 + spec * 0.12 + caust * 0.06).clamp(0.0, 1.0),
-                        (0.92 + spec * 0.08 + caust * 0.08).clamp(0.0, 1.0),
-                        (0.99 + spec * 0.01 + caust * 0.10).clamp(0.0, 1.0),
+                        (0.90 + spec * 0.10 + caust * 0.06).clamp(0.0, 1.0),
+                        (0.94 + spec * 0.06 + caust * 0.08).clamp(0.0, 1.0),
+                        1.0,
                     ]
                 } else {
                     [
-                        (0.95 + spec * 0.05).clamp(0.0, 1.0),
-                        (0.97 + spec * 0.03).clamp(0.0, 1.0),
+                        (0.96 + spec * 0.04).clamp(0.0, 1.0),
+                        (0.98 + spec * 0.02).clamp(0.0, 1.0),
                         1.0,
                     ]
                 };
-                (c, (core_a + rim_a + spec * 0.25).clamp(0.0, 0.94))
+                (c, (core_a + rim_a + spec * 0.28).clamp(0.0, 0.94))
             } else {
-                // Resting Apple Liquid Glass toggle/slider capsule: pearlescent translucent white glass
-                let core_a = if is_dark { 0.72 } else { 0.84 };
-                let spec = top_spec * (meniscus * 0.32 + rim_narrow * 0.38);
-                let caust = bot_caustic * meniscus * 0.18;
-                let depth = (1.0 - v_grad) * meniscus * if is_dark { 0.12 } else { 0.09 };
+                // Resting Apple Liquid Glass toggle/slider capsule: opaque sculptural white pearl
+                // with glossy curved rim so slider fill bars never bleed awkwardly at rest.
+                let core_a = if is_dark { 0.94 } else { 0.97 };
+                let spec = top_spec * (meniscus * 0.28 + rim_narrow * 0.34);
+                let caust = bot_caustic * meniscus * 0.16;
+                let depth = (1.0 - v_grad) * meniscus * if is_dark { 0.10 } else { 0.07 };
                 let c = [
-                    (0.98 - depth + spec * 0.04 + caust * 0.03).clamp(0.0, 1.0),
-                    (0.985 - depth * 0.85 + spec * 0.04 + caust * 0.04).clamp(0.0, 1.0),
-                    (1.0 - depth * 0.45 + spec * 0.03 + caust * 0.05).clamp(0.0, 1.0),
+                    (0.99 - depth + spec * 0.03 + caust * 0.02).clamp(0.0, 1.0),
+                    (0.992 - depth * 0.85 + spec * 0.03 + caust * 0.03).clamp(0.0, 1.0),
+                    (1.0 - depth * 0.40 + spec * 0.02 + caust * 0.04).clamp(0.0, 1.0),
                 ];
                 (
                     c,
-                    (core_a + rim_narrow * 0.16 + spec * 0.12).clamp(0.0, 0.98),
+                    (core_a + rim_narrow * 0.06 + spec * 0.04).clamp(0.0, 1.0),
                 )
             };
 
@@ -816,18 +823,22 @@ pub fn synthesize_glass_capsule_thumb_image(
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
-/// Synthesizes a secondary-refraction borderless Liquid Glass backdrop for in-panel popover menus
-/// (Source dropdown, Context menu, Category assign, Edit modal).
-/// - On Windows (when `panel_backdrop` is available): crops the exact region behind the menu from
-///   the live desktop backdrop, blends a subtle primary-glass veil, and runs the exact same
-///   `synthesize_liquid_glass_image` optical engine with boosted `core_legibility` for crisp menu ink.
-/// - On macOS / Linux (`panel_backdrop` is `None`): synthesizes a sculptural neutral glass gradient
-///   through the same optical engine so borderless rounded Liquid Glass popovers match across OSes.
+/// Synthesizes a borderless Liquid Glass backdrop for in-panel popover menus
+/// (Source dropdown, Context menu, Category assign, Edit modal) that refracts the **live Main
+/// Panel surface directly underneath the menu** (clipboard rows, icons, and text — NOT the desktop
+/// wallpaper behind the panel).
+///
+/// - When `panel_surface` is provided (captured live from the visible `panel_w × panel_h` panel
+///   card right before opening the overlay): crops `[overlay_x - pad .. overlay_x + overlay_w + pad]`
+///   directly in 1:1 panel coordinates and runs `synthesize_liquid_glass_image` so underlying rows
+///   and colorful app badges optically bend along the curved meniscus rim while staying crisp.
+/// - When `panel_surface` is `None` (macOS/Linux without screen capture): renders a sculptural
+///   tonal crystal surface through the same optical engine.
 ///
 /// Returns `None` when `GlassEngine::Solid` is selected.
 #[allow(clippy::too_many_arguments)]
 pub fn synthesize_popover_glass_image(
-    panel_backdrop: Option<&BackdropRgba>,
+    panel_surface: Option<&BackdropRgba>,
     panel_w: f32,
     panel_h: f32,
     overlay_x: f32,
@@ -846,39 +857,40 @@ pub fn synthesize_popover_glass_image(
     let total_w = (overlay_w + pad * 2.0).max(32.0);
     let total_h = (overlay_h + pad * 2.0).max(32.0);
 
-    // Boost Popover core legibility slightly so menu text stays razor-sharp over list rows
+    // Keep vivid optical edge refraction of the live panel rows underneath while preserving
+    // clean menu legibility in the core.
     let mut menu_settings = settings.clamped();
-    menu_settings.core_legibility = menu_settings.core_legibility.saturating_add(14).min(96);
+    menu_settings.refraction = menu_settings.refraction.saturating_add(12).min(100);
+    menu_settings.core_legibility = menu_settings.core_legibility.clamp(48, 84);
 
-    let crop = if let Some(bg) = panel_backdrop
-        && bg.width > 0
-        && bg.height > 0
+    let crop = if let Some(surface) = panel_surface
+        && surface.width > 0
+        && surface.height > 0
     {
-        let full_win_w = (panel_w + GLASS_SHADOW_PAD * 2.0).max(1.0);
-        let full_win_h = (panel_h + GLASS_SHADOW_PAD * 2.0).max(1.0);
-        let sx = bg.width as f32 / full_win_w;
-        let sy = bg.height as f32 / full_win_h;
+        let sx = surface.width as f32 / panel_w.max(1.0);
+        let sy = surface.height as f32 / panel_h.max(1.0);
 
-        let crop_x = ((GLASS_SHADOW_PAD + overlay_x - pad) * sx).round() as i32;
-        let crop_y = ((GLASS_SHADOW_PAD + overlay_y - pad) * sy).round() as i32;
+        let crop_x = ((overlay_x - pad) * sx).round() as i32;
+        let crop_y = ((overlay_y - pad) * sy).round() as i32;
         let crop_w = ((total_w * sx).round() as u32).clamp(16, 640);
         let crop_h = ((total_h * sy).round() as u32).clamp(16, 640);
 
-        let mut cropped = crop_backdrop_clamped(bg, crop_x, crop_y, crop_w, crop_h);
-        // Subtle 22% primary-glass veil so the popover reads as glass hovering over glass
+        let mut cropped = crop_backdrop_clamped(surface, crop_x, crop_y, crop_w, crop_h);
+        // Subtle 10% tonal lift so the elevated glass sheet separates cleanly from the live rows
+        // while keeping their refracted shapes and colors unmistakably visible.
         let veil: [f32; 3] = if is_dark {
-            [0.09, 0.11, 0.17]
+            [0.14, 0.17, 0.24]
         } else {
-            [0.95, 0.97, 1.0]
+            [0.98, 0.99, 1.0]
         };
         for px in cropped.rgba.as_chunks_mut::<4>().0.iter_mut() {
-            px[0] = ((px[0] as f32 / 255.0 * 0.78 + veil[0] * 0.22) * 255.0).round() as u8;
-            px[1] = ((px[1] as f32 / 255.0 * 0.78 + veil[1] * 0.22) * 255.0).round() as u8;
-            px[2] = ((px[2] as f32 / 255.0 * 0.78 + veil[2] * 0.22) * 255.0).round() as u8;
+            px[0] = ((px[0] as f32 / 255.0 * 0.90 + veil[0] * 0.10) * 255.0).round() as u8;
+            px[1] = ((px[1] as f32 / 255.0 * 0.90 + veil[1] * 0.10) * 255.0).round() as u8;
+            px[2] = ((px[2] as f32 / 255.0 * 0.90 + veil[2] * 0.10) * 255.0).round() as u8;
         }
         cropped
     } else {
-        // Sculptural tonal fallback backdrop for macOS/Linux (native vibrancy behind main panel)
+        // Sculptural tonal fallback backdrop for macOS/Linux (zero screen-recording prompt)
         let cw = total_w.round().clamp(32.0, 360.0) as u32;
         let ch = total_h.round().clamp(32.0, 360.0) as u32;
         let mut rgba = vec![0u8; (cw * ch * 4) as usize];
@@ -887,9 +899,9 @@ pub fn synthesize_popover_glass_image(
             for x in 0..cw {
                 let u = x as f32 / cw.max(1) as f32;
                 let c = if is_dark {
-                    lerp3([0.11, 0.14, 0.22], [0.07, 0.09, 0.15], u * 0.4 + v * 0.6)
+                    lerp3([0.13, 0.16, 0.24], [0.08, 0.10, 0.16], u * 0.4 + v * 0.6)
                 } else {
-                    lerp3([0.98, 0.99, 1.0], [0.91, 0.94, 0.99], u * 0.35 + v * 0.65)
+                    lerp3([0.98, 0.99, 1.0], [0.92, 0.95, 0.99], u * 0.35 + v * 0.65)
                 };
                 let idx = ((y * cw + x) as usize) * 4;
                 rgba[idx] = (c[0] * 255.0).round() as u8;
@@ -1273,7 +1285,18 @@ mod tests {
                 engine,
                 ..GlassSettings::default()
             };
-            assert!(synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &cfg, None).is_some());
+            let pill = synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &cfg, None)
+                .expect("pill should synthesize");
+            let sz = pill.size(0);
+            let bytes = pill.as_bytes(0).expect("pill bytes");
+            let center_a = bytes[((sz.height.0 as usize / 2) * sz.width.0 as usize
+                + (sz.width.0 as usize / 2))
+                * 4
+                + 3];
+            assert!(
+                center_a >= 80,
+                "droplet pill center must be visibly rendered, got alpha={center_a}"
+            );
             assert!(
                 synthesize_glass_pill_image(32.0, 32.0, 16.0, true, &cfg, Some([0.2, 0.5, 0.95]))
                     .is_some()
@@ -1354,5 +1377,90 @@ mod tests {
         };
         assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, false, &solid, false).is_none());
         assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, true, &solid, true).is_none());
+    }
+
+    #[test]
+    fn popover_glass_refracts_live_panel_surface_directly_beneath_overlay() {
+        // Construct a 480x440 live panel surface that is pure red everywhere EXCEPT a vivid
+        // emerald-green region directly under the overlay rect [220..460, 40..280].
+        let w = 480u32;
+        let h = 440u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                let under_overlay = (220..460).contains(&x) && (40..280).contains(&y);
+                if under_overlay {
+                    rgba[idx] = 20; // R
+                    rgba[idx + 1] = 230; // G
+                    rgba[idx + 2] = 60; // B
+                } else {
+                    rgba[idx] = 230; // R
+                    rgba[idx + 1] = 20; // G
+                    rgba[idx + 2] = 20; // B
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let panel_surface = BackdropRgba {
+            width: w,
+            height: h,
+            rgba,
+        };
+        let cfg = GlassSettings::default();
+        let img = synthesize_popover_glass_image(
+            Some(&panel_surface),
+            480.0,
+            440.0,
+            220.0,
+            40.0,
+            240.0,
+            240.0,
+            16.0,
+            false,
+            &cfg,
+        )
+        .expect("popover glass should synthesize");
+        let sz = img.size(0);
+        let bytes = img.as_bytes(0).expect("render image bytes");
+        // Center pixel in BGRA format must clearly reflect the green panel content directly under
+        // the popover (G >> R), proving exact 1:1 panel-local refraction rather than desktop coords.
+        let cx = sz.width.0 as usize / 2;
+        let cy = sz.height.0 as usize / 2;
+        let idx = (cy * sz.width.0 as usize + cx) * 4;
+        let g = bytes[idx + 1];
+        let r = bytes[idx + 2];
+        assert!(
+            g > r.saturating_add(40),
+            "expected green panel content under popover to dominate (g={g}, r={r})"
+        );
+    }
+
+    #[test]
+    fn capsule_thumb_rest_is_opaque_core_while_drag_lens_is_translucent() {
+        let cfg = GlassSettings::default();
+        let rest = synthesize_glass_capsule_thumb_image(26.0, 20.0, false, &cfg, false)
+            .expect("rest capsule");
+        let clear = synthesize_glass_capsule_thumb_image(32.0, 24.0, false, &cfg, true)
+            .expect("clear drag lens");
+
+        let center_alpha = |img: &RenderImage| -> u8 {
+            let sz = img.size(0);
+            let bytes = img.as_bytes(0).expect("bytes");
+            let cx = sz.width.0 as usize / 2;
+            let cy = sz.height.0 as usize / 2;
+            bytes[(cy * sz.width.0 as usize + cx) * 4 + 3]
+        };
+
+        let rest_a = center_alpha(&rest);
+        let clear_a = center_alpha(&clear);
+        assert!(
+            rest_a >= 230,
+            "resting pearl thumb should hide track behind it, got alpha={rest_a}"
+        );
+        assert!(
+            clear_a <= 95,
+            "pressed drag lens should be crystal-clear Liquid Glass, got alpha={clear_a}"
+        );
     }
 }
