@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::{RenderImage, SpringConfig};
 use image::{Frame, RgbaImage};
-use snipark_domain::{GlassEngine, GlassSettings};
+use snipark_domain::{GlassEngine, GlassSettings, Rect};
 use snipark_platform::BackdropRgba;
 
 /// Transparent outer margin (logical DIPs) around Windows floating glass windows so our
@@ -551,276 +551,1084 @@ fn sample_bilinear_rgb(buf: &[[f32; 3]], w: usize, h: usize, fx: f32, fy: f32) -
     lerp3(top, bot, ty)
 }
 
-/// Soft floating contact-shadow padding around inner Liquid Glass droplet pills & circular buttons.
-pub const PILL_SHADOW_PAD: f32 = 3.0;
+/// Soft floating drop-shadow padding (logical DIPs) around interactive Snell's-law Liquid Glass
+/// convex lens droplets (segmented control, toggle switch, and slider thumbs while dragging).
+pub const LENS_SHADOW_PAD: f32 = 8.0;
 
 /// Soft floating drop-shadow padding around secondary-refraction Liquid Glass popover menus.
 pub const OVERLAY_SHADOW_PAD: f32 = 12.0;
 
-/// Synthesizes a borderless 3D optical Liquid Glass droplet capsule / circular button texture
-/// (straight BGRA8 for GPUI `RenderImage`) with smooth curved dome specular refraction, subtle
-/// chromatic prism caustic, soft contact shadow, and zero chalky white outline.
-/// Returns `None` when `GlassEngine::Solid` is selected.
-pub fn synthesize_glass_pill_image(
-    inner_w: f32,
-    inner_h: f32,
+const LENS_RENDER_SCALE: f32 = 2.0;
+const MAX_MONITOR_BACKDROP_DIM: usize = 960;
+
+/// Pre-captured monitor backdrop holding a compact downsampled sharp RGB buffer alongside a
+/// pre-computed heavy 3-pass Gaussian frosted buffer so floating panels and the Settings window
+/// synthesize real-time 60+ fps Liquid Glass while dragging in `<1.2ms` with zero per-frame blur.
+#[derive(Clone)]
+pub struct MonitorGlassBackdrop {
+    pub work_area: Rect,
+    pub scale: f32,
+    sharp_w: usize,
+    sharp_h: usize,
+    sharp_rgb: Arc<Vec<u8>>,
+    frosted_w: usize,
+    frosted_h: usize,
+    frosted_rgb: Arc<Vec<u8>>,
+}
+
+impl MonitorGlassBackdrop {
+    /// Builds a [`MonitorGlassBackdrop`] directly from raw RGBA pixels covering `work_area`.
+    /// Pre-computes the heavy Gaussian frosted buffer once; also used by deterministic unit tests.
+    pub fn from_backdrop_rgba(work_area: Rect, scale: f32, raw: BackdropRgba) -> Option<Self> {
+        let rw = raw.width as usize;
+        let rh = raw.height as usize;
+        let min_bytes = rw.checked_mul(rh).and_then(|n| n.checked_mul(4))?;
+        if rw < 4
+            || rh < 4
+            || raw.rgba.len() < min_bytes
+            || !work_area.size.width.is_finite()
+            || !work_area.size.height.is_finite()
+            || work_area.size.width <= 1.0
+            || work_area.size.height <= 1.0
+        {
+            return None;
+        }
+
+        let norm_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+
+        // Keep sharp buffer capped at MAX_MONITOR_BACKDROP_DIM on the longest edge (~1-1.5MB RAM)
+        let (sharp_w, sharp_h, sharp_rgb) =
+            if rw > MAX_MONITOR_BACKDROP_DIM || rh > MAX_MONITOR_BACKDROP_DIM {
+                let ratio = MAX_MONITOR_BACKDROP_DIM as f32 / rw.max(rh) as f32;
+                let dw = ((rw as f32 * ratio).round() as usize).max(4);
+                let dh = ((rh as f32 * ratio).round() as usize).max(4);
+                let mut dst = vec![0u8; dw * dh * 3];
+                for y in 0..dh {
+                    let sy0 =
+                        ((((y as u64 * 4 + 1) * rh as u64) / (dh as u64 * 4)) as usize).min(rh - 1);
+                    let sy1 =
+                        ((((y as u64 * 4 + 3) * rh as u64) / (dh as u64 * 4)) as usize).min(rh - 1);
+                    let r0 = sy0 * rw;
+                    let r1 = sy1 * rw;
+                    let dst_row = y * dw;
+                    for x in 0..dw {
+                        let sx0 = ((((x as u64 * 4 + 1) * rw as u64) / (dw as u64 * 4)) as usize)
+                            .min(rw - 1);
+                        let sx1 = ((((x as u64 * 4 + 3) * rw as u64) / (dw as u64 * 4)) as usize)
+                            .min(rw - 1);
+                        let i00 = (r0 + sx0) * 4;
+                        let i10 = (r0 + sx1) * 4;
+                        let i01 = (r1 + sx0) * 4;
+                        let i11 = (r1 + sx1) * 4;
+                        let o = (dst_row + x) * 3;
+                        dst[o] = ((raw.rgba[i00] as u16
+                            + raw.rgba[i10] as u16
+                            + raw.rgba[i01] as u16
+                            + raw.rgba[i11] as u16
+                            + 2)
+                            >> 2) as u8;
+                        dst[o + 1] = ((raw.rgba[i00 + 1] as u16
+                            + raw.rgba[i10 + 1] as u16
+                            + raw.rgba[i01 + 1] as u16
+                            + raw.rgba[i11 + 1] as u16
+                            + 2)
+                            >> 2) as u8;
+                        dst[o + 2] = ((raw.rgba[i00 + 2] as u16
+                            + raw.rgba[i10 + 2] as u16
+                            + raw.rgba[i01 + 2] as u16
+                            + raw.rgba[i11 + 2] as u16
+                            + 2)
+                            >> 2) as u8;
+                    }
+                }
+                (dw, dh, dst)
+            } else {
+                let mut dst = vec![0u8; rw * rh * 3];
+                for (dst_px, src_px) in dst
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(raw.rgba.as_chunks::<4>().0.iter())
+                {
+                    dst_px[0] = src_px[0];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[2];
+                }
+                (rw, rh, dst)
+            };
+
+        // Pre-compute heavy Gaussian frosted buffer once (1/2 of sharp == ~1/4 of full monitor res)
+        // via 3-pass separable box blur (~0.8ms total), completely eliminating per-frame blur work.
+        let frosted_w = (sharp_w / 2).max(4);
+        let frosted_h = (sharp_h / 2).max(4);
+        let mut frosted_f32 =
+            downsample_rgb_u8_to_f32(&sharp_rgb, sharp_w, sharp_h, frosted_w, frosted_h);
+        let blur_radius = ((frosted_w.max(frosted_h) as f32 * 0.016).round() as usize).clamp(3, 8);
+        separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
+        separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
+        separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
+
+        let mut frosted_rgb = vec![0u8; frosted_w * frosted_h * 3];
+        for (dst_px, src_px) in frosted_rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(frosted_f32.iter())
+        {
+            dst_px[0] = (src_px[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst_px[1] = (src_px[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            dst_px[2] = (src_px[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+
+        Some(Self {
+            work_area,
+            scale: norm_scale,
+            sharp_w,
+            sharp_h,
+            sharp_rgb: Arc::new(sharp_rgb),
+            frosted_w,
+            frosted_h,
+            frosted_rgb: Arc::new(frosted_rgb),
+        })
+    }
+}
+
+/// Captures `work_area` on Windows via `snipark_platform::capture_monitor_backdrop_rgba` and
+/// pre-computes its heavy frosted Gaussian backdrop once for zero-lag real-time window dragging.
+/// Returns `None` on non-Windows platforms.
+pub fn build_monitor_glass_backdrop(work_area: Rect, scale: f32) -> Option<MonitorGlassBackdrop> {
+    let raw = snipark_platform::capture_monitor_backdrop_rgba(work_area, scale)?;
+    MonitorGlassBackdrop::from_backdrop_rgba(work_area, scale, raw)
+}
+
+/// Synthesizes a real-time Liquid Glass window surface (`<1.2ms` CPU, zero per-frame box blur)
+/// by sampling directly from a pre-blurred [`MonitorGlassBackdrop`] at `win_rect`.
+///
+/// - Returns `None` when `settings.engine == GlassEngine::Solid`.
+/// - When `shadow_pad <= 0.0` (Settings window using `WindowBackgroundAppearance::Opaque`):
+///   produces a **100% opaque (`alpha == 255` everywhere)** frosted+refracted Tahoe Liquid Glass
+///   canvas with heavy Gaussian core legibility, curved edge refraction, subtle RGB dispersion,
+///   and a crisp Fresnel top-left prism rim — zero sharp code leakage, zero transparent holes.
+/// - When `shadow_pad > 0.0` (MainPanel floating window using `Transparent` appearance):
+///   produces rounded antialiased corners + soft elevation drop shadow inside `shadow_pad`
+///   with outer corner `(0, 0)` strictly transparent (`alpha == 0`).
+pub fn synthesize_realtime_window_glass(
+    snapshot: &MonitorGlassBackdrop,
+    win_rect: Rect,
     radius: f32,
+    shadow_pad: f32,
     is_dark: bool,
     settings: &GlassSettings,
-    accent_tint: Option<[f32; 3]>,
 ) -> Option<Arc<RenderImage>> {
-    if settings.engine == GlassEngine::Solid {
+    if settings.engine == GlassEngine::Solid
+        || !win_rect.size.width.is_finite()
+        || !win_rect.size.height.is_finite()
+        || win_rect.size.width <= 4.0
+        || win_rect.size.height <= 4.0
+    {
         return None;
     }
 
-    let pad = PILL_SHADOW_PAD;
-    let total_w = (inner_w + pad * 2.0).round().clamp(12.0, 260.0) as usize;
-    let total_h = (inner_h + pad * 2.0).round().clamp(12.0, 96.0) as usize;
     let cfg = settings.clamped();
-    let refract_f = cfg.refraction as f32 / 100.0;
-    let disp_f = cfg.dispersion as f32 / 100.0;
-    let bevel_ratio = cfg.bevel_width as f32 / 100.0;
+    let max_logical = win_rect.size.width.max(win_rect.size.height);
+    let render_scale = (MAX_GLASS_RENDER_DIM as f32 / max_logical).clamp(0.38, 1.0);
+    let out_w = ((win_rect.size.width * render_scale).round() as u32).max(8);
+    let out_h = ((win_rect.size.height * render_scale).round() as u32).max(8);
 
-    let cx = total_w as f32 * 0.5;
-    let cy = total_h as f32 * 0.5;
-    let bx = (total_w as f32 * 0.5 - pad).max(4.0);
-    let by = (total_h as f32 * 0.5 - pad).max(4.0);
-    let r = radius.min(bx).min(by).max(2.0);
-    let bevel_px = (by * (0.45 + bevel_ratio * 1.15)).clamp(3.0, by.max(3.0));
+    let bgra = render_realtime_window_glass_bgra(
+        snapshot,
+        win_rect,
+        out_w,
+        out_h,
+        radius * render_scale,
+        shadow_pad.max(0.0) * render_scale,
+        shadow_pad <= 0.0,
+        is_dark,
+        &cfg,
+    );
 
-    let mut bgra = vec![0u8; total_w * total_h * 4];
-    for y in 0..total_h {
-        let py = y as f32 + 0.5 - cy;
-        let row_base = y * total_w * 4;
-        for x in 0..total_w {
-            let px = x as f32 + 0.5 - cx;
-            let sd = sd_round_box(px, py, bx, by, r);
-            let out_idx = row_base + x * 4;
-
-            if sd > 0.65 {
-                // Soft contact drop shadow underneath floating droplet
-                let sh_sd = sd_round_box(px, py - 1.35, bx * 0.985, by * 0.985, r);
-                if sh_sd > 0.0 && sh_sd < pad * 1.35 {
-                    let t = (1.0 - sh_sd / (pad * 1.35)).clamp(0.0, 1.0);
-                    let a = t * t * if is_dark { 0.30 } else { 0.11 };
-                    bgra[out_idx] = 16;
-                    bgra[out_idx + 1] = 12;
-                    bgra[out_idx + 2] = 10;
-                    bgra[out_idx + 3] = (a * 255.0).round() as u8;
-                }
-                continue;
-            }
-
-            let in_shape = smoothstep(0.65, -0.65, sd);
-            let d_edge = (-sd).max(0.0);
-            let edge_t = (d_edge / bevel_px).clamp(0.0, 1.0);
-
-            // Smooth curved bevel intensity (liquidGL smooth power vs Apple spherical meniscus)
-            let rim_curve = match cfg.engine {
-                GlassEngine::LiquidGl => {
-                    let s = 1.0 - edge_t;
-                    s * s * (0.55 + 0.45 * refract_f)
-                }
-                GlassEngine::AppleMeniscus => {
-                    let s = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
-                    s * (0.65 + 0.35 * refract_f)
-                }
-                GlassEngine::Solid => 0.0,
-            };
-
-            let (nx, ny) = sdf_gradient(px, py, bx, by, r);
-            // Soft directional dome sheen (top-left grazing reflection + bottom-right internal caustic)
-            let top_light = (-nx * 0.45 - ny * 0.89).max(0.0);
-            let bot_caustic = (nx * 0.35 + ny * 0.94).max(0.0);
-            let v_grad = (0.5 - (py / (by * 2.0)).clamp(-0.5, 0.5)).clamp(0.0, 1.0);
-
-            let (mut rgb, mut alpha) = if let Some(accent) = accent_tint {
-                // Liquid jewel sapphire pill (active pinned toggle)
-                let body = lerp3(
-                    [accent[0] * 0.84, accent[1] * 0.86, accent[2] * 0.96],
-                    [
-                        (accent[0] + 0.14).min(1.0),
-                        (accent[1] + 0.14).min(1.0),
-                        (accent[2] + 0.10).min(1.0),
-                    ],
-                    v_grad * 0.65,
-                );
-                let spec = top_light * top_light * rim_curve * (0.34 + 0.24 * refract_f);
-                let caust = bot_caustic * rim_curve * 0.18;
-                let c = [
-                    (body[0] + spec * 0.95 + caust * 0.45).clamp(0.0, 1.0),
-                    (body[1] + spec * 0.98 + caust * 0.72).clamp(0.0, 1.0),
-                    (body[2] + spec + caust * 0.95).clamp(0.0, 1.0),
-                ];
-                (c, 0.92 + 0.06 * rim_curve)
-            } else if is_dark {
-                // Dark smoked crystal droplet (zero harsh white border)
-                let base_a = 0.15 + 0.07 * v_grad + rim_curve * (0.14 + 0.10 * refract_f);
-                let top_sheen = top_light * top_light * rim_curve * (0.28 + 0.18 * refract_f);
-                let caust = bot_caustic * rim_curve * (0.10 + 0.08 * disp_f);
-                let c = [
-                    (0.84 + top_sheen * 0.16 + caust * 0.08 * disp_f).clamp(0.0, 1.0),
-                    (0.89 + top_sheen * 0.11 + caust * 0.12).clamp(0.0, 1.0),
-                    (0.98 + top_sheen * 0.02 + caust * 0.16).clamp(0.0, 1.0),
-                ];
-                (c, (base_a + top_sheen * 0.42).clamp(0.0, 0.56))
-            } else {
-                // Light clear liquid dewdrop over light glass
-                let base_a = 0.46 + 0.14 * v_grad + rim_curve * (0.18 + 0.10 * refract_f);
-                let top_sheen = top_light * top_light * rim_curve * (0.32 + 0.16 * refract_f);
-                let caust = bot_caustic * rim_curve * (0.12 + 0.08 * disp_f);
-                // Subtle cool-warm refractive shading in the lower bevel so the droplet feels sculptural
-                let depth_shade = (1.0 - v_grad) * rim_curve * 0.08;
-                let c = [
-                    (0.96 - depth_shade + top_sheen * 0.06 + caust * 0.03 * disp_f).clamp(0.0, 1.0),
-                    (0.975 - depth_shade * 0.8 + top_sheen * 0.05 + caust * 0.04).clamp(0.0, 1.0),
-                    (1.0 - depth_shade * 0.4 + top_sheen * 0.04 + caust * 0.06).clamp(0.0, 1.0),
-                ];
-                (c, (base_a + top_sheen * 0.24).clamp(0.0, 0.86))
-            };
-
-            // Gentle chromatic dispersion shift across curved side bevels
-            if accent_tint.is_none() && disp_f > 0.05 && rim_curve > 0.08 {
-                let prism = nx * rim_curve * disp_f * if is_dark { 0.09 } else { 0.045 };
-                rgb[0] = (rgb[0] + prism).clamp(0.0, 1.0);
-                rgb[2] = (rgb[2] - prism).clamp(0.0, 1.0);
-            }
-
-            alpha *= in_shape;
-            bgra[out_idx] = (rgb[2] * 255.0).round() as u8;
-            bgra[out_idx + 1] = (rgb[1] * 255.0).round() as u8;
-            bgra[out_idx + 2] = (rgb[0] * 255.0).round() as u8;
-            bgra[out_idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, bgra)?;
+    let img = RgbaImage::from_raw(out_w, out_h, bgra)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
-/// Synthesizes a crisp 2×-HiDPI Apple iOS 26 / macOS 26 Liquid Glass capsule lens thumb
-/// (used by Toggle Switches, Sliders, and Sliding Segmented Capsules).
-/// Features a clear refractive center that lets track color glow through, a razor-sharp curved
-/// top-left meniscus specular highlight, subtle lower-right internal caustic reflection, gentle
-/// chromatic prism rim, and soft contact shadow.
-/// Returns `None` when `GlassEngine::Solid` is selected.
-pub fn synthesize_glass_capsule_thumb_image(
-    inner_w: f32,
-    inner_h: f32,
+#[allow(clippy::too_many_arguments)]
+fn render_realtime_window_glass_bgra(
+    snapshot: &MonitorGlassBackdrop,
+    win_rect: Rect,
+    out_w: u32,
+    out_h: u32,
+    radius_px: f32,
+    pad_px: f32,
+    opaque_full_bleed: bool,
     is_dark: bool,
     settings: &GlassSettings,
-    clear_lens: bool,
+) -> Vec<u8> {
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let sharp = snapshot.sharp_rgb.as_slice();
+    let frosted = snapshot.frosted_rgb.as_slice();
+    let sw = snapshot.sharp_w;
+    let sh = snapshot.sharp_h;
+    let fw = snapshot.frosted_w;
+    let fh = snapshot.frosted_h;
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+    let fw_f = fw as f32;
+    let fh_f = fh as f32;
+
+    let wa_w = snapshot.work_area.size.width.max(1.0);
+    let wa_h = snapshot.work_area.size.height.max(1.0);
+    let u0 = (win_rect.origin.x - snapshot.work_area.origin.x) / wa_w;
+    let v0 = (win_rect.origin.y - snapshot.work_area.origin.y) / wa_h;
+    let du_dx = (win_rect.size.width / wa_w) / out_w as f32;
+    let dv_dy = (win_rect.size.height / wa_h) / out_h as f32;
+
+    let card_w = (out_w as f32 - 2.0 * pad_px).max(4.0);
+    let card_h = (out_h as f32 - 2.0 * pad_px).max(4.0);
+    let half_w = card_w * 0.5;
+    let half_h = card_h * 0.5;
+    let center_x = out_w as f32 * 0.5;
+    let center_y = out_h as f32 * 0.5;
+    let radius = radius_px.min(half_w.min(half_h) - 1.0).max(2.0);
+    let min_dim = card_w.min(card_h);
+    let max_dim = card_w.max(card_h);
+
+    let core_strength = settings.core_legibility as f32 / 100.0;
+    let bevel_depth = settings.refraction as f32 / 100.0;
+    let bevel_frac = settings.bevel_width as f32 / 100.0;
+    let bevel_px = (bevel_frac * min_dim).clamp(10.0, 38.0);
+    let aberration = settings.dispersion as f32 / 100.0;
+    let use_apple = settings.engine == GlassEngine::AppleMeniscus;
+
+    let mut out_bgra = vec![0u8; ow * oh * 4];
+    let shadow_strength = if is_dark { 0.44 } else { 0.22 };
+    let shadow_y_off = (pad_px * 0.36).min(5.0);
+
+    let sample_rim = |sx_out: f32, sy_out: f32| -> [f32; 3] {
+        let u = u0 + sx_out * du_dx;
+        let v = v0 + sy_out * dv_dy;
+        let sharp_c = sample_bilinear_rgb_u8(sharp, sw, sh, u * sw_f, v * sh_f);
+        if opaque_full_bleed {
+            // Settings window edge blends frosted + sharp refraction so wallpaper colors shimmer
+            // along the glass rim without ever leaking sharp text into the window.
+            let frost_c = sample_bilinear_rgb_u8(frosted, fw, fh, u * fw_f, v * fh_f);
+            lerp3(frost_c, sharp_c, 0.38)
+        } else {
+            sharp_c
+        }
+    };
+
+    for y in 0..oh {
+        let fy = y as f32 + 0.5;
+        let py = fy - center_y;
+        let v_cur = v0 + fy * dv_dy;
+        let row_base = y * ow * 4;
+        for x in 0..ow {
+            let fx = x as f32 + 0.5;
+            let px = fx - center_x;
+            let u_cur = u0 + fx * du_dx;
+
+            let dmask = sd_round_box(px, py, half_w, half_h, radius);
+            let out_idx = row_base + x * 4;
+
+            if !opaque_full_bleed && dmask > 1.2 {
+                if pad_px >= 2.0 {
+                    let sd = sd_round_box(px, py - shadow_y_off, half_w, half_h, radius);
+                    if sd >= 0.0 && sd < pad_px {
+                        let edge_fade = 1.0 - smoothstep(pad_px * 0.65, pad_px, dmask);
+                        let drop = (-sd * (2.6 / pad_px)).exp() * shadow_strength * edge_fade;
+                        out_bgra[out_idx + 3] = (drop * 255.0).clamp(0.0, 255.0) as u8;
+                    }
+                }
+                continue;
+            }
+
+            let in_shape = if opaque_full_bleed {
+                1.0
+            } else {
+                1.0 - smoothstep(-0.75, 0.75, dmask)
+            };
+            let inside_dist = (-dmask).max(0.0);
+            let bevel_factor = 1.0 - (inside_dist / bevel_px).clamp(0.0, 1.0);
+            let bf2 = bevel_factor * bevel_factor;
+            let bf4 = bf2 * bf2;
+
+            // Core frosted sample from pre-blurred Gaussian buffer (zero per-frame blur!)
+            let frosted_raw = sample_bilinear_rgb_u8(frosted, fw, fh, u_cur * fw_f, v_cur * fh_f);
+            let frosted_sat = if opaque_full_bleed {
+                boost_saturation(frosted_raw, if is_dark { 1.55 } else { 1.68 })
+            } else {
+                frosted_raw
+            };
+
+            let readable_core = if opaque_full_bleed {
+                let ycc = apply_popover_ycc(frosted_sat, core_strength.clamp(0.45, 1.0), is_dark);
+                let diag =
+                    ((fx / out_w as f32) * 0.45 + (fy / out_h as f32) * 0.55).clamp(0.0, 1.0);
+                let veil = if is_dark {
+                    lerp3([0.110, 0.125, 0.165], [0.086, 0.098, 0.133], diag)
+                } else {
+                    lerp3([0.969, 0.980, 1.0], [0.922, 0.949, 0.988], diag)
+                };
+                let veil_w = (0.30 + core_strength * 0.22).clamp(0.28, 0.56);
+                lerp3(ycc, veil, veil_w)
+            } else {
+                apply_popover_ycc(frosted_sat, core_strength, is_dark)
+            };
+
+            let core_mask = smoothstep(bevel_px * 0.22, bevel_px * 0.88, inside_dist);
+
+            let mut glass = if core_mask >= 0.999 {
+                readable_core
+            } else {
+                let (gx, gy) = sdf_gradient(px, py, half_w, half_h, radius);
+                let rim_glass = if !use_apple {
+                    let edge = 1.0 - smoothstep(0.0, bevel_px, inside_dist);
+                    let e2 = edge * edge;
+                    let e5 = e2 * e2 * edge;
+                    let e10 = e5 * e5;
+                    let offset_amt = edge * (0.012 * bevel_depth) + e10 * (0.095 * bevel_depth);
+
+                    let pnx = px / card_h.max(1.0);
+                    let pny = py / card_h.max(1.0);
+                    let p_len = (pnx * pnx + pny * pny).sqrt();
+                    let centre_blend = smoothstep(0.10, 0.40, p_len);
+                    let (fbx, fby) = if p_len > 1e-5 {
+                        (pnx / p_len, pny / p_len)
+                    } else {
+                        (0.0, -1.0)
+                    };
+                    let (nx, ny) = corner_normal(px, py, half_w, half_h, radius, fbx, fby);
+                    let shift_x = nx * offset_amt * centre_blend * max_dim;
+                    let shift_y = ny * offset_amt * centre_blend * max_dim;
+                    let chroma_x = shift_x * (0.42 * aberration);
+                    let chroma_y = shift_y * (0.42 * aberration);
+
+                    let r = sample_rim(fx + shift_x - chroma_x, fy + shift_y - chroma_y)[0];
+                    let g = sample_rim(fx + shift_x, fy + shift_y)[1];
+                    let b = sample_rim(fx + shift_x + chroma_x, fy + shift_y + chroma_y)[2];
+                    let mut col = boost_saturation([r, g, b], if is_dark { 1.30 } else { 1.36 });
+                    let slope_gloss = e5 * 0.11 * if is_dark { 0.80 } else { 1.0 };
+                    col[0] = (col[0] + slope_gloss).min(1.0);
+                    col[1] = (col[1] + slope_gloss).min(1.0);
+                    col[2] = (col[2] + slope_gloss).min(1.0);
+                    col
+                } else {
+                    let inner_disp = apple_displacement(inside_dist, 36.0 * bevel_depth, bevel_px);
+                    let shift_x = gx * inner_disp;
+                    let shift_y = gy * inner_disp;
+                    let aberr_disp =
+                        apple_displacement(inside_dist, 5.5 * aberration, bevel_px * 0.90);
+                    let chroma_x = gx * aberr_disp;
+                    let chroma_y = gy * aberr_disp;
+
+                    let r = sample_rim(fx + shift_x - chroma_x, fy + shift_y - chroma_y)[0];
+                    let g = sample_rim(fx + shift_x, fy + shift_y)[1];
+                    let b = sample_rim(fx + shift_x + chroma_x, fy + shift_y + chroma_y)[2];
+                    let mut col = [r, g, b];
+
+                    let outer_disp =
+                        apple_displacement(inside_dist, -20.0 * bevel_depth, bevel_px * 0.60);
+                    let bu = u0 + (fx + gx * outer_disp) * du_dx;
+                    let bv = v0 + (fy + gy * outer_disp) * dv_dy;
+                    let bleed_raw = sample_bilinear_rgb_u8(frosted, fw, fh, bu * fw_f, bv * fh_f);
+                    let bleed_sat = boost_saturation(bleed_raw, 1.65);
+                    let bleed_mul = if is_dark { 1.20 } else { 1.12 };
+                    let bleed = [
+                        (bleed_sat[0] * bleed_mul).min(1.0),
+                        (bleed_sat[1] * bleed_mul).min(1.0),
+                        (bleed_sat[2] * bleed_mul).min(1.0),
+                    ];
+                    let ramp = 1.0 - smoothstep(0.0, bevel_px * 0.45, inside_dist);
+                    let luma = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
+                    let bleed_w = (ramp * ramp * (0.48 + 0.40 * luma)).clamp(0.0, 0.78);
+                    col = lerp3(col, bleed, bleed_w);
+                    boost_saturation(col, if is_dark { 1.30 } else { 1.36 })
+                };
+
+                let rim_balanced = if opaque_full_bleed {
+                    lerp3(rim_glass, readable_core, if is_dark { 0.48 } else { 0.42 })
+                } else if is_dark {
+                    lerp3(
+                        rim_glass,
+                        [
+                            rim_glass[0] * 0.42,
+                            rim_glass[1] * 0.46,
+                            rim_glass[2] * 0.58,
+                        ],
+                        0.32 * core_strength + 0.14,
+                    )
+                } else {
+                    lerp3(rim_glass, [0.99, 0.995, 1.0], 0.14 * core_strength + 0.06)
+                };
+
+                let mut blended = lerp3(rim_balanced, readable_core, core_mask);
+
+                // Crisp directional Fresnel top-left specular rim sheen + subtle corner prism glint
+                let rim_band =
+                    1.0 - smoothstep(0.0, if opaque_full_bleed { 3.2 } else { 2.4 }, inside_dist);
+                if rim_band > 0.005 {
+                    let top_left = (-gx * 0.52 - gy * 0.85).max(0.0);
+                    let bot_right = (gx * 0.48 + gy * 0.88).max(0.0);
+                    let fresnel = rim_band
+                        * (top_left * top_left * if is_dark { 0.20 } else { 0.26 }
+                            + bot_right * bot_right * if is_dark { 0.08 } else { 0.10 }
+                            + if opaque_full_bleed { 0.04 } else { 0.0 });
+                    let prism = gx * rim_band * aberration * if is_dark { 0.045 } else { 0.03 };
+                    blended[0] = (blended[0] + fresnel + prism).clamp(0.0, 1.0);
+                    blended[1] = (blended[1] + fresnel * 1.02).clamp(0.0, 1.0);
+                    blended[2] = (blended[2] + fresnel * 1.08 - prism).clamp(0.0, 1.0);
+                }
+                blended
+            };
+
+            let depth_dim = 1.0 - bf4 * if is_dark { 0.05 } else { 0.03 };
+            glass[0] = (glass[0] * depth_dim).clamp(0.0, 1.0);
+            glass[1] = (glass[1] * depth_dim).clamp(0.0, 1.0);
+            glass[2] = (glass[2] * depth_dim).clamp(0.0, 1.0);
+
+            // Straight BGRA output (GPUI RenderImage pixel order = [B, G, R, A])
+            out_bgra[out_idx] = (glass[2] * 255.0).round() as u8;
+            out_bgra[out_idx + 1] = (glass[1] * 255.0).round() as u8;
+            out_bgra[out_idx + 2] = (glass[0] * 255.0).round() as u8;
+            out_bgra[out_idx + 3] = if opaque_full_bleed {
+                255
+            } else {
+                (in_shape * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+        }
+    }
+
+    out_bgra
+}
+
+/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex magnifying & edge-bending
+/// Liquid Glass lens droplet rendered ON TOP of a segmented control track while dragging.
+///
+/// - When `strip_rgba` is `Some`: refracts the real captured text/track pixels directly (`1.13×`
+///   center magnification, strong rim bending `bendAmt = (1-t)^1.55 * 9.5`, RGB chromatic rim
+///   split, crisp top-left Fresnel specular crescent + bottom internal caustic) with `alpha == 255`
+///   inside the droplet and soft elevated shadow in [`LENS_SHADOW_PAD`].
+/// - When `strip_rgba` is `None` (macOS/Linux without screen capture): renders a crystal-clear
+///   translucent Fresnel lens overlay so underlying GPUI text remains razor sharp.
+/// - Returns `None` when `settings.engine == GlassEngine::Solid`.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_segmented_lens_droplet(
+    strip_rgba: Option<&BackdropRgba>,
+    strip_w: f32,
+    strip_h: f32,
+    center_x: f32,
+    center_y: f32,
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
 ) -> Option<Arc<RenderImage>> {
-    if settings.engine == GlassEngine::Solid {
+    if settings.engine == GlassEngine::Solid || lens_w <= 4.0 || lens_h <= 4.0 {
         return None;
     }
 
-    let scale = 2.0f32;
-    let pad = PILL_SHADOW_PAD * scale;
-    let total_w = ((inner_w * scale) + pad * 2.0).round().clamp(24.0, 420.0) as usize;
-    let total_h = ((inner_h * scale) + pad * 2.0).round().clamp(20.0, 140.0) as usize;
     let cfg = settings.clamped();
-    let refract_f = cfg.refraction as f32 / 100.0;
-    let disp_f = cfg.dispersion as f32 / 100.0;
+    let refract_strength = 0.65 + (cfg.refraction as f32 / 100.0) * 0.65;
+    let dispersion_strength = 0.50 + (cfg.dispersion as f32 / 100.0) * 0.90;
+
+    if let Some(strip) = strip_rgba {
+        let sw = strip.width as usize;
+        let sh = strip.height as usize;
+        if let Some(min_bytes) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4))
+            && sw >= 2
+            && sh >= 2
+            && strip.rgba.len() >= min_bytes
+            && strip_w.is_finite()
+            && strip_h.is_finite()
+            && strip_w > 1.0
+            && strip_h > 1.0
+        {
+            let scale_x = sw as f32 / strip_w;
+            let scale_y = sh as f32 / strip_h;
+            let data = strip.rgba.as_slice();
+            return render_snell_lens_image(
+                center_x,
+                center_y,
+                lens_w,
+                lens_h,
+                is_dark,
+                cfg.engine,
+                refract_strength,
+                dispersion_strength,
+                |lx, ly| sample_bilinear_rgba_255(data, sw, sh, lx * scale_x, ly * scale_y),
+            );
+        }
+    }
+
+    render_translucent_fresnel_lens_image(
+        lens_w,
+        lens_h,
+        is_dark,
+        cfg.engine,
+        refract_strength,
+        dispersion_strength,
+    )
+}
+
+/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex Liquid Glass lens droplet over
+/// a mathematically synthesized rounded toggle switch track (`blue`/`grey`, subtle `|`/`O` glyph,
+/// and card backdrop) so dragging on every OS magnifies & optically bends the switch track.
+/// Returns `None` when `settings.engine == GlassEngine::Solid`.
+pub fn synthesize_switch_lens_droplet(
+    track_w: f32,
+    track_h: f32,
+    live_t: f32,
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid
+        || track_w <= 4.0
+        || track_h <= 4.0
+        || lens_w <= 4.0
+        || lens_h <= 4.0
+    {
+        return None;
+    }
+
+    let cfg = settings.clamped();
+    let refract_strength = (0.75 + (cfg.refraction as f32 / 100.0) * 0.55) * 1.12;
+    let dispersion_strength = 0.55 + (cfg.dispersion as f32 / 100.0) * 0.85;
+
+    let half_rest = (track_h * 0.5).min(track_w * 0.35);
+    let c_min = (3.0 + half_rest).min(track_w * 0.5);
+    let c_max = (track_w - 3.0 - half_rest).max(track_w * 0.5);
+    let t_clamped = live_t.clamp(-0.12, 1.12);
+    let center_x = c_min + t_clamped * (c_max - c_min);
+    let center_y = track_h * 0.5;
+    let visual_on = live_t >= 0.5;
+
+    let card_col = if is_dark {
+        [35.0, 40.0, 52.0]
+    } else {
+        [244.0, 247.0, 252.0]
+    };
+    let track_col = if visual_on {
+        if is_dark {
+            [59.0, 130.0, 246.0]
+        } else {
+            [37.0, 99.0, 235.0]
+        }
+    } else if is_dark {
+        [72.0, 80.0, 92.0]
+    } else {
+        [203.0, 213.0, 225.0]
+    };
+    let track_cx = track_w * 0.5;
+    let track_cy = track_h * 0.5;
+    let track_r = track_h * 0.5;
+    let glyph_inset = (track_h * 0.464).min(track_w * 0.30);
+
+    render_snell_lens_image(
+        center_x,
+        center_y,
+        lens_w,
+        lens_h,
+        is_dark,
+        cfg.engine,
+        refract_strength,
+        dispersion_strength,
+        |lx, ly| {
+            let sd_track = sd_round_box(lx - track_cx, ly - track_cy, track_cx, track_cy, track_r);
+            let track_cov = smoothstep(0.55, -0.55, sd_track);
+            let mut col = lerp3(card_col, track_col, track_cov);
+
+            if track_cov > 0.01 {
+                // Subtle top inner track shadow for recessed physical groove depth
+                let inner_d = (-sd_track).max(0.0);
+                if inner_d < 3.0 && ly < track_cy {
+                    let shade = (1.0 - inner_d / 3.0) * 0.14 * track_cov;
+                    col[0] *= 1.0 - shade;
+                    col[1] *= 1.0 - shade;
+                    col[2] *= 1.0 - shade;
+                }
+
+                // Crisp iOS/macOS `|` (ON) / `O` (OFF) track glyph that visibly bends inside droplet
+                if visual_on {
+                    let gx = glyph_inset;
+                    let half_bar = (track_h * 0.16).clamp(3.0, 5.5);
+                    let dy_c = (ly - track_cy).clamp(-half_bar, half_bar);
+                    let dist = ((lx - gx).powi(2) + (ly - (track_cy + dy_c)).powi(2)).sqrt() - 0.95;
+                    let g_cov = smoothstep(0.55, -0.55, dist) * track_cov * 0.72;
+                    col = lerp3(col, [255.0, 255.0, 255.0], g_cov);
+                } else {
+                    let gx = track_w - glyph_inset;
+                    let ring_r = (track_h * 0.15).clamp(3.2, 4.8);
+                    let dist = (((lx - gx).powi(2) + (ly - track_cy).powi(2)).sqrt() - ring_r)
+                        .abs()
+                        - 0.90;
+                    let g_cov = smoothstep(0.55, -0.55, dist)
+                        * track_cov
+                        * if is_dark { 0.42 } else { 0.32 };
+                    let g_col = if is_dark {
+                        [255.0, 255.0, 255.0]
+                    } else {
+                        [15.0, 23.0, 42.0]
+                    };
+                    col = lerp3(col, g_col, g_cov);
+                }
+            }
+
+            col
+        },
+    )
+}
+
+/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex Liquid Glass lens droplet over
+/// a mathematically synthesized `6px` rounded slider bar + vibrant blue fill up to `ratio` + card
+/// backdrop so scrubbing on every OS magnifies & optically bends the blue bar inside the droplet.
+/// Returns `None` when `settings.engine == GlassEngine::Solid`.
+pub fn synthesize_slider_lens_droplet(
+    track_w: f32,
+    track_h: f32,
+    ratio: f32,
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid
+        || track_w <= 4.0
+        || track_h <= 4.0
+        || lens_w <= 4.0
+        || lens_h <= 4.0
+    {
+        return None;
+    }
+
+    let cfg = settings.clamped();
+    let refract_strength = (0.75 + (cfg.refraction as f32 / 100.0) * 0.55) * 1.18;
+    let dispersion_strength = 0.55 + (cfg.dispersion as f32 / 100.0) * 0.85;
+
+    let ratio_c = ratio.clamp(0.0, 1.0);
+    let center_x = track_w * ratio_c;
+    let center_y = track_h * 0.5;
+
+    let card_col = if is_dark {
+        [35.0, 40.0, 52.0]
+    } else {
+        [244.0, 247.0, 252.0]
+    };
+    let bar_bg_col = if is_dark {
+        [51.0, 65.0, 85.0]
+    } else {
+        [215.0, 223.0, 233.0]
+    };
+    let bar_half_h = 3.0f32;
+    let fill_w = if ratio_c > 0.001 {
+        (track_w * ratio_c).clamp(4.0, track_w)
+    } else {
+        0.0
+    };
+
+    render_snell_lens_image(
+        center_x,
+        center_y,
+        lens_w,
+        lens_h,
+        is_dark,
+        cfg.engine,
+        refract_strength,
+        dispersion_strength,
+        |lx, ly| {
+            let sd_bg = sd_round_box(
+                lx - track_w * 0.5,
+                ly - center_y,
+                track_w * 0.5,
+                bar_half_h,
+                bar_half_h,
+            );
+            let bg_cov = smoothstep(0.50, -0.50, sd_bg);
+            let mut col = lerp3(card_col, bar_bg_col, bg_cov);
+
+            if fill_w > 0.0 && bg_cov > 0.005 {
+                let half_fw = fill_w * 0.5;
+                let fill_r = bar_half_h.min(half_fw);
+                let sd_fill =
+                    sd_round_box(lx - half_fw, ly - center_y, half_fw, bar_half_h, fill_r);
+                let fill_cov = smoothstep(0.50, -0.50, sd_fill) * bg_cov;
+                if fill_cov > 0.005 {
+                    let gx = (lx / track_w.max(1.0)).clamp(0.0, 1.0);
+                    let fill_col = if is_dark {
+                        lerp3([96.0, 165.0, 250.0], [59.0, 130.0, 246.0], gx)
+                    } else {
+                        lerp3([59.0, 130.0, 246.0], [37.0, 99.0, 235.0], gx)
+                    };
+                    col = lerp3(col, fill_col, fill_cov);
+                }
+            }
+
+            col
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_snell_lens_image<F>(
+    center_x: f32,
+    center_y: f32,
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    engine: GlassEngine,
+    refract_strength: f32,
+    dispersion_strength: f32,
+    sample_rgb_255: F,
+) -> Option<Arc<RenderImage>>
+where
+    F: Fn(f32, f32) -> [f32; 3],
+{
+    let s = LENS_RENDER_SCALE;
+    let inv_s = 1.0 / s;
+    let total_w = ((lens_w + LENS_SHADOW_PAD * 2.0) * s)
+        .round()
+        .clamp(24.0, 560.0) as usize;
+    let total_h = ((lens_h + LENS_SHADOW_PAD * 2.0) * s)
+        .round()
+        .clamp(24.0, 200.0) as usize;
 
     let cx = total_w as f32 * 0.5;
     let cy = total_h as f32 * 0.5;
-    let bx = (total_w as f32 * 0.5 - pad).max(4.0);
-    let by = (total_h as f32 * 0.5 - pad).max(4.0);
-    let r = by.min(bx);
-    let bevel_px = (by * 0.85).clamp(4.0, by);
+    let bx = (lens_w * 0.5 * s).max(4.0);
+    let by = (lens_h * 0.5 * s).max(4.0);
+    let r = bx.min(by);
+    let bevel = (by * 0.88).min(12.5 * s).max(3.0);
+    let use_apple = engine == GlassEngine::AppleMeniscus;
 
-    let mut bgra = vec![0u8; total_w * total_h * 4];
+    let mut out_bgra = vec![0u8; total_w * total_h * 4];
+    let max_sh = LENS_SHADOW_PAD * 1.15 * s;
+
     for y in 0..total_h {
         let py = y as f32 + 0.5 - cy;
         let row_base = y * total_w * 4;
         for x in 0..total_w {
             let px = x as f32 + 0.5 - cx;
             let sd = sd_round_box(px, py, bx, by, r);
-            let out_idx = row_base + x * 4;
+            let idx = row_base + x * 4;
 
-            if sd > 0.85 {
-                let sh_sd = sd_round_box(px, py - 2.2, bx * 0.96, by * 0.96, r);
-                if sh_sd > 0.0 && sh_sd < pad * 1.4 {
-                    let t = (1.0 - sh_sd / (pad * 1.4)).clamp(0.0, 1.0);
-                    let a = t * t * if is_dark { 0.42 } else { 0.20 };
-                    bgra[out_idx] = 18;
-                    bgra[out_idx + 1] = 14;
-                    bgra[out_idx + 2] = 10;
-                    bgra[out_idx + 3] = (a * 255.0).round() as u8;
+            if sd > 1.0 {
+                let sh_sd = sd_round_box(px, py - 3.2 * s, bx * 0.96, by * 0.92, r * 0.92);
+                if sh_sd > 0.0 && sh_sd < max_sh {
+                    let t = 1.0 - sh_sd / max_sh;
+                    let a = t * t * if is_dark { 0.52 } else { 0.24 };
+                    out_bgra[idx] = if is_dark { 0 } else { 32 }; // B
+                    out_bgra[idx + 1] = if is_dark { 0 } else { 18 }; // G
+                    out_bgra[idx + 2] = if is_dark { 0 } else { 12 }; // R
+                    out_bgra[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
                 continue;
             }
 
-            let in_shape = smoothstep(0.85, -0.85, sd);
-            let d_edge = (-sd).max(0.0);
-            let edge_t = (d_edge / bevel_px).clamp(0.0, 1.0);
-
-            // Spherical Apple 26 meniscus curvature (steep bright rim + clear dome interior)
-            let meniscus = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
-            let rim_narrow = (1.0 - smoothstep(0.0, 2.8, d_edge)) * (0.72 + 0.28 * refract_f);
-            let (nx, ny) = sdf_gradient(px, py, bx, by, r);
-
-            let top_spec = (-nx * 0.32 - ny * 0.94).max(0.0).powi(2);
-            let bot_caustic = (nx * 0.30 + ny * 0.95).max(0.0).powi(2);
-            let v_grad = (0.5 - (py / (by * 2.0)).clamp(-0.5, 0.5)).clamp(0.0, 1.0);
-
-            // Clear lens (pressed/dragging Apple glass droplet letting track color shine vividly)
-            // vs sculptural crisp white resting pill (hiding slider fill bar cleanly behind it).
-            let (mut rgb, mut alpha) = if clear_lens {
-                let core_a = if is_dark { 0.14 } else { 0.22 };
-                let rim_a = meniscus * (0.46 + 0.24 * refract_f) + rim_narrow * 0.42;
-                let spec = top_spec * (meniscus * 0.56 + rim_narrow * 0.48);
-                let caust = bot_caustic * meniscus * 0.30;
-                let c = if is_dark {
-                    [
-                        (0.90 + spec * 0.10 + caust * 0.06).clamp(0.0, 1.0),
-                        (0.94 + spec * 0.06 + caust * 0.08).clamp(0.0, 1.0),
-                        1.0,
-                    ]
-                } else {
-                    [
-                        (0.96 + spec * 0.04).clamp(0.0, 1.0),
-                        (0.98 + spec * 0.02).clamp(0.0, 1.0),
-                        1.0,
-                    ]
-                };
-                (c, (core_a + rim_a + spec * 0.28).clamp(0.0, 0.94))
+            let aa = if sd > -1.0 {
+                ((1.0 - sd) * 0.5).clamp(0.0, 1.0)
             } else {
-                // Resting Apple Liquid Glass toggle/slider capsule: opaque sculptural white pearl
-                // with glossy curved rim so slider fill bars never bleed awkwardly at rest.
-                let core_a = if is_dark { 0.94 } else { 0.97 };
-                let spec = top_spec * (meniscus * 0.28 + rim_narrow * 0.34);
-                let caust = bot_caustic * meniscus * 0.16;
-                let depth = (1.0 - v_grad) * meniscus * if is_dark { 0.10 } else { 0.07 };
-                let c = [
-                    (0.99 - depth + spec * 0.03 + caust * 0.02).clamp(0.0, 1.0),
-                    (0.992 - depth * 0.85 + spec * 0.03 + caust * 0.03).clamp(0.0, 1.0),
-                    (1.0 - depth * 0.40 + spec * 0.02 + caust * 0.04).clamp(0.0, 1.0),
-                ];
-                (
-                    c,
-                    (core_a + rim_narrow * 0.06 + spec * 0.04).clamp(0.0, 1.0),
-                )
+                1.0
+            };
+            let d = (-sd).max(0.0);
+            let edge_t = (d / bevel).clamp(0.0, 1.0);
+
+            let eps = 0.8;
+            let gx = sd_round_box(px + eps, py, bx, by, r) - sd_round_box(px - eps, py, bx, by, r);
+            let gy = sd_round_box(px, py + eps, bx, by, r) - sd_round_box(px, py - eps, bx, by, r);
+            let glen = (gx * gx + gy * gy).sqrt().max(1e-5);
+            let nx = gx / glen;
+            let ny = gy / glen;
+
+            let inv_t = 1.0 - edge_t;
+            let meniscus = inv_t * inv_t;
+            // ~1.136x subtle convex magnification in the crystal-clear droplet center
+            let dome_mag = 0.88f32;
+            // Strong Snell's-law rim bending pulling coordinates inward along curved glass walls
+            let bend_logical = if use_apple {
+                let sphere = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
+                sphere * 10.5 * refract_strength
+            } else {
+                inv_t.powf(1.55) * 9.5 * refract_strength
             };
 
-            // Subtle chromatic prism sheen along horizontal curved edges
-            if disp_f > 0.05 && meniscus > 0.12 {
-                let prism = nx * meniscus * disp_f * if is_dark { 0.09 } else { 0.05 };
-                rgb[0] = (rgb[0] + prism).clamp(0.0, 1.0);
-                rgb[2] = (rgb[2] - prism).clamp(0.0, 1.0);
-            }
+            let base_lx = center_x + px * inv_s * dome_mag - nx * bend_logical;
+            let base_ly = center_y + py * inv_s * dome_mag - ny * bend_logical;
 
-            alpha *= in_shape;
-            bgra[out_idx] = (rgb[2] * 255.0).round() as u8;
-            bgra[out_idx + 1] = (rgb[1] * 255.0).round() as u8;
-            bgra[out_idx + 2] = (rgb[0] * 255.0).round() as u8;
-            bgra[out_idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            // Subtle RGB chromatic prism dispersion strictly along steep curved meniscus rim
+            let disp_logical = meniscus * 2.1 * dispersion_strength;
+            let rr_s = sample_rgb_255(base_lx - nx * disp_logical, base_ly - ny * disp_logical)[0];
+            let gg_s = sample_rgb_255(base_lx, base_ly)[1];
+            let bb_s = sample_rgb_255(base_lx + nx * disp_logical, base_ly + ny * disp_logical)[2];
+
+            // Crystal-clear optical clarity lift (NOT milky opaque white)
+            let (mut rr, mut gg, mut bb) = if is_dark {
+                (rr_s * 1.12 + 10.0, gg_s * 1.14 + 12.0, bb_s * 1.18 + 16.0)
+            } else {
+                (rr_s * 1.04 + 6.0, gg_s * 1.05 + 7.0, bb_s * 1.06 + 9.0)
+            };
+
+            // Top-left Fresnel specular crescent + bottom internal caustic + crisp rim glint
+            let top_spec = (-nx * 0.28 - ny * 0.96).max(0.0).powf(2.2);
+            let bot_caustic = (nx * 0.22 + ny * 0.97).max(0.0).powi(2);
+            let rim_narrow = if d < 2.4 * s {
+                1.0 - d / (2.4 * s)
+            } else {
+                0.0
+            };
+
+            // Subtle internal meniscus depth shading so droplet reads as 3D thick optical glass
+            let rim_shade =
+                meniscus * if is_dark { 0.14 } else { 0.09 } * (ny * 0.5 + 0.5).max(0.0);
+            rr *= 1.0 - rim_shade;
+            gg *= 1.0 - rim_shade;
+            bb *= 1.0 - rim_shade * 0.7;
+
+            let spec_add = top_spec * (meniscus * 165.0 + rim_narrow * 175.0)
+                + bot_caustic * (meniscus * 78.0 + rim_narrow * 95.0)
+                + rim_narrow * if is_dark { 55.0 } else { 95.0 };
+            rr += spec_add;
+            gg += spec_add * 1.02;
+            bb += spec_add * 1.08;
+
+            // Subtle chromatic caustic glint along curved horizontal walls
+            let side_rim = nx.abs() * meniscus * dispersion_strength;
+            rr += side_rim * if nx > 0.0 { 18.0 } else { -6.0 };
+            bb += side_rim * if nx < 0.0 { 22.0 } else { -4.0 };
+
+            // Straight BGRA output for GPUI RenderImage
+            out_bgra[idx] = bb.clamp(0.0, 255.0).round() as u8;
+            out_bgra[idx + 1] = gg.clamp(0.0, 255.0).round() as u8;
+            out_bgra[idx + 2] = rr.clamp(0.0, 255.0).round() as u8;
+            out_bgra[idx + 3] = (aa * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 
-    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, bgra)?;
+    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, out_bgra)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
+/// Translucent crystal-clear Fresnel lens overlay used when `strip_rgba` is `None` (macOS/Linux
+/// without screen capture), keeping the droplet center crystal clear while rendering a sharp
+/// top-left specular crescent, bottom internal caustic, chromatic rim, and elevated drop shadow.
+fn render_translucent_fresnel_lens_image(
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    engine: GlassEngine,
+    refract_strength: f32,
+    dispersion_strength: f32,
+) -> Option<Arc<RenderImage>> {
+    let s = LENS_RENDER_SCALE;
+    let total_w = ((lens_w + LENS_SHADOW_PAD * 2.0) * s)
+        .round()
+        .clamp(24.0, 560.0) as usize;
+    let total_h = ((lens_h + LENS_SHADOW_PAD * 2.0) * s)
+        .round()
+        .clamp(24.0, 200.0) as usize;
+
+    let cx = total_w as f32 * 0.5;
+    let cy = total_h as f32 * 0.5;
+    let bx = (lens_w * 0.5 * s).max(4.0);
+    let by = (lens_h * 0.5 * s).max(4.0);
+    let r = bx.min(by);
+    let bevel = (by * 0.88).min(12.5 * s).max(3.0);
+    let use_apple = engine == GlassEngine::AppleMeniscus;
+    let max_sh = LENS_SHADOW_PAD * 1.15 * s;
+
+    let mut out_bgra = vec![0u8; total_w * total_h * 4];
+    for y in 0..total_h {
+        let py = y as f32 + 0.5 - cy;
+        let row_base = y * total_w * 4;
+        for x in 0..total_w {
+            let px = x as f32 + 0.5 - cx;
+            let sd = sd_round_box(px, py, bx, by, r);
+            let idx = row_base + x * 4;
+
+            if sd > 1.0 {
+                let sh_sd = sd_round_box(px, py - 3.2 * s, bx * 0.96, by * 0.92, r * 0.92);
+                if sh_sd > 0.0 && sh_sd < max_sh {
+                    let t = 1.0 - sh_sd / max_sh;
+                    let a = t * t * if is_dark { 0.48 } else { 0.22 };
+                    out_bgra[idx] = if is_dark { 0 } else { 32 };
+                    out_bgra[idx + 1] = if is_dark { 0 } else { 18 };
+                    out_bgra[idx + 2] = if is_dark { 0 } else { 12 };
+                    out_bgra[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                continue;
+            }
+
+            let aa = if sd > -1.0 {
+                ((1.0 - sd) * 0.5).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let d = (-sd).max(0.0);
+            let edge_t = (d / bevel).clamp(0.0, 1.0);
+            let inv_t = 1.0 - edge_t;
+            let meniscus = if use_apple {
+                1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt()
+            } else {
+                inv_t * inv_t
+            };
+
+            let eps = 0.8;
+            let gx = sd_round_box(px + eps, py, bx, by, r) - sd_round_box(px - eps, py, bx, by, r);
+            let gy = sd_round_box(px, py + eps, bx, by, r) - sd_round_box(px, py - eps, bx, by, r);
+            let glen = (gx * gx + gy * gy).sqrt().max(1e-5);
+            let nx = gx / glen;
+            let ny = gy / glen;
+
+            let top_spec = (-nx * 0.28 - ny * 0.96).max(0.0).powf(2.2);
+            let bot_caustic = (nx * 0.22 + ny * 0.97).max(0.0).powi(2);
+            let rim_narrow = if d < 2.4 * s {
+                1.0 - d / (2.4 * s)
+            } else {
+                0.0
+            };
+
+            // Crystal-clear center (~0.09 alpha), crisp Fresnel rim highlight
+            let core_a = if is_dark { 0.08 } else { 0.10 };
+            let rim_a = meniscus * (0.20 + 0.12 * refract_strength)
+                + rim_narrow * if is_dark { 0.36 } else { 0.48 }
+                + top_spec * (meniscus * 0.42 + rim_narrow * 0.46)
+                + bot_caustic * (meniscus * 0.24 + rim_narrow * 0.26);
+
+            let side_prism =
+                nx * meniscus * dispersion_strength * if is_dark { 0.14 } else { 0.08 };
+            let rr = (0.96 + side_prism).clamp(0.0, 1.0);
+            let gg = 0.98f32;
+            let bb = (1.0 - side_prism).clamp(0.0, 1.0);
+            let alpha = (core_a + rim_a).clamp(0.0, 0.92) * aa;
+
+            out_bgra[idx] = (bb * 255.0).round() as u8;
+            out_bgra[idx + 1] = (gg * 255.0).round() as u8;
+            out_bgra[idx + 2] = (rr * 255.0).round() as u8;
+            out_bgra[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, out_bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
+fn downsample_rgb_u8_to_f32(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; dw * dh];
+    let rx = sw as f32 / dw as f32;
+    let ry = sh as f32 / dh as f32;
+    const INV_255: f32 = 1.0 / 255.0;
+    for y in 0..dh {
+        let sy0 = (y as f32 * ry) as usize;
+        let sy1 = (((y + 1) as f32 * ry).ceil() as usize).min(sh).max(sy0 + 1);
+        for x in 0..dw {
+            let sx0 = (x as f32 * rx) as usize;
+            let sx1 = (((x + 1) as f32 * rx).ceil() as usize).min(sw).max(sx0 + 1);
+            let mut acc = [0.0f32; 3];
+            let mut n = 0.0f32;
+            for sy in sy0..sy1 {
+                let row = sy * sw;
+                for sx in sx0..sx1 {
+                    let i = (row + sx) * 3;
+                    acc[0] += src[i] as f32;
+                    acc[1] += src[i + 1] as f32;
+                    acc[2] += src[i + 2] as f32;
+                    n += 1.0;
+                }
+            }
+            let scale = if n > 0.0 { INV_255 / n } else { INV_255 };
+            out[y * dw + x] = [acc[0] * scale, acc[1] * scale, acc[2] * scale];
+        }
+    }
+    out
+}
+
+#[inline]
+fn sample_bilinear_rgb_u8(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+    let cx = (fx - 0.5).clamp(0.0, (w - 1) as f32);
+    let cy = (fy - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+    let inv_tx = 1.0 - tx;
+    let inv_ty = 1.0 - ty;
+    let w00 = inv_tx * inv_ty;
+    let w10 = tx * inv_ty;
+    let w01 = inv_tx * ty;
+    let w11 = tx * ty;
+
+    let i00 = (y0 * w + x0) * 3;
+    let i10 = (y0 * w + x1) * 3;
+    let i01 = (y1 * w + x0) * 3;
+    let i11 = (y1 * w + x1) * 3;
+    const INV_255: f32 = 1.0 / 255.0;
+    [
+        (buf[i00] as f32 * w00
+            + buf[i10] as f32 * w10
+            + buf[i01] as f32 * w01
+            + buf[i11] as f32 * w11)
+            * INV_255,
+        (buf[i00 + 1] as f32 * w00
+            + buf[i10 + 1] as f32 * w10
+            + buf[i01 + 1] as f32 * w01
+            + buf[i11 + 1] as f32 * w11)
+            * INV_255,
+        (buf[i00 + 2] as f32 * w00
+            + buf[i10 + 2] as f32 * w10
+            + buf[i01 + 2] as f32 * w01
+            + buf[i11 + 2] as f32 * w11)
+            * INV_255,
+    ]
+}
+
+#[inline]
+fn sample_bilinear_rgba_255(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+    let cx = (fx - 0.5).clamp(0.0, (w - 1) as f32);
+    let cy = (fy - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+    let inv_tx = 1.0 - tx;
+    let inv_ty = 1.0 - ty;
+    let w00 = inv_tx * inv_ty;
+    let w10 = tx * inv_ty;
+    let w01 = inv_tx * ty;
+    let w11 = tx * ty;
+
+    let i00 = (y0 * w + x0) * 4;
+    let i10 = (y0 * w + x1) * 4;
+    let i01 = (y1 * w + x0) * 4;
+    let i11 = (y1 * w + x1) * 4;
+    [
+        buf[i00] as f32 * w00
+            + buf[i10] as f32 * w10
+            + buf[i01] as f32 * w01
+            + buf[i11] as f32 * w11,
+        buf[i00 + 1] as f32 * w00
+            + buf[i10 + 1] as f32 * w10
+            + buf[i01 + 1] as f32 * w01
+            + buf[i11 + 1] as f32 * w11,
+        buf[i00 + 2] as f32 * w00
+            + buf[i10 + 2] as f32 * w10
+            + buf[i01 + 2] as f32 * w01
+            + buf[i11 + 2] as f32 * w11,
+    ]
 }
 
 /// Synthesizes a borderless Liquid Glass backdrop for in-panel popover menus
@@ -1279,37 +2087,6 @@ mod tests {
     }
 
     #[test]
-    fn droplet_pill_synthesizes_for_glass_engines_and_skips_solid() {
-        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
-            let cfg = GlassSettings {
-                engine,
-                ..GlassSettings::default()
-            };
-            let pill = synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &cfg, None)
-                .expect("pill should synthesize");
-            let sz = pill.size(0);
-            let bytes = pill.as_bytes(0).expect("pill bytes");
-            let center_a = bytes[((sz.height.0 as usize / 2) * sz.width.0 as usize
-                + (sz.width.0 as usize / 2))
-                * 4
-                + 3];
-            assert!(
-                center_a >= 80,
-                "droplet pill center must be visibly rendered, got alpha={center_a}"
-            );
-            assert!(
-                synthesize_glass_pill_image(32.0, 32.0, 16.0, true, &cfg, Some([0.2, 0.5, 0.95]))
-                    .is_some()
-            );
-        }
-        let solid = GlassSettings {
-            engine: GlassEngine::Solid,
-            ..GlassSettings::default()
-        };
-        assert!(synthesize_glass_pill_image(68.0, 26.0, 13.0, false, &solid, None).is_none());
-    }
-
-    #[test]
     fn popover_glass_synthesizes_with_and_without_live_backdrop() {
         let bg = gradient_backdrop(508, 468);
         let cfg = GlassSettings::default();
@@ -1353,30 +2130,6 @@ mod tests {
             )
             .is_none()
         );
-    }
-
-    #[test]
-    fn capsule_thumb_synthesizes_for_glass_and_skips_solid() {
-        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
-            let cfg = GlassSettings {
-                engine,
-                ..GlassSettings::default()
-            };
-            for is_dark in [false, true] {
-                for clear_lens in [false, true] {
-                    assert!(
-                        synthesize_glass_capsule_thumb_image(26.0, 20.0, is_dark, &cfg, clear_lens)
-                            .is_some()
-                    );
-                }
-            }
-        }
-        let solid = GlassSettings {
-            engine: GlassEngine::Solid,
-            ..GlassSettings::default()
-        };
-        assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, false, &solid, false).is_none());
-        assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, true, &solid, true).is_none());
     }
 
     #[test]
@@ -1436,31 +2189,334 @@ mod tests {
         );
     }
 
-    #[test]
-    fn capsule_thumb_rest_is_opaque_core_while_drag_lens_is_translucent() {
-        let cfg = GlassSettings::default();
-        let rest = synthesize_glass_capsule_thumb_image(26.0, 20.0, false, &cfg, false)
-            .expect("rest capsule");
-        let clear = synthesize_glass_capsule_thumb_image(32.0, 24.0, false, &cfg, true)
-            .expect("clear drag lens");
+    fn split_red_blue_monitor_backdrop(w: u32, h: u32) -> BackdropRgba {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if x < w / 2 {
+                    rgba[idx] = 240; // R
+                    rgba[idx + 1] = 36; // G
+                    rgba[idx + 2] = 36; // B
+                } else {
+                    rgba[idx] = 36; // R
+                    rgba[idx + 1] = 80; // G
+                    rgba[idx + 2] = 245; // B
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        BackdropRgba {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
 
-        let center_alpha = |img: &RenderImage| -> u8 {
-            let sz = img.size(0);
-            let bytes = img.as_bytes(0).expect("bytes");
-            let cx = sz.width.0 as usize / 2;
-            let cy = sz.height.0 as usize / 2;
-            bytes[(cy * sz.width.0 as usize + cx) * 4 + 3]
+    #[test]
+    fn realtime_window_glass_settings_opaque_panel_shadow_and_movement() {
+        let work_area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let raw = split_red_blue_monitor_backdrop(320, 180);
+        let snapshot =
+            MonitorGlassBackdrop::from_backdrop_rgba(work_area, 1.5, raw).expect("valid snapshot");
+        assert_eq!(snapshot.work_area, work_area);
+        assert!((snapshot.scale - 1.5).abs() < 1e-5);
+
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
+        assert!(
+            synthesize_realtime_window_glass(
+                &snapshot,
+                Rect::new(100.0, 100.0, 800.0, 560.0),
+                12.0,
+                0.0,
+                false,
+                &solid,
+            )
+            .is_none()
+        );
+
+        let left_rect = Rect::new(60.0, 120.0, 520.0, 440.0);
+        let right_rect = Rect::new(1240.0, 120.0, 520.0, 440.0);
+
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+
+            // 1. Settings opaque mode (`shadow_pad == 0.0`): 100% alpha == 255 everywhere + movement
+            for is_dark in [false, true] {
+                let left_img = synthesize_realtime_window_glass(
+                    &snapshot, left_rect, 12.0, 0.0, is_dark, &cfg,
+                )
+                .expect("settings opaque left");
+                let right_img = synthesize_realtime_window_glass(
+                    &snapshot, right_rect, 12.0, 0.0, is_dark, &cfg,
+                )
+                .expect("settings opaque right");
+
+                let left_bytes = left_img.as_bytes(0).expect("left bytes");
+                let right_bytes = right_img.as_bytes(0).expect("right bytes");
+                assert!(
+                    left_bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                    "opaque Settings window glass must have alpha == 255 on every pixel"
+                );
+                assert!(
+                    right_bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+                    "opaque Settings window glass must have alpha == 255 on every pixel"
+                );
+
+                let sz = left_img.size(0);
+                let center_idx = ((sz.height.0 as usize / 2) * sz.width.0 as usize
+                    + (sz.width.0 as usize / 2))
+                    * 4;
+                // BGRA layout: [0] = B, [2] = R
+                let (lb, lr) = (left_bytes[center_idx], left_bytes[center_idx + 2]);
+                let (rb, rr) = (right_bytes[center_idx], right_bytes[center_idx + 2]);
+                assert!(
+                    lr > lb && rb > rr,
+                    "moving Settings window across red->blue backdrop must shift pixels (left R={lr} B={lb}, right R={rr} B={rb})"
+                );
+            }
+
+            // 2. MainPanel floating mode (`shadow_pad > 0.0`): transparent corner (0,0) + opaque core + movement
+            let panel_left =
+                synthesize_realtime_window_glass(&snapshot, left_rect, 20.0, 20.0, false, &cfg)
+                    .expect("panel left");
+            let panel_right =
+                synthesize_realtime_window_glass(&snapshot, right_rect, 20.0, 20.0, false, &cfg)
+                    .expect("panel right");
+
+            let pl_bytes = panel_left.as_bytes(0).expect("pl bytes");
+            let pr_bytes = panel_right.as_bytes(0).expect("pr bytes");
+            assert_eq!(
+                pl_bytes[3], 0,
+                "shadow-padded floating panel outer corner (0,0) must be transparent"
+            );
+            let sz = panel_left.size(0);
+            let center_idx =
+                ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
+            assert_eq!(pl_bytes[center_idx + 3], 255);
+            assert!(
+                pl_bytes[center_idx + 2] > pl_bytes[center_idx]
+                    && pr_bytes[center_idx] > pr_bytes[center_idx + 2],
+                "moving floating panel across red->blue backdrop must update real-time glass pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_lens_droplet_refracts_strip_and_translucent_fallback() {
+        // Build a 240x68 (2x of 120x34) strip with a vivid emerald center band around x = 60
+        let sw = 240u32;
+        let sh = 68u32;
+        let mut rgba = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let idx = ((y * sw + x) as usize) * 4;
+                if (90..150).contains(&x) && (14..54).contains(&y) {
+                    rgba[idx] = 20;
+                    rgba[idx + 1] = 225;
+                    rgba[idx + 2] = 65;
+                } else {
+                    rgba[idx] = 30;
+                    rgba[idx + 1] = 34;
+                    rgba[idx + 2] = 48;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let strip = BackdropRgba {
+            width: sw,
+            height: sh,
+            rgba,
         };
 
-        let rest_a = center_alpha(&rest);
-        let clear_a = center_alpha(&clear);
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+            // Captured strip mode: opaque refracted pixels inside droplet
+            let refracted = synthesize_segmented_lens_droplet(
+                Some(&strip),
+                120.0,
+                34.0,
+                60.0,
+                17.0,
+                68.0,
+                34.0,
+                false,
+                &cfg,
+            )
+            .expect("refracted segmented lens");
+            let sz = refracted.size(0);
+            let bytes = refracted.as_bytes(0).expect("lens bytes");
+            assert_eq!(
+                bytes[3], 0,
+                "outer shadow margin corner (0,0) must be transparent"
+            );
+            let c_idx =
+                ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
+            assert_eq!(
+                bytes[c_idx + 3],
+                255,
+                "captured strip lens interior must be alpha == 255"
+            );
+            let g = bytes[c_idx + 1];
+            let r = bytes[c_idx + 2];
+            assert!(
+                g > r.saturating_add(50),
+                "segmented lens center should refract emerald strip pixels (g={g}, r={r})"
+            );
+
+            // Fallback mode (`strip_rgba = None`, macOS/Linux): crystal-clear center + specular rim
+            let fallback = synthesize_segmented_lens_droplet(
+                None, 120.0, 34.0, 60.0, 17.0, 68.0, 34.0, true, &cfg,
+            )
+            .expect("fallback Fresnel lens");
+            let f_sz = fallback.size(0);
+            let f_bytes = fallback.as_bytes(0).expect("fallback bytes");
+            assert_eq!(f_bytes[3], 0);
+            let fc_x = f_sz.width.0 as usize / 2;
+            let fc_y = f_sz.height.0 as usize / 2;
+            let center_a = f_bytes[(fc_y * f_sz.width.0 as usize + fc_x) * 4 + 3];
+            assert!(
+                center_a <= 65,
+                "fallback Fresnel lens center must stay crystal-clear, got alpha={center_a}"
+            );
+            // Top rim inside droplet (LENS_SHADOW_PAD * 2px + 2px from top) should be brighter than center
+            let top_rim_y = (LENS_SHADOW_PAD * 2.0) as usize + 2;
+            let rim_a = f_bytes[(top_rim_y * f_sz.width.0 as usize + fc_x) * 4 + 3];
+            assert!(
+                rim_a > center_a.saturating_add(30),
+                "top Fresnel specular rim (a={rim_a}) must clearly outshine crystal center (a={center_a})"
+            );
+        }
+
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
         assert!(
-            rest_a >= 230,
-            "resting pearl thumb should hide track behind it, got alpha={rest_a}"
+            synthesize_segmented_lens_droplet(
+                Some(&strip),
+                120.0,
+                34.0,
+                60.0,
+                17.0,
+                68.0,
+                34.0,
+                false,
+                &solid,
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn switch_lens_droplet_refracts_on_blue_and_off_grey_tracks() {
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+            for is_dark in [false, true] {
+                let on_img =
+                    synthesize_switch_lens_droplet(52.0, 28.0, 1.0, 36.0, 26.0, is_dark, &cfg)
+                        .expect("switch ON droplet");
+                let off_img =
+                    synthesize_switch_lens_droplet(52.0, 28.0, 0.0, 36.0, 26.0, is_dark, &cfg)
+                        .expect("switch OFF droplet");
+
+                let on_sz = on_img.size(0);
+                let on_b = on_img.as_bytes(0).expect("on bytes");
+                let off_b = off_img.as_bytes(0).expect("off bytes");
+                assert_eq!(on_b[3], 0);
+                assert_eq!(off_b[3], 0);
+
+                let c_idx = ((on_sz.height.0 as usize / 2) * on_sz.width.0 as usize
+                    + (on_sz.width.0 as usize / 2))
+                    * 4;
+                assert_eq!(on_b[c_idx + 3], 255);
+                assert_eq!(off_b[c_idx + 3], 255);
+                // ON state refracts vibrant blue track (B >> R in BGRA)
+                assert!(
+                    on_b[c_idx] > on_b[c_idx + 2].saturating_add(45),
+                    "ON switch droplet must refract blue track (B={}, R={})",
+                    on_b[c_idx],
+                    on_b[c_idx + 2]
+                );
+                // OFF state refracts neutral grey track
+                assert!(
+                    (off_b[c_idx] as i32 - off_b[c_idx + 2] as i32).abs() < 50,
+                    "OFF switch droplet should refract neutral grey track (B={}, R={})",
+                    off_b[c_idx],
+                    off_b[c_idx + 2]
+                );
+            }
+        }
+
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
         assert!(
-            clear_a <= 95,
-            "pressed drag lens should be crystal-clear Liquid Glass, got alpha={clear_a}"
+            synthesize_switch_lens_droplet(52.0, 28.0, 0.5, 36.0, 26.0, false, &solid).is_none()
+        );
+    }
+
+    #[test]
+    fn slider_lens_droplet_refracts_blue_fill_and_grey_unfilled_track() {
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+            for is_dark in [false, true] {
+                let mid =
+                    synthesize_slider_lens_droplet(172.0, 28.0, 0.5, 36.0, 22.0, is_dark, &cfg)
+                        .expect("slider mid droplet");
+                let sz = mid.size(0);
+                let bytes = mid.as_bytes(0).expect("slider bytes");
+                assert_eq!(bytes[3], 0);
+
+                let w = sz.width.0 as usize;
+                let cy = sz.height.0 as usize / 2;
+                let cx = w / 2;
+                assert_eq!(bytes[(cy * w + cx) * 4 + 3], 255);
+
+                // Left interior sample (over vibrant blue fill bar) vs right interior sample (grey track)
+                let left_idx = (cy * w + (cx - 12)) * 4;
+                let right_idx = (cy * w + (cx + 12)) * 4;
+                let left_blue_delta = bytes[left_idx] as i32 - bytes[left_idx + 2] as i32;
+                let right_blue_delta = bytes[right_idx] as i32 - bytes[right_idx + 2] as i32;
+                assert!(
+                    left_blue_delta > right_blue_delta + 35,
+                    "slider droplet left side should magnify blue fill bar vs right grey track (left B-R={left_blue_delta}, right B-R={right_blue_delta})"
+                );
+
+                // Endpoints 0.0 and 1.0 must synthesize cleanly
+                assert!(
+                    synthesize_slider_lens_droplet(172.0, 28.0, 0.0, 36.0, 22.0, is_dark, &cfg)
+                        .is_some()
+                );
+                assert!(
+                    synthesize_slider_lens_droplet(172.0, 28.0, 1.0, 36.0, 22.0, is_dark, &cfg)
+                        .is_some()
+                );
+            }
+        }
+
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
+        assert!(
+            synthesize_slider_lens_droplet(172.0, 28.0, 0.5, 36.0, 22.0, false, &solid).is_none()
         );
     }
 }

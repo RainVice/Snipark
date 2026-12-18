@@ -162,7 +162,7 @@ impl Render for PreviewBubbleView {
             preview_side,
         ) = {
             let ws = self.workspace.read(cx);
-            let dark = if ws.panel_backdrop.is_some() || ws.bubble_backdrop.is_some() {
+            let dark = if ws.has_panel_backdrop() || ws.bubble_backdrop.is_some() {
                 ws.resolved_dark
             } else {
                 ThemeTokens::is_dark_mode(ws.settings.theme, window.appearance())

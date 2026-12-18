@@ -5,25 +5,25 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, RenderImage, ScrollStrategy, SpringAnimation, Subscription,
-    UniformListScrollHandle, Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px,
-    sampled_easing, uniform_list,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollStrategy,
+    SpringAnimation, SpringPlayback, Subscription, UniformListScrollHandle, Window,
+    WindowControlArea, div, ease_out_quint, img, prelude::*, px, sampled_easing, uniform_list,
 };
 
 use snipark_application::TranslationViewState;
 use snipark_domain::{
     CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
-    Point, PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
+    Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceConfidence, SourceFilter,
+    SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{BackdropRgba, capture_screen_region_rgba};
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, OVERLAY_SHADOW_PAD, PILL_SHADOW_PAD, SPRING_PANEL_ENTER,
-    SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
-    synthesize_glass_capsule_thumb_image, synthesize_glass_pill_image,
-    synthesize_popover_glass_image,
+    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, SPRING_PANEL_ENTER,
+    SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP, synthesize_popover_glass_image,
+    synthesize_segmented_lens_droplet,
 };
 use crate::preview_view::{
     content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
@@ -34,6 +34,12 @@ use crate::workspace::{
     DismissPanel, WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
     open_settings_window, schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
+
+const CAT_TRACK_HEIGHT: f32 = 34.0;
+const CAT_TRACK_PAD: f32 = 3.0;
+const CAT_PILL_HEIGHT: f32 = 28.0;
+const CAT_LENS_HEIGHT: f32 = 34.0;
+const CAT_STRIP_CAPTURE_PAD: f32 = 12.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveOverlay {
@@ -52,13 +58,36 @@ enum OverlayKindTag {
     EditEntry,
 }
 
-struct GlassPillCache {
-    key: (GlassSettings, bool),
-    tab_pill: Option<Arc<RenderImage>>,
-    source_pill: Option<Arc<RenderImage>>,
-    source_pill_active: Option<Arc<RenderImage>>,
-    circle_btn: Option<Arc<RenderImage>>,
-    circle_btn_accent: Option<Arc<RenderImage>>,
+#[derive(Clone, Default)]
+struct CategoryTrackLayout {
+    inner_origin_x: f32,
+    inner_origin_y: f32,
+    total_w: f32,
+    tab_rects: Vec<(f32, f32)>,
+}
+
+struct CategoryLensCache {
+    key: (i32, i32, GlassSettings, bool),
+    image: Option<Arc<RenderImage>>,
+}
+
+struct ActiveCategoryDrag {
+    drag_id: u64,
+    inner_origin_x: f32,
+    total_w: f32,
+    strip_w: f32,
+    strip_h: f32,
+    rects: Vec<(f32, f32)>,
+    filters: Vec<CategoryFilter>,
+    initial_idx: usize,
+    hover_idx: usize,
+    pill_x: f32,
+    pill_w: f32,
+    start_x: f32,
+    moved: bool,
+    strip_capture_pending: bool,
+    strip: Option<BackdropRgba>,
+    cached_lens: Option<CategoryLensCache>,
 }
 
 struct OverlayGlassCache {
@@ -78,11 +107,12 @@ pub struct MainPanelView {
     /// Live snapshot of the visible MainPanel card captured right before opening any overlay so
     /// dropdowns and context menus refract the actual clipboard rows directly underneath them.
     live_panel_surface: Option<BackdropRgba>,
-    pill_cache: Option<GlassPillCache>,
     overlay_glass_cache: Option<OverlayGlassCache>,
-    /// Measured `(left_offset, width)` for each category tab so the Apple Liquid Glass capsule
-    /// glides smoothly with spring physics across variable-width localized & custom tabs.
-    tab_rects: Rc<RefCell<Vec<(f32, f32)>>>,
+    /// Measured window-local origin & `(left_offset, width)` for each category tab so the resting
+    /// capsule and Snell's-law drag lens align pixel-accurately over variable-width tabs.
+    cat_layout: Rc<RefCell<CategoryTrackLayout>>,
+    cat_drag: Option<ActiveCategoryDrag>,
+    cat_drag_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -96,7 +126,7 @@ impl MainPanelView {
         let appearance = window.appearance();
         let (locale, effective_theme_mode) = workspace.update(cx, |ws, _| {
             ws.sync_resolved_appearance(appearance);
-            let tm = if ws.panel_backdrop.is_some() {
+            let tm = if ws.has_panel_backdrop() {
                 if ws.resolved_dark {
                     snipark_domain::ThemeMode::Dark
                 } else {
@@ -172,7 +202,7 @@ impl MainPanelView {
         let ws_obs = cx.observe(&workspace, move |_, ws_ent, cx| {
             let (loc, tm) = {
                 let ws = ws_ent.read(cx);
-                let effective = if ws.panel_backdrop.is_some() {
+                let effective = if ws.has_panel_backdrop() {
                     if ws.resolved_dark {
                         snipark_domain::ThemeMode::Dark
                     } else {
@@ -224,8 +254,13 @@ impl MainPanelView {
                 let prev = ws_bounds.read(cx).panel_bounds.origin;
                 (prev.x - new_origin.x).abs() > 1.5 || (prev.y - new_origin.y).abs() > 1.5
             };
-            if moved_far && !matches!(this.overlay, ActiveOverlay::None) {
-                this.set_overlay(ActiveOverlay::None, cx);
+            if moved_far {
+                if !matches!(this.overlay, ActiveOverlay::None) {
+                    this.set_overlay(ActiveOverlay::None, cx);
+                }
+                if this.cat_drag.take().is_some() {
+                    cx.notify();
+                }
             }
             handle_panel_window_moved(
                 ws_bounds.clone(),
@@ -257,9 +292,10 @@ impl MainPanelView {
             list_scroll: UniformListScrollHandle::new(),
             overlay: ActiveOverlay::None,
             live_panel_surface: None,
-            pill_cache: None,
             overlay_glass_cache: None,
-            tab_rects: Rc::new(RefCell::new(Vec::new())),
+            cat_layout: Rc::new(RefCell::new(CategoryTrackLayout::default())),
+            cat_drag: None,
+            cat_drag_seq: 0,
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
         }
     }
@@ -272,6 +308,7 @@ impl MainPanelView {
             cx.notify();
             return;
         }
+        self.cat_drag = None;
         // Capture the live composited MainPanel card BEFORE the overlay renders so dropdowns and
         // context menus optically refract the actual clipboard rows/icons directly underneath them.
         if matches!(self.overlay, ActiveOverlay::None) {
@@ -294,43 +331,78 @@ impl MainPanelView {
         cx.notify();
     }
 
-    fn ensure_pill_cache(&mut self, glass: &GlassSettings, is_dark: bool) {
-        let key = (*glass, is_dark);
-        if self.pill_cache.as_ref().is_some_and(|c| c.key == key) {
+    fn handle_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cat_drag.is_none() {
             return;
         }
-        let accent_rgb = if is_dark {
-            [0.24, 0.56, 0.98]
-        } else {
-            [0.145, 0.388, 0.922]
+        if !event.dragging() {
+            self.finish_category_drag(cx);
+            return;
+        }
+        let px_x = event.position.x.as_f32();
+        let mut changed = false;
+        if let Some(drag) = self.cat_drag.as_mut() {
+            if (px_x - drag.start_x).abs() > 2.5 {
+                drag.moved = true;
+            }
+            let rel_x = px_x - drag.inner_origin_x;
+            let (best_idx, next_x, next_w) = resolve_category_drag_position(
+                rel_x,
+                drag.total_w,
+                &drag.rects,
+                drag.initial_idx,
+                drag.pill_w,
+                drag.moved,
+            );
+            if best_idx != drag.hover_idx
+                || (next_x - drag.pill_x).abs() > 0.3
+                || (next_w - drag.pill_w).abs() > 0.3
+            {
+                drag.hover_idx = best_idx;
+                drag.pill_x = next_x;
+                drag.pill_w = next_w;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_pointer_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_category_drag(cx);
+    }
+
+    fn finish_category_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.cat_drag.take() else {
+            return;
         };
-        let soft_accent_rgb = if is_dark {
-            [0.22, 0.44, 0.78]
+        let commit_idx = if drag.moved {
+            drag.hover_idx
         } else {
-            [0.32, 0.56, 0.96]
+            drag.initial_idx
         };
-        self.pill_cache = Some(GlassPillCache {
-            key,
-            tab_pill: synthesize_glass_capsule_thumb_image(76.0, 26.0, is_dark, glass, true),
-            source_pill: synthesize_glass_pill_image(108.0, 34.0, 17.0, is_dark, glass, None),
-            source_pill_active: synthesize_glass_pill_image(
-                108.0,
-                34.0,
-                17.0,
-                is_dark,
-                glass,
-                Some(soft_accent_rgb),
-            ),
-            circle_btn: synthesize_glass_pill_image(32.0, 32.0, 16.0, is_dark, glass, None),
-            circle_btn_accent: synthesize_glass_pill_image(
-                32.0,
-                32.0,
-                16.0,
-                is_dark,
-                glass,
-                Some(accent_rgb),
-            ),
-        });
+        if let Some(filter) = drag.filters.get(commit_idx).cloned() {
+            let ws = self.workspace.clone();
+            cx.defer(move |cx| {
+                ws.update(cx, |ws, cx| {
+                    if ws.category != filter {
+                        ws.select_category(filter, cx);
+                    }
+                });
+            });
+        }
+        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -385,9 +457,13 @@ impl MainPanelView {
     }
 
     /// Unified hierarchical Esc handler (`doc/02-interaction.md` / D14):
-    /// IME composition (handled by OS) -> active overlay -> translation -> search query -> close panel.
+    /// IME composition (handled by OS) -> active drag/overlay -> translation -> search query -> close panel.
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_any_input_composing_ime(cx) {
+            return;
+        }
+        if self.cat_drag.take().is_some() {
+            cx.notify();
             return;
         }
         if !matches!(self.overlay, ActiveOverlay::None) {
@@ -631,6 +707,7 @@ impl MainPanelView {
     ) -> AnyElement {
         let ws = self.workspace.read(cx);
         let pinned_win = ws.settings.pinned_window;
+        let is_solid = ws.settings.glass.engine == GlassEngine::Solid;
         let source_label = match &ws.source_filter {
             SourceFilter::All => t(locale, TextKey::FilterAllSources).to_string(),
             SourceFilter::Unknown => t(locale, TextKey::FilterUnknownSource).to_string(),
@@ -653,36 +730,60 @@ impl MainPanelView {
         let ws_pin = self.workspace.clone();
         let ws_cfg = self.workspace.clone();
 
+        let btn_bg = if is_solid {
+            theme.solid_card_bg
+        } else {
+            theme.glass_btn_bg
+        };
+        let btn_rim = if is_solid {
+            theme.border
+        } else {
+            theme.glass_btn_rim
+        };
+        let btn_hover = if is_solid {
+            theme.row_hover_bg
+        } else {
+            theme.glass_btn_hover_bg
+        };
+
         div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(6.0))
             .px(px(12.0))
-            .pt(px(1.0))
-            .pb(px(8.0))
-            // Borderless pill search well over Liquid Glass (strictly min_w_0 so right icons never clip)
+            .pt(px(2.0))
+            .pb(px(3.0))
+            // Pill search well aligned at exact 32px height with top-bar action buttons
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(34.0))
+                    .h(px(32.0))
                     .px(px(11.0))
                     .flex()
                     .items_center()
                     .gap(px(7.0))
                     .rounded_full()
                     .bg(theme.input_bg)
+                    .when(is_solid, |el| el.border_1().border_color(theme.border))
                     .when(search_focused, |el| el.shadow(theme.focus_shadow()))
-                    .child(icon(
-                        Icon::Search,
-                        14.0,
-                        if search_focused {
-                            theme.accent
-                        } else {
-                            theme.text_tertiary
-                        },
-                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(
+                                Icon::Search,
+                                14.0,
+                                if search_focused {
+                                    theme.accent
+                                } else {
+                                    theme.text_tertiary
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -708,60 +809,59 @@ impl MainPanelView {
                                     window.focus(&fh_return, cx);
                                     cx.stop_propagation();
                                 })
-                                .child(icon(Icon::Close, 10.5, theme.text_secondary)),
+                                .child(div().flex().items_center().justify_center().child(icon(
+                                    Icon::Close,
+                                    10.5,
+                                    theme.text_secondary,
+                                ))),
                         )
                     }),
             )
-            // Liquid Glass droplet source filter pill
+            // Crisp native vector glass source filter button
             .child({
-                let source_glass = self.pill_cache.as_ref().and_then(|c| {
-                    if has_source_filter {
-                        c.source_pill_active.clone()
-                    } else {
-                        c.source_pill.clone()
-                    }
-                });
-                let has_glass = source_glass.is_some();
                 let fg_color = if has_source_filter {
-                    if has_glass {
-                        theme.text_on_accent
-                    } else {
-                        theme.accent
-                    }
+                    theme.text_on_accent
                 } else {
                     theme.text_primary
                 };
                 let icon_color = if has_source_filter {
-                    fg_color
+                    theme.text_on_accent
                 } else {
                     theme.text_secondary
                 };
+                let chevron_color = if has_source_filter {
+                    theme.text_on_accent
+                } else {
+                    theme.text_tertiary
+                };
                 div()
                     .id("source-filter-btn")
-                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .max_w(px(112.0))
-                    .h(px(34.0))
+                    .max_w(px(116.0))
+                    .h(px(32.0))
                     .px(px(10.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
-                    .gap(px(4.5))
-                    .rounded_full()
-                    .bg(if has_glass {
-                        gpui::transparent_black()
-                    } else if has_source_filter {
-                        theme.accent_soft
+                    .justify_center()
+                    .gap(px(5.0))
+                    .border_1()
+                    .border_color(if has_source_filter {
+                        theme.accent
                     } else {
-                        theme.input_bg
+                        btn_rim
                     })
-                    .hover(|s| {
-                        if has_glass {
+                    .bg(if has_source_filter {
+                        theme.accent
+                    } else {
+                        btn_bg
+                    })
+                    .hover(move |s| {
+                        if has_source_filter {
                             s.opacity(0.92)
-                        } else if has_source_filter {
-                            s
                         } else {
-                            s.bg(theme.row_selected_bg)
+                            s.bg(btn_hover)
                         }
                     })
                     .text_size(px(12.0))
@@ -770,6 +870,7 @@ impl MainPanelView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             let next = if matches!(this.overlay, ActiveOverlay::SourceDropdown) {
                                 ActiveOverlay::None
                             } else {
@@ -778,42 +879,28 @@ impl MainPanelView {
                             this.set_overlay(next, cx);
                         }),
                     )
-                    .when_some(source_glass, |el, g_img| {
-                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                    })
                     .child(
                         div()
-                            .relative()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.5))
-                            .min_w_0()
-                            .child(icon(Icon::Filter, 12.0, icon_color))
-                            .child(div().truncate().child(source_label))
-                            .child(icon(
-                                Icon::ChevronDown,
-                                11.0,
-                                if has_source_filter {
-                                    fg_color
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            )),
+                            .justify_center()
+                            .child(icon(Icon::Filter, 12.0, icon_color)),
+                    )
+                    .child(div().min_w_0().truncate().child(source_label))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Icon::ChevronDown, 11.0, chevron_color)),
                     )
             })
-            // Liquid Glass circular Pin droplet button
-            .child({
-                let pin_glass = self.pill_cache.as_ref().and_then(|c| {
-                    if pinned_win {
-                        c.circle_btn_accent.clone()
-                    } else {
-                        c.circle_btn.clone()
-                    }
-                });
-                let has_glass = pin_glass.is_some();
+            // Strictly centered circular Pin button
+            .child(
                 div()
                     .id("pin-window-btn")
-                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
@@ -821,31 +908,25 @@ impl MainPanelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if has_glass {
-                        gpui::transparent_black()
-                    } else if pinned_win {
-                        theme.accent
-                    } else {
-                        theme.input_bg
-                    })
-                    .hover(|s| {
-                        if has_glass || pinned_win {
+                    .border_1()
+                    .border_color(if pinned_win { theme.accent } else { btn_rim })
+                    .bg(if pinned_win { theme.accent } else { btn_bg })
+                    .hover(move |s| {
+                        if pinned_win {
                             s.opacity(0.90)
                         } else {
-                            s.bg(theme.row_selected_bg)
+                            s.bg(btn_hover)
                         }
                     })
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
                         ws_pin.update(cx, |ws, cx| {
                             let mut next = ws.settings.clone();
                             next.pinned_window = !next.pinned_window;
                             ws.apply_settings(next, false, cx);
                         });
                     })
-                    .when_some(pin_glass, |el, g_img| {
-                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                    })
-                    .child(div().relative().child(icon(
+                    .child(div().flex().items_center().justify_center().child(icon(
                         if pinned_win {
                             Icon::PinFilled
                         } else {
@@ -857,15 +938,12 @@ impl MainPanelView {
                         } else {
                             theme.text_secondary
                         },
-                    )))
-            })
-            // Liquid Glass circular Settings droplet button
-            .child({
-                let cfg_glass = self.pill_cache.as_ref().and_then(|c| c.circle_btn.clone());
-                let has_glass = cfg_glass.is_some();
+                    ))),
+            )
+            // Strictly centered circular Settings button
+            .child(
                 div()
                     .id("open-settings-btn")
-                    .relative()
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
@@ -873,43 +951,35 @@ impl MainPanelView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(if has_glass {
-                        gpui::transparent_black()
-                    } else {
-                        theme.input_bg
-                    })
-                    .hover(|s| {
-                        if has_glass {
-                            s.opacity(0.90)
-                        } else {
-                            s.bg(theme.row_selected_bg)
-                        }
-                    })
+                    .border_1()
+                    .border_color(btn_rim)
+                    .bg(btn_bg)
+                    .hover(move |s| s.bg(btn_hover))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
                         open_settings_window(ws_cfg.clone(), cx);
                     })
-                    .when_some(cfg_glass, |el, g_img| {
-                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                    })
-                    .child(
-                        div()
-                            .relative()
-                            .child(icon(Icon::Settings, 14.0, theme.text_secondary)),
-                    )
-            })
+                    .child(div().flex().items_center().justify_center().child(icon(
+                        Icon::Settings,
+                        14.0,
+                        theme.text_secondary,
+                    ))),
+            )
             .into_any_element()
     }
 
     fn render_category_bar(
-        &self,
+        &mut self,
+        glass_settings: GlassSettings,
         theme: ThemeTokens,
         locale: ResolvedLocale,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let ws = self.workspace.read(cx);
-        let active_cat = ws.category.clone();
-        let custom_cats = ws.custom_categories.clone();
-        let is_solid = ws.settings.glass.engine == GlassEngine::Solid;
+        let (active_cat, custom_cats) = {
+            let ws = self.workspace.read(cx);
+            (ws.category.clone(), ws.custom_categories.clone())
+        };
+        let is_solid = glass_settings.engine == GlassEngine::Solid;
 
         let mut tabs: Vec<(String, String, Option<String>, CategoryFilter)> =
             SystemCategory::ORDERED
@@ -950,27 +1020,236 @@ impl MainPanelView {
             .position(|(_, _, _, f)| *f == active_cat)
             .unwrap_or(0);
         let tab_count = tabs.len();
-        let measured_active = {
-            let rects = self.tab_rects.borrow();
-            if rects.len() == tab_count {
-                rects.get(active_idx).copied()
+        let all_filters: Vec<CategoryFilter> = tabs.iter().map(|(_, _, _, f)| f.clone()).collect();
+
+        let is_dragging = self.cat_drag.is_some();
+        let highlighted_idx = self
+            .cat_drag
+            .as_ref()
+            .map(|d| d.hover_idx)
+            .unwrap_or(active_idx);
+
+        // Synthesize Snell's-law magnifying & edge-bending lens droplet when dragging in Glass mode
+        let lens_overlay: Option<(Arc<RenderImage>, f32, f32)> = if !is_solid
+            && let Some(drag) = self.cat_drag.as_mut()
+            && !drag.strip_capture_pending
+        {
+            let lens_w = (drag.pill_w + 8.0).max(34.0);
+            let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
+            let center_x = pill_cx_inner + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
+            let center_y = CAT_PILL_HEIGHT * 0.5 + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
+            let cache_key = (
+                (center_x * 2.0).round() as i32,
+                (lens_w * 2.0).round() as i32,
+                glass_settings,
+                theme.is_dark,
+            );
+            let cached_img = if let Some(ref cache) = drag.cached_lens
+                && cache.key == cache_key
+            {
+                cache.image.clone()
             } else {
-                None
-            }
+                let built = synthesize_segmented_lens_droplet(
+                    drag.strip.as_ref(),
+                    drag.strip_w,
+                    drag.strip_h,
+                    center_x,
+                    center_y,
+                    lens_w,
+                    CAT_LENS_HEIGHT,
+                    theme.is_dark,
+                    &glass_settings,
+                );
+                drag.cached_lens = Some(CategoryLensCache {
+                    key: cache_key,
+                    image: built.clone(),
+                });
+                built
+            };
+            cached_img.map(|img_arc| (img_arc, pill_cx_inner - lens_w * 0.5, lens_w))
+        } else {
+            None
         };
 
-        let ws_ent = self.workspace.clone();
-        let tab_pill_img = self.pill_cache.as_ref().and_then(|c| c.tab_pill.clone());
+        let measured_active: Option<(f32, f32)> = self
+            .cat_drag
+            .as_ref()
+            .map(|d| (d.pill_x, d.pill_w))
+            .or_else(|| {
+                let layout = self.cat_layout.borrow();
+                if layout.tab_rects.len() == tab_count {
+                    layout.tab_rects.get(active_idx).copied()
+                } else {
+                    None
+                }
+            });
+
         let has_slider = measured_active.is_some();
         let spring_cfg = if is_solid {
             SPRING_SOLID_SNAP
         } else {
             SPRING_SLIDE_CAPSULE
         };
+        let playback = if is_dragging {
+            SpringPlayback::Completed
+        } else {
+            SpringPlayback::Running
+        };
 
-        let tab_rects_store = self.tab_rects.clone();
+        let rest_pill_bg = if is_solid {
+            theme.solid_card_bg
+        } else {
+            theme.glass_btn_bg
+        };
+        let rest_pill_rim = if is_solid {
+            theme.divider
+        } else {
+            theme.glass_btn_rim
+        };
+
+        let mut tab_elements = Vec::with_capacity(tab_count);
+        for (idx, (id, label, color_hex, filter)) in tabs.into_iter().enumerate() {
+            let is_highlighted = highlighted_idx == idx;
+            let dot_color = color_hex.map(|hex| theme.parse_hex_or_accent(&hex));
+            let filters_for_tab = all_filters.clone();
+            let fallback_filter = filter.clone();
+            tab_elements.push(
+                div()
+                    .id(gpui::SharedString::from(format!("cat-{id}")))
+                    .relative()
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .h(px(CAT_PILL_HEIGHT))
+                    .px(px(10.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .rounded_full()
+                    .bg(if is_highlighted && !has_slider {
+                        rest_pill_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| {
+                        if is_highlighted || is_dragging {
+                            s
+                        } else {
+                            s.bg(theme.row_hover_bg)
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(if is_highlighted {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_highlighted {
+                        theme.text_primary
+                    } else {
+                        theme.text_tertiary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let layout = this.cat_layout.borrow().clone();
+                            if layout.tab_rects.len() == tab_count
+                                && let Some(&(pill_x, pill_w)) = layout.tab_rects.get(idx)
+                            {
+                                this.cat_drag_seq = this.cat_drag_seq.wrapping_add(1);
+                                let drag_id = this.cat_drag_seq;
+                                let strip_w =
+                                    layout.total_w + (CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD) * 2.0;
+                                let strip_h = CAT_TRACK_HEIGHT + CAT_STRIP_CAPTURE_PAD * 2.0;
+                                let need_capture = !is_solid && cfg!(target_os = "windows");
+                                this.cat_drag = Some(ActiveCategoryDrag {
+                                    drag_id,
+                                    inner_origin_x: layout.inner_origin_x,
+                                    total_w: layout.total_w,
+                                    strip_w,
+                                    strip_h,
+                                    rects: layout.tab_rects,
+                                    filters: filters_for_tab.clone(),
+                                    initial_idx: idx,
+                                    hover_idx: idx,
+                                    pill_x,
+                                    pill_w,
+                                    start_x: ev.position.x.as_f32(),
+                                    moved: false,
+                                    strip_capture_pending: need_capture,
+                                    strip: None,
+                                    cached_lens: None,
+                                });
+                                if need_capture {
+                                    let weak_self = cx.entity().downgrade();
+                                    let track_origin_x = layout.inner_origin_x - CAT_TRACK_PAD;
+                                    let track_origin_y = layout.inner_origin_y - CAT_TRACK_PAD;
+                                    // Wait 1 full present cycle (`on_next_frame` runs before
+                                    // `window.draw()/present()`), so Frame 1 presents the
+                                    // pill-free track cleanly before BitBlt captures the strip.
+                                    window.on_next_frame(move |window, _cx| {
+                                        window.on_next_frame(move |window, cx| {
+                                            let still_active = weak_self
+                                                .read_with(cx, |this, _| {
+                                                    this.cat_drag
+                                                        .as_ref()
+                                                        .is_some_and(|d| d.drag_id == drag_id)
+                                                })
+                                                .unwrap_or(false);
+                                            if !still_active {
+                                                return;
+                                            }
+                                            let win_origin = window.bounds().origin;
+                                            let scale = window.scale_factor();
+                                            let capture_rect = Rect::new(
+                                                win_origin.x.as_f32() + track_origin_x
+                                                    - CAT_STRIP_CAPTURE_PAD,
+                                                win_origin.y.as_f32() + track_origin_y
+                                                    - CAT_STRIP_CAPTURE_PAD,
+                                                strip_w,
+                                                strip_h,
+                                            );
+                                            let captured =
+                                                capture_screen_region_rgba(capture_rect, scale);
+                                            let _ = weak_self.update(cx, |this, cx| {
+                                                if let Some(drag) = this.cat_drag.as_mut()
+                                                    && drag.drag_id == drag_id
+                                                {
+                                                    drag.strip = captured;
+                                                    drag.strip_capture_pending = false;
+                                                    drag.cached_lens = None;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                                cx.notify();
+                            } else {
+                                let ws_c = this.workspace.clone();
+                                let chosen = fallback_filter.clone();
+                                cx.defer(move |cx| {
+                                    ws_c.update(cx, |ws, cx| {
+                                        if ws.category != chosen {
+                                            ws.select_category(chosen, cx);
+                                        }
+                                    });
+                                });
+                            }
+                        }),
+                    )
+                    .when_some(dot_color, |el, c| {
+                        el.child(div().size(px(6.0)).rounded_full().bg(c))
+                    })
+                    .child(label),
+            );
+        }
+
+        let layout_store = self.cat_layout.clone();
         let tabs_row = div()
             .relative()
+            .h(px(CAT_PILL_HEIGHT))
             .flex()
             .items_center()
             .gap(px(2.0))
@@ -979,142 +1258,115 @@ impl MainPanelView {
                     return;
                 }
                 let origin_x = bounds[0].origin.x.as_f32();
-                let next: Vec<(f32, f32)> = bounds
+                let origin_y = bounds[0].origin.y.as_f32();
+                let next_rects: Vec<(f32, f32)> = bounds
                     .iter()
                     .map(|b| (b.origin.x.as_f32() - origin_x, b.size.width.as_f32()))
                     .collect();
-                let changed = {
-                    let prev = tab_rects_store.borrow();
-                    prev.len() != next.len()
+                let total_w = bounds
+                    .last()
+                    .map(|b| (b.origin.x + b.size.width).as_f32() - origin_x)
+                    .unwrap_or(0.0);
+                let (rects_changed, origin_changed) = {
+                    let prev = layout_store.borrow();
+                    let r_chg = prev.tab_rects.len() != next_rects.len()
                         || prev
+                            .tab_rects
                             .iter()
-                            .zip(next.iter())
-                            .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5)
+                            .zip(next_rects.iter())
+                            .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5);
+                    let o_chg = (prev.inner_origin_x - origin_x).abs() > 0.5
+                        || (prev.inner_origin_y - origin_y).abs() > 0.5
+                        || (prev.total_w - total_w).abs() > 0.5;
+                    (r_chg, o_chg)
                 };
-                if changed {
-                    *tab_rects_store.borrow_mut() = next;
-                    window.refresh();
+                if rects_changed || origin_changed {
+                    let mut store = layout_store.borrow_mut();
+                    store.inner_origin_x = origin_x;
+                    store.inner_origin_y = origin_y;
+                    store.total_w = total_w;
+                    store.tab_rects = next_rects;
+                    if rects_changed {
+                        window.refresh();
+                    }
                 }
             })
-            .children(tabs.into_iter().map(move |(id, label, color_hex, filter)| {
-                let is_active = filter == active_cat;
-                let ws_click = ws_ent.clone();
-                let dot_color = color_hex.map(|hex| theme.parse_hex_or_accent(&hex));
-                let fallback_glass = if is_active && !has_slider {
-                    tab_pill_img.clone()
-                } else {
-                    None
-                };
-                let has_fallback_glass = fallback_glass.is_some();
-                div()
-                    .id(gpui::SharedString::from(format!("cat-{id}")))
-                    .relative()
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(10.5))
-                    .py(px(4.5))
-                    .rounded_full()
-                    .bg(if is_active && !has_slider && !has_fallback_glass {
-                        if is_solid {
-                            theme.solid_card_bg
-                        } else {
-                            theme.row_selected_bg
-                        }
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(theme.row_hover_bg)
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(if is_active {
-                        theme.text_primary
-                    } else {
-                        theme.text_tertiary
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        ws_click.update(cx, |ws, cx| ws.select_category(filter.clone(), cx));
-                    })
-                    .when_some(fallback_glass, |el, g_img| {
-                        el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                    })
-                    .when_some(dot_color, |el, c| {
-                        el.child(div().relative().size(px(6.0)).rounded_full().bg(c))
-                    })
-                    .child(div().relative().child(label))
-            }));
+            .children(tab_elements);
 
-        let slider_glass_img = self.pill_cache.as_ref().and_then(|c| c.tab_pill.clone());
+        let hide_rest_pill = is_dragging && !is_solid;
+        let track_pad = if is_solid { 2.0 } else { CAT_TRACK_PAD };
         let track = div()
             .relative()
             .flex_shrink_0()
+            .h(px(CAT_TRACK_HEIGHT))
+            .p(px(track_pad))
             .flex()
             .items_center()
-            .p(px(3.0))
             .rounded_full()
             .bg(theme.input_bg)
             .when(is_solid, |el| el.border_1().border_color(theme.divider))
             .child(
                 div()
                     .relative()
+                    .h(px(CAT_PILL_HEIGHT))
                     .flex()
                     .items_center()
+                    // Fixed-height resting pill (strictly top(0) h(28px), ZERO vertical wobble)
                     .when_some(measured_active, |el, (target_x, target_w)| {
-                        let has_glass = slider_glass_img.is_some();
                         let inner_pill = div()
-                            .relative()
                             .size_full()
                             .rounded_full()
-                            .bg(if has_glass {
-                                gpui::transparent_black()
-                            } else if is_solid {
-                                theme.solid_card_bg
-                            } else {
-                                theme.row_selected_bg
-                            })
-                            .when(!has_glass, |p| p.shadow(theme.control_lift_shadow()))
-                            .when_some(slider_glass_img, |p, g_img| {
-                                p.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
-                            });
+                            .bg(rest_pill_bg)
+                            .border_1()
+                            .border_color(rest_pill_rim)
+                            .shadow(theme.control_lift_shadow());
                         el.child(
                             div()
                                 .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .child(div().h_full().with_spring(
-                                    "cat-slider-w",
-                                    SpringAnimation::new(spring_cfg).to(target_w.max(24.0)),
-                                    |el, w| el.w(px(w.max(20.0))),
-                                ))
+                                .top(px(0.0))
+                                .h(px(CAT_PILL_HEIGHT))
+                                .when(hide_rest_pill, |el| el.opacity(0.0))
+                                .child(
+                                    div().h(px(CAT_PILL_HEIGHT)).with_spring(
+                                        "cat-slider-w",
+                                        SpringAnimation::new(spring_cfg)
+                                            .to(target_w.max(24.0))
+                                            .playback(playback),
+                                        |el, w| el.w(px(w.max(20.0))),
+                                    ),
+                                )
                                 .child(div().absolute().inset_0().child(inner_pill))
                                 .with_spring(
                                     "cat-slider-x",
-                                    SpringAnimation::new(spring_cfg).to(target_x),
+                                    SpringAnimation::new(spring_cfg)
+                                        .to(target_x)
+                                        .playback(playback),
                                     move |el, x| {
-                                        // Subtle Apple Liquid Glass lensing elongation while gliding
-                                        let stretch = if is_solid {
+                                        let stretch = if is_solid || is_dragging {
                                             0.0
                                         } else {
-                                            ((x - target_x).abs() * 0.14).min(7.0)
+                                            ((x - target_x).abs() * 0.12).min(6.0)
                                         };
                                         el.left(px((x - stretch * 0.5).max(0.0))).pr(px(stretch))
                                     },
                                 ),
                         )
                     })
-                    .child(tabs_row),
+                    .child(tabs_row)
+                    // Real Snell's-law optical lens droplet painted LAST (ON TOP of tab labels!)
+                    .when_some(lens_overlay, |el, (lens_img, lens_left, lens_w)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(lens_left - LENS_SHADOW_PAD))
+                                .top(px(
+                                    (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5 - LENS_SHADOW_PAD
+                                ))
+                                .w(px(lens_w + LENS_SHADOW_PAD * 2.0))
+                                .h(px(CAT_LENS_HEIGHT + LENS_SHADOW_PAD * 2.0))
+                                .child(img(lens_img).size_full().object_fit(ObjectFit::Fill)),
+                        )
+                    }),
             );
 
         div()
@@ -1123,8 +1375,8 @@ impl MainPanelView {
             .flex()
             .items_center()
             .px(px(12.0))
-            .pt(px(2.0))
-            .pb(px(7.0))
+            .pt(px(7.0))
+            .pb(px(8.0))
             .overflow_x_scroll()
             .child(track)
             .into_any_element()
@@ -1495,9 +1747,11 @@ impl MainPanelView {
                         .id("src-dropdown-dismiss")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
@@ -1505,7 +1759,7 @@ impl MainPanelView {
                         .child(
                             div()
                                 .absolute()
-                                .top(px(52.0))
+                                .top(px(50.0))
                                 .right(px(12.0))
                                 .child(glass_popover_surface(glass_img, theme, menu_card)),
                         )
@@ -1783,9 +2037,11 @@ impl MainPanelView {
                         .id("ctx-menu-dismiss")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
@@ -1975,6 +2231,7 @@ impl MainPanelView {
                         .id("cat-assign-dismiss")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(theme.overlay_scrim)
                         .flex()
                         .items_center()
@@ -1982,6 +2239,7 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
@@ -2080,6 +2338,7 @@ impl MainPanelView {
                         .id("edit-entry-dismiss")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(theme.overlay_scrim)
                         .flex()
                         .items_center()
@@ -2087,6 +2346,7 @@ impl MainPanelView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.set_overlay(ActiveOverlay::None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
@@ -2125,6 +2385,7 @@ impl Render for MainPanelView {
             data_dir,
             panel_open_anchor,
             panel_revealed_epoch,
+            opening_panel,
         ) = {
             let ws = self.workspace.read(cx);
             let show_emb = ws.settings.preview_mode == PreviewDisplayMode::Embedded
@@ -2133,7 +2394,7 @@ impl Render for MainPanelView {
             let panel_w = ws.panel_bounds.size.width.max(480.0);
             let pref_prev_w = ws.settings.preview_width.clamp(260.0, 380.0);
             let emb_w = (panel_w * 0.44).clamp(236.0, pref_prev_w);
-            let dark = if ws.panel_backdrop.is_some() {
+            let dark = if ws.has_panel_backdrop() {
                 ws.resolved_dark
             } else {
                 ThemeTokens::is_dark_mode(ws.settings.theme, window.appearance())
@@ -2158,6 +2419,7 @@ impl Render for MainPanelView {
                 ws.data_dir.clone(),
                 ws.panel_open_anchor,
                 ws.panel_revealed_epoch,
+                ws.opening_panel,
             )
         };
         let theme = if resolved_dark {
@@ -2165,7 +2427,6 @@ impl Render for MainPanelView {
         } else {
             ThemeTokens::light()
         };
-        self.ensure_pill_cache(&glass_settings, resolved_dark);
         let is_solid = glass_settings.engine == GlassEngine::Solid;
         let has_optical_backing =
             panel_glass_image.is_some() || snipark_platform::has_native_liquid_glass();
@@ -2221,6 +2482,9 @@ impl Render for MainPanelView {
             .overflow_hidden()
             .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_pointer_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_pointer_up))
             .child(drag_handle)
             .when(show_onboarding, |el| {
                 el.child(
@@ -2349,7 +2613,7 @@ impl Render for MainPanelView {
                 )
             })
             .child(self.render_command_top_bar(theme, locale, window, cx))
-            .child(self.render_category_bar(theme, locale, cx))
+            .child(self.render_category_bar(glass_settings, theme, locale, cx))
             // Horizontal body split: left clipboard history list + right embedded preview (full height!)
             .child(
                 div()
@@ -2492,6 +2756,18 @@ impl Render for MainPanelView {
             })
             .child(card);
 
+        if opening_panel {
+            // While cloaked on Windows (Frame 0), keep root invisible and do NOT mount
+            // `panel-enter` yet so the window never pre-flashes before the bloom starts.
+            return div()
+                .relative()
+                .size_full()
+                .p(px(GLASS_SHADOW_PAD))
+                .opacity(0.0)
+                .child(glass_shell)
+                .into_any_element();
+        }
+
         let spring_cfg = if is_solid {
             SPRING_SOLID_SNAP
         } else {
@@ -2525,17 +2801,47 @@ impl Render for MainPanelView {
                         .pb(px(pb))
                 },
             )
+            .into_any_element()
     }
 }
 
-fn glass_bleed_layer(g_img: Arc<RenderImage>, pad: f32) -> gpui::Div {
-    div()
-        .absolute()
-        .top(px(-pad))
-        .bottom(px(-pad))
-        .left(px(-pad))
-        .right(px(-pad))
-        .child(img(g_img).size_full().object_fit(ObjectFit::Fill))
+fn resolve_category_drag_position(
+    rel_x: f32,
+    total_w: f32,
+    rects: &[(f32, f32)],
+    initial_idx: usize,
+    current_w: f32,
+    moved: bool,
+) -> (usize, f32, f32) {
+    if rects.is_empty() {
+        return (0, 0.0, current_w.max(24.0));
+    }
+    let safe_init = initial_idx.min(rects.len() - 1);
+    if !moved {
+        let (rx, rw) = rects[safe_init];
+        let w = rw.max(24.0);
+        let max_x = (total_w - w).max(0.0);
+        return (safe_init, rx.clamp(0.0, max_x), w);
+    }
+    let mut best_idx = safe_init;
+    let mut best_dist = f32::INFINITY;
+    for (idx, &(rx, rw)) in rects.iter().enumerate() {
+        let center = rx + rw * 0.5;
+        let dist = (rel_x - center).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    let target_w = rects[best_idx].1.max(24.0);
+    let next_w = if (target_w - current_w).abs() < 0.8 {
+        target_w
+    } else {
+        current_w + (target_w - current_w) * 0.35
+    };
+    let max_x = (total_w - next_w).max(0.0);
+    let next_x = (rel_x - next_w * 0.5).clamp(0.0, max_x);
+    (best_idx, next_x, next_w)
 }
 
 fn glass_popover_surface(
@@ -2553,9 +2859,18 @@ fn glass_popover_surface(
 
     div()
         .relative()
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(glass_img, |el, g_img| {
-            el.child(glass_bleed_layer(g_img, OVERLAY_SHADOW_PAD))
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-OVERLAY_SHADOW_PAD))
+                    .bottom(px(-OVERLAY_SHADOW_PAD))
+                    .left(px(-OVERLAY_SHADOW_PAD))
+                    .right(px(-OVERLAY_SHADOW_PAD))
+                    .child(img(g_img).size_full().object_fit(ObjectFit::Fill)),
+            )
         })
         .child(
             inner_card
@@ -2838,4 +3153,43 @@ fn render_entry_row(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn category_drag_locks_until_moved_and_clamps_within_track() {
+        let rects = vec![(0.0, 48.0), (50.0, 56.0), (108.0, 64.0)];
+        let total_w = 172.0;
+
+        // Before movement threshold, stays locked to initial tab
+        let (idx0, x0, w0) = resolve_category_drag_position(90.0, total_w, &rects, 0, 48.0, false);
+        assert_eq!(idx0, 0);
+        assert!((x0 - 0.0).abs() < 0.01);
+        assert!((w0 - 48.0).abs() < 0.01);
+
+        // Dragging over middle tab updates hover index and smoothly tracks pointer X
+        let (idx1, x1, w1) = resolve_category_drag_position(78.0, total_w, &rects, 0, 48.0, true);
+        assert_eq!(idx1, 1);
+        assert!(w1 > 48.0 && w1 <= 56.0);
+        assert!((x1 - (78.0 - w1 * 0.5)).abs() < 0.01);
+
+        // Dragging past left/right edges clamps cleanly inside [0, total_w - w]
+        let (idx_l, x_l, _) = resolve_category_drag_position(-40.0, total_w, &rects, 1, 56.0, true);
+        assert_eq!(idx_l, 0);
+        assert!((x_l - 0.0).abs() < 0.01);
+
+        let (idx_r, x_r, w_r) =
+            resolve_category_drag_position(400.0, total_w, &rects, 1, 56.0, true);
+        assert_eq!(idx_r, 2);
+        assert!((x_r - (total_w - w_r)).abs() < 0.01);
+    }
+
+    #[test]
+    fn category_track_dimensions_preserve_fixed_vertical_center() {
+        assert!((CAT_TRACK_HEIGHT - (CAT_PILL_HEIGHT + CAT_TRACK_PAD * 2.0)).abs() < 0.01);
+        assert!((CAT_LENS_HEIGHT - CAT_TRACK_HEIGHT).abs() < 0.01);
+    }
 }

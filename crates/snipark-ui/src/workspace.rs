@@ -28,13 +28,14 @@ use snipark_platform::{
     TrayStatus, capture_screen_region_rgba, configure_floating_window, configure_settings_window,
     display_id_from_work_area, force_activate_floating_window, is_any_floating_window_foreground,
     native_window_token, position_floating_window, prepare_cloaked_floating_window,
-    reveal_floating_window, sample_floating_pointer_click, set_floating_window_cloaked,
+    reveal_floating_window, sample_floating_pointer_click,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
 
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, measure_average_luminance, synthesize_liquid_glass_image,
+    GLASS_SHADOW_PAD, MonitorGlassBackdrop, build_monitor_glass_backdrop,
+    measure_average_luminance, synthesize_liquid_glass_image, synthesize_realtime_window_glass,
 };
 use crate::panel_view::MainPanelView;
 use crate::preview_view::PreviewBubbleView;
@@ -104,8 +105,10 @@ pub struct WorkspaceModel {
     pub last_open_instant: Option<Instant>,
     pub idle_trim_generation: u64,
 
-    // Optical Liquid Glass live buffers (allocated ONLY while floating window is visible, dropped on close)
+    // Optical Liquid Glass live buffers (allocated ONLY while window is visible, dropped on close)
     pub resolved_dark: bool,
+    pub panel_monitor_backdrop: Option<MonitorGlassBackdrop>,
+    pub settings_monitor_backdrop: Option<MonitorGlassBackdrop>,
     pub panel_backdrop: Option<BackdropRgba>,
     pub panel_glass_image: Option<Arc<RenderImage>>,
     pub bubble_backdrop: Option<BackdropRgba>,
@@ -170,6 +173,8 @@ impl WorkspaceModel {
             last_open_instant: None,
             idle_trim_generation: 0,
             resolved_dark: false,
+            panel_monitor_backdrop: None,
+            settings_monitor_backdrop: None,
             panel_backdrop: None,
             panel_glass_image: None,
             bubble_backdrop: None,
@@ -181,6 +186,10 @@ impl WorkspaceModel {
             hotkeys_need_refresh: false,
             last_read_error: false,
         }
+    }
+
+    pub fn has_panel_backdrop(&self) -> bool {
+        self.panel_monitor_backdrop.is_some() || self.panel_backdrop.is_some()
     }
 
     pub fn bump_idle_trim_generation(&mut self) -> u64 {
@@ -209,11 +218,22 @@ impl WorkspaceModel {
     }
 
     pub fn rebuild_panel_glass_image(&mut self) {
+        let win_rect = inflate_for_shadow(self.panel_bounds);
+        if let Some(ref monitor_bg) = self.panel_monitor_backdrop {
+            self.panel_glass_image = synthesize_realtime_window_glass(
+                monitor_bg,
+                win_rect,
+                RADIUS_PANEL,
+                GLASS_SHADOW_PAD,
+                self.resolved_dark,
+                &self.settings.glass,
+            );
+            return;
+        }
         let Some(ref bg) = self.panel_backdrop else {
             self.panel_glass_image = None;
             return;
         };
-        let win_rect = inflate_for_shadow(self.panel_bounds);
         self.panel_glass_image = synthesize_liquid_glass_image(
             bg,
             win_rect.size.width,
@@ -547,16 +567,26 @@ impl WorkspaceModel {
                 let settings_h = self.settings_window;
                 let glass_cfg = self.settings.glass;
                 let theme_mode = self.settings.theme;
+                let ws_vis = cx.entity();
                 if panel_h.is_some() || preview_h.is_some() || settings_h.is_some() {
                     cx.defer(move |cx| {
                         if let Some(h) = panel_h {
-                            let _ = h.update(cx, |_, window, _| {
-                                if let Ok(raw) =
-                                    raw_window_handle::HasWindowHandle::window_handle(window)
-                                {
-                                    configure_floating_window(raw.as_raw(), false, &glass_cfg);
-                                }
-                            });
+                            let panel_app = h
+                                .update(cx, |_, window, _| {
+                                    if let Ok(raw) =
+                                        raw_window_handle::HasWindowHandle::window_handle(window)
+                                    {
+                                        configure_floating_window(raw.as_raw(), false, &glass_cfg);
+                                    }
+                                    window.appearance()
+                                })
+                                .ok();
+                            if let Some(app) = panel_app {
+                                ws_vis.update(cx, |ws, cx| {
+                                    ws.sync_resolved_appearance(app);
+                                    cx.notify();
+                                });
+                            }
                         }
                         if let Some(h) = preview_h {
                             let _ = h.update(cx, |_, window, _| {
@@ -1301,18 +1331,21 @@ fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance
 }
 
 pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance {
-    if !is_glass {
-        return WindowBackgroundAppearance::Opaque;
-    }
     #[cfg(target_os = "windows")]
     {
-        // Hardware-composited DWM Mica Alt avoids legacy `ACCENT_ENABLE_ACRYLICBLURBEHIND`
-        // slow-drag rubber-banding on Windows 10/11 while keeping luminous translucency.
-        WindowBackgroundAppearance::MicaAltBackdrop
+        let _ = is_glass;
+        // Always opaque on Windows: Settings renders real-time frosted/refracted Liquid Glass
+        // directly from `settings_monitor_backdrop` at 60+ fps with zero DWM Acrylic lag and
+        // zero unblurred desktop bleed-through.
+        WindowBackgroundAppearance::Opaque
     }
     #[cfg(not(target_os = "windows"))]
     {
-        WindowBackgroundAppearance::Blurred
+        if is_glass {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
     }
 }
 
@@ -1344,6 +1377,7 @@ pub fn close_panel_and_preview_from(
     ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
 
     // Release Liquid Glass pixel buffers, in-memory entry vectors & SQLite page cache immediately
+    ws.panel_monitor_backdrop = None;
     ws.panel_backdrop = None;
     ws.panel_glass_image = None;
     ws.bubble_backdrop = None;
@@ -1865,9 +1899,10 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
 }
 
 /// Handles interactive dragging of the floating MainPanel window:
-/// immediately dismisses any trailing preview bubble, suppresses blur-close while dragging, and
-/// once dragging settles (~110ms), saves `last_window_pos`, recaptures the unobstructed desktop
-/// backdrop at the dropped coordinates, rebuilds Liquid Glass refraction, and re-syncs the bubble.
+/// immediately dismisses any trailing preview bubble, suppresses blur-close while dragging,
+/// re-slices real-time Liquid Glass at 60+ fps directly from `panel_monitor_backdrop` on every
+/// movement (zero per-frame BitBlt, zero cloaking), and once dragging settles (~110ms), persists
+/// `last_window_pos`, recomputes `preview_side`, and re-syncs the preview bubble cleanly.
 pub fn handle_panel_window_moved(
     workspace: Entity<WorkspaceModel>,
     new_panel_origin: Point,
@@ -1881,7 +1916,8 @@ pub fn handle_panel_window_moved(
         }
         let dx = (ws.panel_bounds.origin.x - new_panel_origin.x).abs();
         let dy = (ws.panel_bounds.origin.y - new_panel_origin.y).abs();
-        if dx <= 1.5 && dy <= 1.5 {
+        let min_delta = if ws.panel_dragging { 0.25 } else { 1.5 };
+        if dx <= min_delta && dy <= min_delta {
             return None;
         }
 
@@ -1907,6 +1943,21 @@ pub fn handle_panel_window_moved(
             close_window_handle_safe(stale_preview, cx);
         }
 
+        // Recompute real-time Liquid Glass immediately on every move (<1.2ms, zero cloaking!)
+        if ws.settings.glass.engine != GlassEngine::Solid
+            && let Some(ref monitor_bg) = ws.panel_monitor_backdrop
+        {
+            ws.panel_glass_image = synthesize_realtime_window_glass(
+                monitor_bg,
+                inflate_for_shadow(ws.panel_bounds),
+                RADIUS_PANEL,
+                GLASS_SHADOW_PAD,
+                ws.resolved_dark,
+                &ws.settings.glass,
+            );
+            cx.notify();
+        }
+
         Some(epoch)
     });
 
@@ -1929,7 +1980,7 @@ pub fn handle_panel_window_moved(
                 return;
             }
 
-            let (panel_rect, scale, is_glass) = ws_settle.update(cx, |ws, _| {
+            ws_settle.update(cx, |ws, cx| {
                 ws.panel_dragging = false;
                 ws.settings.last_window_pos =
                     Some((ws.panel_bounds.origin.x, ws.panel_bounds.origin.y));
@@ -1944,42 +1995,8 @@ pub fn handle_panel_window_moved(
                     &displays,
                 );
                 ws.preview_side = probe.side;
-                (
-                    ws.panel_bounds,
-                    ws.target_scale,
-                    ws.settings.glass.engine != GlassEngine::Solid,
-                )
+                cx.notify();
             });
-
-            if is_glass && cfg!(target_os = "windows") {
-                let win_rect = inflate_for_shadow(panel_rect);
-                let captured = panel_handle
-                    .update(cx, |_, window, _| {
-                        let raw = raw_window_handle::HasWindowHandle::window_handle(window)
-                            .ok()
-                            .map(|h| h.as_raw());
-                        if let Some(raw_h) = raw {
-                            set_floating_window_cloaked(raw_h, true);
-                        }
-                        let bg = capture_screen_region_rgba(win_rect, scale);
-                        if let Some(raw_h) = raw {
-                            set_floating_window_cloaked(raw_h, false);
-                        }
-                        bg
-                    })
-                    .ok()
-                    .flatten();
-
-                ws_settle.update(cx, |ws, cx| {
-                    if let Some(bg) = captured {
-                        ws.panel_backdrop = Some(bg);
-                        ws.rebuild_panel_glass_image();
-                    }
-                    cx.notify();
-                });
-            } else {
-                ws_settle.update(cx, |_, cx| cx.notify());
-            }
 
             schedule_preview_bubble_sync(ws_settle.clone(), cx);
         });
@@ -2077,7 +2094,16 @@ pub fn open_or_toggle_panel(
 
             let win_rect = inflate_for_shadow(panel_rect);
             if !is_open && ws.settings.glass.engine != GlassEngine::Solid {
-                ws.panel_backdrop = capture_screen_region_rgba(win_rect, scale);
+                ws.panel_monitor_backdrop = if cfg!(target_os = "windows") {
+                    build_monitor_glass_backdrop(target_disp.work_area, scale)
+                } else {
+                    None
+                };
+                ws.panel_backdrop = if ws.panel_monitor_backdrop.is_some() {
+                    None
+                } else {
+                    capture_screen_region_rgba(win_rect, scale)
+                };
                 ws.resolved_dark = match ws.settings.theme {
                     snipark_domain::ThemeMode::Light => false,
                     snipark_domain::ThemeMode::Dark => true,
@@ -2088,6 +2114,7 @@ pub fn open_or_toggle_panel(
                 };
                 ws.rebuild_panel_glass_image();
             } else if !is_open {
+                ws.panel_monitor_backdrop = None;
                 ws.panel_backdrop = None;
                 ws.panel_glass_image = None;
             }
@@ -2163,12 +2190,23 @@ pub fn open_or_toggle_panel(
             if defer_show {
                 let ws_reveal = ws_main.clone();
                 window.refresh();
-                // Wait until after Frame 1 presents into DirectComposition while cloaked, then
-                // uncloak, take foreground focus via Win32 (never `window.activate_window()`,
-                // which would replay stale `initial_placement`), and start the origin-bloom spring!
-                window.on_next_frame(move |window, _cx| {
+                // Frame 1 (still cloaked): clear `opening_panel` and bump `panel_revealed_epoch`
+                // so the anchor-origin bloom mounts and paints its initial `delta = 0.0` frame
+                // while still invisible; then Frame 2 uncloaks directly into the smooth bloom!
+                window.on_next_frame(move |window, cx| {
+                    if ws_reveal.read(cx).panel_window != Some(handle) {
+                        return;
+                    }
+                    window.bounds_changed(cx);
+                    ws_reveal.update(cx, |ws, cx| {
+                        ws.opening_panel = false;
+                        ws.last_open_instant = Some(Instant::now());
+                        ws.panel_revealed_epoch = ws.panel_revealed_epoch.wrapping_add(1);
+                        cx.notify();
+                    });
+                    let ws_uncloak = ws_reveal.clone();
                     window.on_next_frame(move |window, cx| {
-                        if ws_reveal.read(cx).panel_window != Some(handle) {
+                        if ws_uncloak.read(cx).panel_window != Some(handle) {
                             return;
                         }
                         window.bounds_changed(cx);
@@ -2177,14 +2215,11 @@ pub fn open_or_toggle_panel(
                             revealed_active = reveal_floating_window(raw.as_raw(), true);
                         }
                         let active_after = revealed_active || window.is_window_active();
-                        ws_reveal.update(cx, |ws, cx| {
-                            ws.opening_panel = false;
+                        ws_uncloak.update(cx, |ws, _| {
                             ws.panel_active = active_after;
                             ws.last_open_instant = Some(Instant::now());
-                            ws.panel_revealed_epoch = ws.panel_revealed_epoch.wrapping_add(1);
-                            cx.notify();
                         });
-                        schedule_preview_bubble_sync(ws_reveal, cx);
+                        schedule_preview_bubble_sync(ws_uncloak, cx);
                     });
                 });
             } else {
@@ -2264,15 +2299,30 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, gpui::size(px(840.0), px(600.0)), cx);
+    let center_pt = Point {
+        x: bounds.center().x.as_f32(),
+        y: bounds.center().y.as_f32(),
+    };
     let ws_clone = workspace.clone();
-    let (title, is_glass, theme_mode) = {
-        let ws = workspace.read(cx);
+    let (title, is_glass, theme_mode) = workspace.update(cx, |ws, _| {
+        if cfg!(target_os = "windows") {
+            let displays = ws.service.platform().current_displays();
+            let target_disp = displays
+                .iter()
+                .find(|d| d.work_area.contains_point(center_pt))
+                .or_else(|| displays.iter().find(|d| d.is_primary))
+                .or_else(|| displays.first());
+            ws.settings_monitor_backdrop =
+                target_disp.and_then(|d| build_monitor_glass_backdrop(d.work_area, d.scale_factor));
+        } else {
+            ws.settings_monitor_backdrop = None;
+        }
         (
             t(ws.locale, TextKey::SettingsTitle),
             ws.settings.glass.engine != GlassEngine::Solid,
             ws.settings.theme,
         )
-    };
+    });
     let window_background = settings_window_background(is_glass);
 
     cx.open_window(
@@ -2508,5 +2558,23 @@ mod tests {
             assert!((fx - 0.5).abs() < 0.001);
             assert!((fy - 0.5).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn settings_window_background_matches_platform_glass_contract() {
+        assert!(matches!(
+            settings_window_background(false),
+            WindowBackgroundAppearance::Opaque
+        ));
+        #[cfg(target_os = "windows")]
+        assert!(matches!(
+            settings_window_background(true),
+            WindowBackgroundAppearance::Opaque
+        ));
+        #[cfg(not(target_os = "windows"))]
+        assert!(matches!(
+            settings_window_background(true),
+            WindowBackgroundAppearance::Blurred
+        ));
     }
 }

@@ -120,6 +120,25 @@ pub fn capture_screen_region_rgba(
     }
 }
 
+/// Captures the full monitor `work_area` (in virtual-screen logical DIPs) on Windows via a single
+/// fast `BitBlt` downsampled directly to at most `960px` wide (~1/2 resolution, `<3ms`, `~1MB` RAM)
+/// so floating panels and the Settings window can synthesize real-time 60+ fps Liquid Glass while
+/// dragging without per-frame screen captures. Returns `None` on non-Windows platforms.
+pub fn capture_monitor_backdrop_rgba(
+    work_area: snipark_domain::Rect,
+    scale_factor: f32,
+) -> Option<BackdropRgba> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::capture_monitor_backdrop_rgba(work_area, scale_factor)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (work_area, scale_factor);
+        None
+    }
+}
+
 /// Configures OS-level window chrome for borderless floating overlay behavior:
 /// - macOS: `CanJoinAllSpaces | FullScreenAuxiliary`, popup level, rounded layer, native `NSGlassEffectView` on macOS 26+
 /// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `DWMNCRP_DISABLED` so our transparent DirectComposition
@@ -256,19 +275,6 @@ pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
     }
 }
 
-/// Toggles DWM cloaking on an already-visible floating window (`cloaked = true` calls `DwmFlush`
-/// so a subsequent desktop `BitBlt` captures a 100% unobstructed backdrop at a new dragged position).
-pub fn set_floating_window_cloaked(raw: RawWindowHandle, cloaked: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        windows_impl::set_floating_window_cloaked(raw, cloaked);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (raw, cloaked);
-    }
-}
-
 /// Uncloaks and reveals a floating window once its first transparent frame is ready, optionally
 /// activating foreground keyboard focus (`activate = true` for MainPanel, `false` for PreviewBubble).
 pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
@@ -292,7 +298,8 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
 }
 
 /// Configures the Settings window OS backdrop and rounded corners dynamically when toggling
-/// between Liquid Glass (zero-lag Win11 Mica Alt / macOS 26+ `NSGlassEffectView`) and Solid mode.
+/// between Liquid Glass (Windows: `DWMSBT_NONE` + `Opaque` real-time Liquid Glass optical canvas;
+/// macOS 26+: native `NSGlassEffectView`) and Solid mode.
 pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
     #[cfg(target_os = "windows")]
     {

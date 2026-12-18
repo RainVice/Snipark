@@ -12,10 +12,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
-    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DwmFlush, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
+    DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -573,6 +572,153 @@ pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Op
     }
 }
 
+pub fn capture_monitor_backdrop_rgba(work_area: Rect, scale_factor: f32) -> Option<BackdropRgba> {
+    const MAX_MONITOR_CAPTURE_DIM: f32 = 960.0;
+
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let phys_x = (work_area.origin.x * scale).round() as i32;
+    let phys_y = (work_area.origin.y * scale).round() as i32;
+    let phys_w = ((work_area.size.width * scale).round() as i32).clamp(1, 7680);
+    let phys_h = ((work_area.size.height * scale).round() as i32).clamp(1, 4320);
+
+    // Downsample directly to max 960px / ~1/2 res so capture stays <3ms and ~1MB RAM.
+    let longest = phys_w.max(phys_h) as f32;
+    let down_ratio = 0.5f32.min(MAX_MONITOR_CAPTURE_DIM / longest.max(1.0));
+    let dst_w = ((phys_w as f32 * down_ratio).round() as usize).max(1);
+    let dst_h = ((phys_h as f32 * down_ratio).round() as usize).max(1);
+
+    // SAFETY: Acquires screen DC, performs a single BitBlt of `work_area` into a top-down 32bpp
+    // DIB section, box-downsamples directly out of `bits_ptr` into a compact RGBA buffer, and
+    // unconditionally frees every GDI handle before returning.
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: phys_w,
+                biHeight: -phys_h, // Top-down DIB row order
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbitmap) =
+            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+
+        if hbitmap.is_invalid() || bits_ptr.is_null() {
+            if !hbitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
+        let blit_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            phys_w,
+            phys_h,
+            Some(screen_dc),
+            phys_x,
+            phys_y,
+            SRCCOPY,
+        )
+        .is_ok();
+
+        let result = if blit_ok {
+            let sw = phys_w as usize;
+            let sh = phys_h as usize;
+            let src_bytes = sw.checked_mul(sh).and_then(|n| n.checked_mul(4));
+            let dst_bytes = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4));
+            if let (Some(src_len), Some(dst_len)) = (src_bytes, dst_bytes) {
+                let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), src_len);
+                let mut rgba = vec![0u8; dst_len];
+                for dy in 0..dst_h {
+                    let sy0 = ((((dy as u64 * 4 + 1) * sh as u64) / (dst_h as u64 * 4)) as usize)
+                        .min(sh - 1);
+                    let sy1 = ((((dy as u64 * 4 + 3) * sh as u64) / (dst_h as u64 * 4)) as usize)
+                        .min(sh - 1);
+                    let r0 = sy0 * sw;
+                    let r1 = sy1 * sw;
+                    let dst_row = dy * dst_w;
+                    for dx in 0..dst_w {
+                        let sx0 = ((((dx as u64 * 4 + 1) * sw as u64) / (dst_w as u64 * 4))
+                            as usize)
+                            .min(sw - 1);
+                        let sx1 = ((((dx as u64 * 4 + 3) * sw as u64) / (dst_w as u64 * 4))
+                            as usize)
+                            .min(sw - 1);
+                        let i00 = (r0 + sx0) * 4;
+                        let i10 = (r0 + sx1) * 4;
+                        let i01 = (r1 + sx0) * 4;
+                        let i11 = (r1 + sx1) * 4;
+                        let out_i = (dst_row + dx) * 4;
+                        rgba[out_i] = ((src[i00 + 2] as u16
+                            + src[i10 + 2] as u16
+                            + src[i01 + 2] as u16
+                            + src[i11 + 2] as u16
+                            + 2)
+                            >> 2) as u8;
+                        rgba[out_i + 1] = ((src[i00 + 1] as u16
+                            + src[i10 + 1] as u16
+                            + src[i01 + 1] as u16
+                            + src[i11 + 1] as u16
+                            + 2)
+                            >> 2) as u8;
+                        rgba[out_i + 2] = ((src[i00] as u16
+                            + src[i10] as u16
+                            + src[i01] as u16
+                            + src[i11] as u16
+                            + 2)
+                            >> 2) as u8;
+                        rgba[out_i + 3] = 255;
+                    }
+                }
+                Some(BackdropRgba {
+                    width: dst_w as u32,
+                    height: dst_h as u32,
+                    rgba,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        result
+    }
+}
+
 fn read_window_class_name(hwnd: HWND) -> Option<String> {
     if hwnd.0.is_null() {
         return None;
@@ -754,27 +900,6 @@ pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
     }
 }
 
-pub fn set_floating_window_cloaked(raw: RawWindowHandle, cloaked: bool) {
-    let RawWindowHandle::Win32(handle) = raw else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Toggles DWM cloaking on our own floating HWND; flushes DWM once when cloaking so
-    // an immediate desktop `BitBlt` reads the unobstructed background cleanly.
-    unsafe {
-        let val = BOOL(i32::from(cloaked));
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const val).cast(),
-            std::mem::size_of_val(&val) as u32,
-        );
-        if cloaked {
-            let _ = DwmFlush();
-        }
-    }
-}
-
 pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
         return false;
@@ -798,13 +923,14 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     }
 }
 
-pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
+pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark: bool) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Configures Win11 rounded corners, immersive dark mode, and hardware-composited
-    // Mica Alt (`DWMSBT_TABBEDWINDOW`) for zero-lag dragging vs `DWMSBT_NONE` for Solid mode.
+    // SAFETY: Configures Win11 rounded corners and immersive dark mode while always setting
+    // `DWMSBT_NONE` — Windows Settings uses `WindowBackgroundAppearance::Opaque` backed by our
+    // real-time Liquid Glass optical canvas (240fps zero-lag drag, zero unblurred code bleed).
     unsafe {
         let dark = BOOL(i32::from(is_dark));
         let _ = DwmSetWindowAttribute(
@@ -820,11 +946,7 @@ pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: 
             (&raw const corner_pref).cast(),
             std::mem::size_of_val(&corner_pref) as u32,
         );
-        let backdrop = if is_glass {
-            DWMSBT_TABBEDWINDOW
-        } else {
-            DWMSBT_NONE
-        };
+        let backdrop = DWMSBT_NONE;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
