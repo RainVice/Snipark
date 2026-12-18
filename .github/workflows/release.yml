@@ -1,0 +1,77 @@
+name: Publish GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      title:
+        description: "Release title (e.g. Snipark v0.1.0)"
+        required: true
+        type: string
+      source_run_id:
+        description: "Completed CI & Package Snipark run ID to pull verified artifacts from"
+        required: true
+        type: string
+      target_sha:
+        description: "Git commit SHA or branch to tag"
+        required: false
+        default: "main"
+        type: string
+      notes:
+        description: "Release notes Markdown (leave empty for auto-generated notes)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    name: Publish GitHub Release (${{ inputs.tag }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified Windows & macOS artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh run download "${{ inputs.source_run_id }}" -R "${{ github.repository }}" -D release-assets
+          find release-assets -type f -exec ls -lh {} +
+
+      - name: Publish GitHub Release with all platform assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TITLE: ${{ inputs.title }}
+          RELEASE_TARGET: ${{ inputs.target_sha }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          mapfile -t ASSETS < <(find release-assets -type f | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found in run ${{ inputs.source_run_id }}" >&2
+            exit 1
+          fi
+
+          if [ -n "${RELEASE_NOTES}" ]; then
+            printf '%s\n' "${RELEASE_NOTES}" > release-notes.md
+            gh release create "${RELEASE_TAG}" \
+              -R "${{ github.repository }}" \
+              --target "${RELEASE_TARGET}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              "${ASSETS[@]}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              -R "${{ github.repository }}" \
+              --target "${RELEASE_TARGET}" \
+              --title "${RELEASE_TITLE}" \
+              --generate-notes \
+              "${ASSETS[@]}"
+          fi
