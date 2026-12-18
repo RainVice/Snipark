@@ -7,7 +7,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use snipark_domain::{
-    AppSettings, Category, ClipboardSnapshot, ContentKind, Entry, EntryId, IngestOutcome,
+    AppSettings, Category, ClipboardSnapshot, ContentKind, Entry, EntryId, FileRef, IngestOutcome,
     KeybindingProfile, Representation, RepresentationPayload, ResolvedLocale, RetentionLimits,
     SourceApp, SourceConfidence, SourceMethod, build_summary, classify_representations,
     compute_payload_hash, current_platform_tag,
@@ -20,7 +20,8 @@ use snipark_translation::{OpenAiCompatibleTranslator, TranslationRequest, Transl
 
 use crate::error::AppError;
 use crate::ports::{
-    ClipboardWritePayload, PasteResult, PlatformClipboardBridge, TargetWindowContext,
+    ClipboardWritePayload, PasteResult, PlatformClipboardBridge, TargetInputKind,
+    TargetWindowContext,
 };
 
 const MAX_ECHO_RECORDS: usize = 16;
@@ -408,6 +409,15 @@ impl ClipboardService {
     }
 
     /// Copies an entry to the OS clipboard (with echo suppression) and optionally triggers paste.
+    ///
+    /// Smart target-aware routing when `perform_paste` is true:
+    /// - `TargetInputKind::PlainTextOnly` (terminals, Notepad, Win32 Edit, URL/search bars):
+    ///   converts `Image` and `File` entries into their local filesystem path(s) as Unicode text.
+    /// - `TargetInputKind::FileManager` (Explorer / Finder):
+    ///   attaches the local `.png` attachment path in `file_paths` alongside `image_png` so
+    ///   screenshots can be pasted directly as files into folders.
+    /// - `plain_only == true` (`Shift+Enter`): always outputs plain text (local attachment path for
+    ///   images, newline-separated paths for files, stripped plain text for rich text).
     pub fn copy_or_paste_entry(
         &self,
         id: &EntryId,
@@ -415,32 +425,43 @@ impl ClipboardService {
         perform_paste: bool,
         target: Option<&TargetWindowContext>,
     ) -> Result<PasteResult, AppError> {
-        let (entry, image_bytes) = {
+        let (entry, image_bytes, image_disk_path) = {
             let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
             let Some(entry) = storage.get_entry(id)? else {
                 return Err(AppError::ClipboardFailed("entry not found".into()));
             };
-            let img = entry
-                .image_attachment()
-                .and_then(|att| storage.attachments().read_bytes(&att.rel_path).ok());
-            (entry, img)
+            let img_att = entry.image_attachment();
+            let img = img_att.and_then(|att| storage.attachments().read_bytes(&att.rel_path).ok());
+            let img_path = img_att
+                .and_then(|att| storage.attachments().resolve_path(&att.rel_path).ok())
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned());
+            (entry, img, img_path)
         };
+
+        let target_kind = if perform_paste {
+            target.map(|t| t.input_kind).unwrap_or_default()
+        } else {
+            TargetInputKind::RichOrUnknown
+        };
+        let force_path_for_media =
+            plain_only || (perform_paste && target_kind == TargetInputKind::PlainTextOnly);
 
         let token = Uuid::new_v4().to_string();
         let mut plain_text = None;
         let mut html = None;
         let mut rtf = None;
-        let mut file_paths = None;
+        let mut file_paths: Option<Vec<String>> = None;
 
         for rep in &entry.representations {
             match &rep.payload {
                 RepresentationPayload::PlainText { text } => plain_text = Some(text.clone()),
                 RepresentationPayload::Html { html: h } if !plain_only => html = Some(h.clone()),
                 RepresentationPayload::Rtf { rtf: r } if !plain_only => rtf = Some(r.clone()),
-                RepresentationPayload::FileList { files } if !plain_only => {
+                RepresentationPayload::FileList { files } if !force_path_for_media => {
                     file_paths = Some(files.iter().map(|f| f.path.clone()).collect());
                 }
-                RepresentationPayload::FileList { files } if plain_only => {
+                RepresentationPayload::FileList { files } if force_path_for_media => {
                     plain_text = Some(
                         files
                             .iter()
@@ -453,25 +474,89 @@ impl ClipboardService {
             }
         }
 
+        let mut image_png = None;
+        let mut effective_plain_only = plain_only;
+        if let Some(bytes) = image_bytes {
+            if force_path_for_media {
+                if let Some(path) = image_disk_path {
+                    plain_text = Some(path);
+                    effective_plain_only = true;
+                } else if !plain_only {
+                    // Fallback to image payload if disk attachment path is unavailable
+                    image_png = Some(bytes);
+                }
+            } else {
+                image_png = Some(bytes);
+                if target_kind == TargetInputKind::FileManager
+                    && file_paths.is_none()
+                    && let Some(path) = image_disk_path
+                {
+                    file_paths = Some(vec![path]);
+                }
+            }
+        } else if force_path_for_media && file_paths.is_none() && plain_text.is_some() {
+            effective_plain_only = true;
+        }
+
+        let echo_hash = if effective_plain_only
+            && image_png.is_none()
+            && file_paths.is_none()
+            && let Some(ref text) = plain_text
+        {
+            let reps = vec![Representation::plain_text(text.as_str())];
+            compute_payload_hash(classify_representations(&reps), &reps)
+        } else if let Some(ref paths) = file_paths
+            && entry.kind == ContentKind::Image
+        {
+            let files: Vec<FileRef> = paths
+                .iter()
+                .map(|p| {
+                    let name = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(p)
+                        .to_string();
+                    FileRef {
+                        path: p.clone(),
+                        name,
+                    }
+                })
+                .collect();
+            let reps = vec![Representation::file_list(files)];
+            compute_payload_hash(ContentKind::File, &reps)
+        } else {
+            entry.payload_hash.clone()
+        };
+
         let payload = ClipboardWritePayload {
             plain_text,
             html,
             rtf,
-            image_png: if plain_only { None } else { image_bytes },
+            image_png,
             file_paths,
             operation_token: token.clone(),
         };
 
-        let receipt = match self.platform.write_clipboard(&payload, plain_only) {
+        let receipt = match self
+            .platform
+            .write_clipboard(&payload, effective_plain_only)
+        {
             Ok(r) => r,
             Err(err) => return Ok(PasteResult::WriteFailed(err)),
         };
 
         self.register_self_write(
-            receipt.operation_token,
+            receipt.operation_token.clone(),
             receipt.sequence_number,
-            entry.payload_hash,
+            echo_hash.clone(),
         );
+        if echo_hash != entry.payload_hash {
+            self.register_self_write(
+                receipt.operation_token,
+                receipt.sequence_number,
+                entry.payload_hash,
+            );
+        }
 
         if perform_paste {
             Ok(self.platform.paste_into_target(target))
@@ -1035,5 +1120,211 @@ mod tests {
         assert!(!json.contains(secret_text));
         assert!(!json.contains("sk-super-secret-token-999"));
         assert_eq!(report.entry_count, 1);
+    }
+
+    #[test]
+    fn smart_paste_routes_images_and_files_by_target_input_kind() {
+        #[derive(Default)]
+        struct RecordingBridge {
+            writes: Mutex<Vec<(ClipboardWritePayload, bool)>>,
+        }
+
+        impl PlatformClipboardBridge for RecordingBridge {
+            fn write_clipboard(
+                &self,
+                payload: &ClipboardWritePayload,
+                plain_only: bool,
+            ) -> Result<crate::ports::ClipboardWriteReceipt, String> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((payload.clone(), plain_only));
+                Ok(crate::ports::ClipboardWriteReceipt {
+                    operation_token: payload.operation_token.clone(),
+                    sequence_number: None,
+                })
+            }
+
+            fn paste_into_target(
+                &self,
+                _expected_target: Option<&TargetWindowContext>,
+            ) -> PasteResult {
+                PasteResult::Pasted
+            }
+
+            fn restore_target_focus(&self, _expected_target: Option<&TargetWindowContext>) -> bool {
+                true
+            }
+
+            fn capture_target_context(&self) -> Option<TargetWindowContext> {
+                None
+            }
+
+            fn current_displays(&self) -> Vec<snipark_domain::DisplayWorkArea> {
+                Vec::new()
+            }
+
+            fn caret_or_cursor_anchor(
+                &self,
+            ) -> (Option<snipark_domain::Rect>, Option<snipark_domain::Point>) {
+                (None, None)
+            }
+
+            fn apply_launch_at_login(&self, _enabled: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let bridge = Arc::new(RecordingBridge::default());
+        let svc = ClipboardService::new(
+            storage,
+            Arc::new(MemorySecretStore::default()),
+            bridge.clone(),
+        )
+        .unwrap();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 120, 220, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let img_id = match svc
+            .ingest(ClipboardSnapshot {
+                representations: vec![Representation::image_bytes(png_bytes, 4, 4, "image/png")],
+                captured_at: Utc::now(),
+                source_app: None,
+                source_method: SourceMethod::ClipboardOwner,
+                source_confidence: SourceConfidence::Exact,
+                is_sensitive: false,
+                operation_token: None,
+                sequence_number: None,
+            })
+            .unwrap()
+        {
+            IngestOutcome::Created(id) => id,
+            other => panic!("expected image Created, got {other:?}"),
+        };
+
+        let file_id = match svc
+            .ingest(ClipboardSnapshot {
+                representations: vec![Representation::file_list(vec![FileRef {
+                    path: "C:\\Temp\\demo.pdf".into(),
+                    name: "demo.pdf".into(),
+                }])],
+                captured_at: Utc::now(),
+                source_app: None,
+                source_method: SourceMethod::ClipboardOwner,
+                source_confidence: SourceConfidence::Exact,
+                is_sensitive: false,
+                operation_token: None,
+                sequence_number: None,
+            })
+            .unwrap()
+        {
+            IngestOutcome::Created(id) => id,
+            other => panic!("expected file Created, got {other:?}"),
+        };
+
+        let rich_target = TargetWindowContext {
+            window_token: 1,
+            process_id: 100,
+            app_name: Some("WeChat".into()),
+            focus_child_token: None,
+            input_kind: TargetInputKind::RichOrUnknown,
+        };
+        let plain_target = TargetWindowContext {
+            window_token: 2,
+            process_id: 200,
+            app_name: Some("WindowsTerminal".into()),
+            focus_child_token: None,
+            input_kind: TargetInputKind::PlainTextOnly,
+        };
+        let fm_target = TargetWindowContext {
+            window_token: 3,
+            process_id: 300,
+            app_name: Some("explorer".into()),
+            focus_child_token: None,
+            input_kind: TargetInputKind::FileManager,
+        };
+
+        // 1. Image -> Rich target: native image_png, NO plain_text pollution
+        svc.copy_or_paste_entry(&img_id, false, true, Some(&rich_target))
+            .unwrap();
+        // 2. Image -> PlainTextOnly target: automatic local .png disk path as plain_text!
+        svc.copy_or_paste_entry(&img_id, false, true, Some(&plain_target))
+            .unwrap();
+        // 3. Image -> FileManager target: both file_paths (.png) and image_png!
+        svc.copy_or_paste_entry(&img_id, false, true, Some(&fm_target))
+            .unwrap();
+        // 4. Image + Shift+Enter (plain_only) -> Rich target: local .png disk path!
+        svc.copy_or_paste_entry(&img_id, true, true, Some(&rich_target))
+            .unwrap();
+        // 5. File -> Rich target: native file_paths (CF_HDROP)
+        svc.copy_or_paste_entry(&file_id, false, true, Some(&rich_target))
+            .unwrap();
+        // 6. File -> PlainTextOnly target: automatic path text!
+        svc.copy_or_paste_entry(&file_id, false, true, Some(&plain_target))
+            .unwrap();
+
+        let writes = bridge.writes.lock().unwrap();
+        assert_eq!(writes.len(), 6);
+
+        // 1. Rich image
+        assert!(writes[0].0.image_png.is_some());
+        assert!(writes[0].0.plain_text.is_none());
+        assert!(writes[0].0.file_paths.is_none());
+        assert!(!writes[0].1);
+
+        // 2. PlainTextOnly image -> .png path
+        assert!(writes[1].0.image_png.is_none());
+        assert!(
+            writes[1]
+                .0
+                .plain_text
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".png"))
+        );
+        assert!(writes[1].1);
+
+        // 3. FileManager image -> file_paths + image_png
+        assert!(writes[2].0.image_png.is_some());
+        assert!(
+            writes[2]
+                .0
+                .file_paths
+                .as_ref()
+                .is_some_and(|v| v.len() == 1 && v[0].ends_with(".png"))
+        );
+
+        // 4. Shift+Enter image -> .png path
+        assert!(writes[3].0.image_png.is_none());
+        assert!(
+            writes[3]
+                .0
+                .plain_text
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".png"))
+        );
+        assert!(writes[3].1);
+
+        // 5. Rich file -> file_paths
+        assert_eq!(
+            writes[4].0.file_paths.as_deref(),
+            Some(&["C:\\Temp\\demo.pdf".to_string()][..])
+        );
+        assert!(writes[4].0.plain_text.is_none());
+
+        // 6. PlainTextOnly file -> plain_text path
+        assert_eq!(
+            writes[5].0.plain_text.as_deref(),
+            Some("C:\\Temp\\demo.pdf")
+        );
+        assert!(writes[5].0.file_paths.is_none());
     }
 }

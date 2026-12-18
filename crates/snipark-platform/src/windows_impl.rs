@@ -12,8 +12,10 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -33,8 +35,8 @@ use windows::Win32::System::Memory::{
     SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Ole::{
-    CF_DIB, CF_HDROP, CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound,
-    SafeArrayGetUBound, SafeArrayUnaccessData,
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Registry::{
@@ -49,7 +51,7 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromWindow, CUIAutomation8, IAccessible, IUIAutomation2,
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
-    TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId,
+    TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -59,26 +61,32 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_MESSAGE, HWND_TOPMOST, MSG, OBJID_CARET, PostThreadMessageW, RegisterClassW,
+    DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed, MSG,
+    OBJID_CARET, PostThreadMessageW, RegisterClassW, SW_MAXIMIZE, SW_NORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
+    USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, Interface, PWSTR, w};
 
 use snipark_application::positioner::{physical_point_to_logical, physical_rect_to_logical};
 use snipark_application::{
     ClipboardWritePayload, ClipboardWriteReceipt, PasteResult, PlatformClipboardBridge,
-    TargetWindowContext,
+    TargetInputKind, TargetWindowContext,
 };
 use snipark_domain::{
     ClipboardSnapshot, DisplayWorkArea, FileRef, GlassSettings, Point, Rect, Representation,
     SourceApp, SourceConfidence, SourceMethod,
 };
 
-use crate::{BackdropRgba, ListenerEvent};
+use crate::{
+    BackdropRgba, ListenerEvent, classify_target_input_kind, encode_hdrop_bytes,
+    encode_png_to_dib_and_dibv5,
+};
 
 const MAX_OPEN_RETRIES: usize = 5;
 const MAX_SINGLE_READ_BYTES: usize = 35 * 1024 * 1024;
@@ -135,11 +143,41 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
                 }
             }
 
+            if !plain_only
+                && let Some(paths) = &payload.file_paths
+                && let Some(hdrop_bytes) = encode_hdrop_bytes(paths)
+            {
+                let hmem = alloc_global_bytes(&hdrop_bytes)?;
+                let _ = SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(hmem.0)));
+
+                // Signal DROPEFFECT_COPY (1) so Explorer, chat apps, and Chromium accept file pastes
+                let fmt_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                if fmt_effect != 0 {
+                    let effect_bytes = 1u32.to_le_bytes();
+                    if let Ok(heff) = alloc_global_bytes(&effect_bytes) {
+                        let _ = SetClipboardData(fmt_effect, Some(HANDLE(heff.0)));
+                    }
+                }
+            }
+
             if !plain_only && let Some(png) = &payload.image_png {
+                // Emit ALL THREE standard Windows image formats so every rich-text, chat, office,
+                // browser, and legacy Win32 app pastes images seamlessly:
+                // 1. Registered "PNG" (lossless alpha for Chromium / Electron / Office / Discord)
                 let fmt_png = RegisterClipboardFormatW(w!("PNG"));
                 if fmt_png != 0 {
                     let hmem = alloc_global_bytes(png)?;
                     let _ = SetClipboardData(fmt_png, Some(HANDLE(hmem.0)));
+                }
+
+                // 2. CF_DIBV5 (32-bit BGRA with alpha) + CF_DIB (24-bit BGR, auto-synthesizes CF_BITMAP)
+                if let Some((dib, dibv5)) = encode_png_to_dib_and_dibv5(png) {
+                    if let Ok(hdibv5) = alloc_global_bytes(&dibv5) {
+                        let _ = SetClipboardData(u32::from(CF_DIBV5.0), Some(HANDLE(hdibv5.0)));
+                    }
+                    if let Ok(hdib) = alloc_global_bytes(&dib) {
+                        let _ = SetClipboardData(u32::from(CF_DIB.0), Some(HANDLE(hdib.0)));
+                    }
                 }
             }
 
@@ -157,11 +195,11 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
         };
         let target_hwnd = HWND(target.window_token as *mut core::ffi::c_void);
 
-        // SAFETY: Standard Win32 foreground restoration and target validation.
-        unsafe {
-            let _ = SetForegroundWindow(target_hwnd);
-            std::thread::sleep(Duration::from_millis(35));
+        let _ = self.restore_target_focus(Some(target));
+        std::thread::sleep(Duration::from_millis(35));
 
+        // SAFETY: Standard Win32 foreground validation and Ctrl+V keystroke injection.
+        unsafe {
             let current_fg = GetForegroundWindow();
             if current_fg != target_hwnd {
                 return PasteResult::CopiedOnlyFallback(
@@ -191,23 +229,120 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
         }
     }
 
+    fn restore_target_focus(&self, expected_target: Option<&TargetWindowContext>) -> bool {
+        let Some(target) = expected_target else {
+            return false;
+        };
+        if target.window_token == 0 {
+            return false;
+        }
+        let target_hwnd = HWND(target.window_token as *mut core::ffi::c_void);
+
+        // SAFETY: Validates target HWND + PID before restoring foreground focus cleanly without
+        // clobbering the target thread's own internal caret / focus child state.
+        unsafe {
+            if !IsWindow(Some(target_hwnd)).as_bool() {
+                return false;
+            }
+            let mut target_pid = 0u32;
+            let target_tid = GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
+            if target_tid == 0 || target_pid != target.process_id {
+                return false;
+            }
+
+            // Direct transfer works immediately while Snipark owns foreground permission
+            let _ = SetForegroundWindow(target_hwnd);
+
+            if GetForegroundWindow() != target_hwnd {
+                let cur_tid = GetCurrentThreadId();
+                let fg = GetForegroundWindow();
+                let fg_tid = if !fg.0.is_null() {
+                    GetWindowThreadProcessId(fg, None)
+                } else {
+                    0
+                };
+                let attach_tid = if fg_tid != 0 && fg_tid != cur_tid {
+                    fg_tid
+                } else {
+                    target_tid
+                };
+                let attached = attach_tid != 0
+                    && attach_tid != cur_tid
+                    && AttachThreadInput(attach_tid, cur_tid, true).as_bool();
+                let _ = BringWindowToTop(target_hwnd);
+                let _ = SetForegroundWindow(target_hwnd);
+                if attached {
+                    let _ = AttachThreadInput(attach_tid, cur_tid, false);
+                }
+            }
+
+            if GetForegroundWindow() != target_hwnd {
+                return false;
+            }
+
+            // Only re-assert child focus if the target thread lost its focused child HWND
+            if let Some(child_tok) = target.focus_child_token
+                && child_tok != 0
+            {
+                let child_hwnd = HWND(child_tok as *mut core::ffi::c_void);
+                let mut info = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                let focus_missing =
+                    GetGUIThreadInfo(target_tid, &mut info).is_ok() && info.hwndFocus.0.is_null();
+                if focus_missing
+                    && IsWindow(Some(child_hwnd)).as_bool()
+                    && GetWindowThreadProcessId(child_hwnd, None) == target_tid
+                {
+                    let cur_tid = GetCurrentThreadId();
+                    let attached = target_tid != cur_tid
+                        && AttachThreadInput(target_tid, cur_tid, true).as_bool();
+                    let _ = SetFocus(Some(child_hwnd));
+                    if attached {
+                        let _ = AttachThreadInput(target_tid, cur_tid, false);
+                    }
+                }
+            }
+
+            true
+        }
+    }
+
     fn capture_target_context(&self) -> Option<TargetWindowContext> {
-        // SAFETY: Read-only query of foreground window and its owning process metadata.
+        // SAFETY: Read-only query of foreground window, GUI thread focus child, and UIA control kind.
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() {
                 return None;
             }
             let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == 0 || pid == std::process::id() {
                 return None;
             }
             let app_name = query_process_app(pid).map(|a| a.display_name);
+
+            let mut focus_child_hwnd: Option<HWND> = None;
+            if tid != 0 {
+                let mut info = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.0.is_null() {
+                    focus_child_hwnd = Some(info.hwndFocus);
+                }
+            }
+
+            let input_kind =
+                detect_windows_target_input_kind(hwnd, focus_child_hwnd, app_name.as_deref());
+
             Some(TargetWindowContext {
                 window_token: hwnd.0 as usize as u64,
                 process_id: pid,
                 app_name,
+                focus_child_token: focus_child_hwnd.map(|h| h.0 as usize as u64),
+                input_kind,
             })
         }
     }
@@ -418,18 +553,105 @@ pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Op
     }
 }
 
-pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool, _glass: &GlassSettings) {
+fn read_window_class_name(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    // SAFETY: Read-only Win32 window class query into a stack buffer.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn detect_windows_target_input_kind(
+    top_hwnd: HWND,
+    focus_child_hwnd: Option<HWND>,
+    app_name: Option<&str>,
+) -> TargetInputKind {
+    let win_cls = read_window_class_name(top_hwnd);
+    let child_cls = focus_child_hwnd.and_then(read_window_class_name);
+
+    // Fast path: dedicated terminals, Notepad, classic Win32 Edit/Scintilla need no COM call
+    let fast_check = classify_target_input_kind(
+        app_name,
+        win_cls.as_deref(),
+        child_cls.as_deref(),
+        None,
+        None,
+        None,
+        false,
+        false,
+    );
+    if fast_check == TargetInputKind::PlainTextOnly {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    // Bounded 40ms UIA inspection of the currently focused control (e.g. Omnibox, searchbox,
+    // Explorer address bar, single-line ValuePattern Edit) while keeping rich/AI chat boxes intact.
+    let mut uia_ctrl_type: Option<i32> = None;
+    let mut uia_cls: Option<String> = None;
+    let mut uia_aria: Option<String> = None;
+    let mut has_value = false;
+    let mut has_text = false;
+
+    // SAFETY: Read-only UIA query with tight 40ms COM timeouts.
+    if let Ok(automation) = unsafe {
+        CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+    } {
+        let _ = unsafe { automation.SetConnectionTimeout(40) };
+        let _ = unsafe { automation.SetTransactionTimeout(40) };
+        if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
+            uia_ctrl_type = unsafe { focused.CurrentControlType() }.ok().map(|id| id.0);
+            uia_cls = unsafe { focused.CurrentClassName() }
+                .ok()
+                .map(|b| b.to_string())
+                .filter(|s| !s.is_empty());
+            uia_aria = unsafe { focused.CurrentAriaRole() }
+                .ok()
+                .map(|b| b.to_string())
+                .filter(|s| !s.is_empty());
+            has_value = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.is_ok();
+            has_text = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }.is_ok()
+                || unsafe { focused.GetCurrentPattern(UIA_TextPattern2Id) }.is_ok();
+        }
+    }
+
+    classify_target_input_kind(
+        app_name,
+        win_cls.as_deref(),
+        child_cls.as_deref(),
+        uia_ctrl_type,
+        uia_cls.as_deref(),
+        uia_aria.as_deref(),
+        has_value,
+        has_text,
+    )
+}
+
+pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, _glass: &GlassSettings) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Valid Win32 HWND provided by GPUI; applies tool-window + topmost style and
-    // disables DWM non-client chrome so our transparent DirectComposition Liquid Glass surface
-    // owns exact anti-aliased rounded corners and soft drop shadow with zero square grey frame.
+    // SAFETY: Valid Win32 HWND provided by GPUI; converts to borderless WS_POPUP + tool/topmost
+    // window (with WS_EX_NOACTIVATE for preview bubbles so they never steal focus or perturb
+    // Z-order) and disables DWM non-client chrome to eliminate any top white border line.
     unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next_style = ex_style | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_TOPMOST.0 as isize);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let next_win_style =
+            (cur_style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next_win_style as usize as isize);
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let mut next_ex_style = ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        if is_bubble {
+            next_ex_style |= WS_EX_NOACTIVATE.0;
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex_style as usize as isize);
 
         let ncrp = DWMNCRP_DISABLED;
         let _ = DwmSetWindowAttribute(
@@ -465,25 +687,109 @@ pub fn configure_floating_window(raw: RawWindowHandle, _is_bubble: bool, _glass:
     }
 }
 
+pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Cloaks the HWND from DWM composition while marking it visible so GPUI renders
+    // Frame 1 into the transparent DirectComposition swapchain with zero white border flash.
+    unsafe {
+        let cloak = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const cloak).cast(),
+            std::mem::size_of_val(&cloak) as u32,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Uncloaks the already-rendered transparent surface and optionally activates it.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let uncloak = BOOL(0);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const uncloak).cast(),
+            std::mem::size_of_val(&uncloak) as u32,
+        );
+    }
+    if activate {
+        force_activate_floating_window(raw)
+    } else {
+        false
+    }
+}
+
+pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Configures Win11 rounded corners, immersive dark mode, and live Acrylic vs Solid
+    // system backdrop on our Settings window HWND.
+    unsafe {
+        let dark = BOOL(i32::from(is_dark));
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner_pref).cast(),
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let backdrop = if is_glass {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const backdrop).cast(),
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+    }
+}
+
+pub fn toggle_window_maximize(raw: RawWindowHandle) -> bool {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return false;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Standard Win32 maximize/restore toggle on our own Settings window HWND.
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_NORMAL);
+        } else {
+            let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        }
+    }
+    true
+}
+
 pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
         return false;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Temporarily attaches our input queue to the foreground thread so Win32 permits
-    // immediate foreground + keyboard focus activation (cleanly surfacing Snipark and dismissing
-    // Windows Search) without requiring GPUI's asynchronous synthetic Alt-key hack.
+    // SAFETY: Promotes our floating panel to foreground. Detaches `AttachThreadInput` BEFORE
+    // calling `SetFocus(hwnd)` so the previous foreground thread's own `hwndFocus` caret record
+    // is never wiped when Snipark later restores focus on Esc/dismiss.
     unsafe {
-        let fg = GetForegroundWindow();
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let attached =
-            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
-
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -493,14 +799,30 @@ pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE,
         );
-        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+
+        if GetForegroundWindow() != hwnd {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached {
+                let _ = AttachThreadInput(fg_tid, cur_tid, false);
+            }
+        }
+
         let _ = SetActiveWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
-
-        if attached {
-            let _ = AttachThreadInput(fg_tid, cur_tid, false);
-        }
 
         GetForegroundWindow() == hwnd
     }

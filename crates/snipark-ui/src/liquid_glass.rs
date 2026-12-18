@@ -1,18 +1,27 @@
 use std::sync::Arc;
 
-use gpui::RenderImage;
+use gpui::{RenderImage, SpringConfig};
 use image::{Frame, RgbaImage};
 use snipark_domain::{GlassEngine, GlassSettings};
 use snipark_platform::BackdropRgba;
 
 /// Transparent outer margin (logical DIPs) around Windows floating glass windows so our
-/// premultiplied/straight DirectComposition surface renders a genuine soft floating shadow
-/// and silky anti-aliased rounded corners with `DWMNCRP_DISABLED` and zero square DWM frame.
+/// premultiplied/straight DirectComposition surface renders a genuine soft floating shadow,
+/// silky anti-aliased rounded corners, AND bouncy Liquid Glass spring overshoot without clipping.
 #[cfg(target_os = "windows")]
-pub const GLASS_SHADOW_PAD: f32 = 14.0;
+pub const GLASS_SHADOW_PAD: f32 = 20.0;
 
 #[cfg(not(target_os = "windows"))]
 pub const GLASS_SHADOW_PAD: f32 = 0.0;
+
+/// Underdamped Q弹 spring presets tuned for Apple-grade Liquid Glass feel (~8-11% elastic bounce).
+pub const SPRING_PANEL_ENTER: SpringConfig = SpringConfig::new(460.0, 25.5, 1.0);
+pub const SPRING_BUBBLE_ENTER: SpringConfig = SpringConfig::new(480.0, 24.5, 1.0);
+pub const SPRING_POPOVER_ENTER: SpringConfig = SpringConfig::new(520.0, 26.0, 1.0);
+pub const SPRING_SLIDE_CAPSULE: SpringConfig = SpringConfig::new(430.0, 25.5, 1.0);
+pub const SPRING_TOGGLE_THUMB: SpringConfig = SpringConfig::new(440.0, 23.5, 1.0);
+/// Crisper, subtly damped spring used when `GlassEngine::Solid` is selected.
+pub const SPRING_SOLID_SNAP: SpringConfig = SpringConfig::new(520.0, 34.0, 1.0);
 
 const MAX_GLASS_RENDER_DIM: u32 = 560;
 
@@ -684,6 +693,129 @@ pub fn synthesize_glass_pill_image(
     Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
+/// Synthesizes a crisp 2×-HiDPI Apple iOS 26 / macOS 26 Liquid Glass capsule lens thumb
+/// (used by Toggle Switches, Sliders, and Sliding Segmented Capsules).
+/// Features a clear refractive center that lets track color glow through, a razor-sharp curved
+/// top-left meniscus specular highlight, subtle lower-right internal caustic reflection, gentle
+/// chromatic prism rim, and soft contact shadow.
+/// Returns `None` when `GlassEngine::Solid` is selected.
+pub fn synthesize_glass_capsule_thumb_image(
+    inner_w: f32,
+    inner_h: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+    clear_lens: bool,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid {
+        return None;
+    }
+
+    let scale = 2.0f32;
+    let pad = PILL_SHADOW_PAD * scale;
+    let total_w = ((inner_w * scale) + pad * 2.0).round().clamp(24.0, 420.0) as usize;
+    let total_h = ((inner_h * scale) + pad * 2.0).round().clamp(20.0, 140.0) as usize;
+    let cfg = settings.clamped();
+    let refract_f = cfg.refraction as f32 / 100.0;
+    let disp_f = cfg.dispersion as f32 / 100.0;
+
+    let cx = total_w as f32 * 0.5;
+    let cy = total_h as f32 * 0.5;
+    let bx = (total_w as f32 * 0.5 - pad).max(4.0);
+    let by = (total_h as f32 * 0.5 - pad).max(4.0);
+    let r = by.min(bx);
+    let bevel_px = (by * 0.85).clamp(4.0, by);
+
+    let mut bgra = vec![0u8; total_w * total_h * 4];
+    for y in 0..total_h {
+        let py = y as f32 + 0.5 - cy;
+        let row_base = y * total_w * 4;
+        for x in 0..total_w {
+            let px = x as f32 + 0.5 - cx;
+            let sd = sd_round_box(px, py, bx, by, r);
+            let out_idx = row_base + x * 4;
+
+            if sd > 0.85 {
+                let sh_sd = sd_round_box(px, py - 2.2, bx * 0.96, by * 0.96, r);
+                if sh_sd > 0.0 && sh_sd < pad * 1.4 {
+                    let t = (1.0 - sh_sd / (pad * 1.4)).clamp(0.0, 1.0);
+                    let a = t * t * if is_dark { 0.42 } else { 0.20 };
+                    bgra[out_idx] = 18;
+                    bgra[out_idx + 1] = 14;
+                    bgra[out_idx + 2] = 10;
+                    bgra[out_idx + 3] = (a * 255.0).round() as u8;
+                }
+                continue;
+            }
+
+            let in_shape = smoothstep(0.85, -0.85, sd);
+            let d_edge = (-sd).max(0.0);
+            let edge_t = (d_edge / bevel_px).clamp(0.0, 1.0);
+
+            // Spherical Apple 26 meniscus curvature (steep bright rim + clear dome interior)
+            let meniscus = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
+            let rim_narrow = (1.0 - smoothstep(0.0, 2.8, d_edge)) * (0.72 + 0.28 * refract_f);
+            let (nx, ny) = sdf_gradient(px, py, bx, by, r);
+
+            let top_spec = (-nx * 0.32 - ny * 0.94).max(0.0).powi(2);
+            let bot_caustic = (nx * 0.30 + ny * 0.95).max(0.0).powi(2);
+            let v_grad = (0.5 - (py / (by * 2.0)).clamp(-0.5, 0.5)).clamp(0.0, 1.0);
+
+            // Clear lens (active/sliding Apple glass droplet) vs frosted milky-crystal resting thumb
+            let (mut rgb, mut alpha) = if clear_lens {
+                let core_a = if is_dark { 0.26 } else { 0.42 };
+                let rim_a = meniscus * (0.42 + 0.20 * refract_f) + rim_narrow * 0.34;
+                let spec = top_spec * (meniscus * 0.48 + rim_narrow * 0.42);
+                let caust = bot_caustic * meniscus * 0.24;
+                let c = if is_dark {
+                    [
+                        (0.88 + spec * 0.12 + caust * 0.06).clamp(0.0, 1.0),
+                        (0.92 + spec * 0.08 + caust * 0.08).clamp(0.0, 1.0),
+                        (0.99 + spec * 0.01 + caust * 0.10).clamp(0.0, 1.0),
+                    ]
+                } else {
+                    [
+                        (0.95 + spec * 0.05).clamp(0.0, 1.0),
+                        (0.97 + spec * 0.03).clamp(0.0, 1.0),
+                        1.0,
+                    ]
+                };
+                (c, (core_a + rim_a + spec * 0.25).clamp(0.0, 0.94))
+            } else {
+                // Resting Apple Liquid Glass toggle/slider capsule: pearlescent translucent white glass
+                let core_a = if is_dark { 0.72 } else { 0.84 };
+                let spec = top_spec * (meniscus * 0.32 + rim_narrow * 0.38);
+                let caust = bot_caustic * meniscus * 0.18;
+                let depth = (1.0 - v_grad) * meniscus * if is_dark { 0.12 } else { 0.09 };
+                let c = [
+                    (0.98 - depth + spec * 0.04 + caust * 0.03).clamp(0.0, 1.0),
+                    (0.985 - depth * 0.85 + spec * 0.04 + caust * 0.04).clamp(0.0, 1.0),
+                    (1.0 - depth * 0.45 + spec * 0.03 + caust * 0.05).clamp(0.0, 1.0),
+                ];
+                (
+                    c,
+                    (core_a + rim_narrow * 0.16 + spec * 0.12).clamp(0.0, 0.98),
+                )
+            };
+
+            // Subtle chromatic prism sheen along horizontal curved edges
+            if disp_f > 0.05 && meniscus > 0.12 {
+                let prism = nx * meniscus * disp_f * if is_dark { 0.09 } else { 0.05 };
+                rgb[0] = (rgb[0] + prism).clamp(0.0, 1.0);
+                rgb[2] = (rgb[2] - prism).clamp(0.0, 1.0);
+            }
+
+            alpha *= in_shape;
+            bgra[out_idx] = (rgb[2] * 255.0).round() as u8;
+            bgra[out_idx + 1] = (rgb[1] * 255.0).round() as u8;
+            bgra[out_idx + 2] = (rgb[0] * 255.0).round() as u8;
+            bgra[out_idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let img = RgbaImage::from_raw(total_w as u32, total_h as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
+}
+
 /// Synthesizes a secondary-refraction borderless Liquid Glass backdrop for in-panel popover menus
 /// (Source dropdown, Context menu, Category assign, Edit modal).
 /// - On Windows (when `panel_backdrop` is available): crops the exact region behind the menu from
@@ -1198,5 +1330,29 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn capsule_thumb_synthesizes_for_glass_and_skips_solid() {
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            let cfg = GlassSettings {
+                engine,
+                ..GlassSettings::default()
+            };
+            for is_dark in [false, true] {
+                for clear_lens in [false, true] {
+                    assert!(
+                        synthesize_glass_capsule_thumb_image(26.0, 20.0, is_dark, &cfg, clear_lens)
+                            .is_some()
+                    );
+                }
+            }
+        }
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..GlassSettings::default()
+        };
+        assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, false, &solid, false).is_none());
+        assert!(synthesize_glass_capsule_thumb_image(26.0, 20.0, true, &solid, true).is_none());
     }
 }

@@ -25,9 +25,10 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     BackdropRgba, ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction,
-    TrayStatus, capture_screen_region_rgba, configure_floating_window, display_id_from_work_area,
-    force_activate_floating_window, is_any_floating_window_foreground, native_window_token,
-    position_floating_window,
+    TrayStatus, capture_screen_region_rgba, configure_floating_window, configure_settings_window,
+    display_id_from_work_area, force_activate_floating_window, is_any_floating_window_foreground,
+    native_window_token, position_floating_window, prepare_cloaked_floating_window,
+    reveal_floating_window,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
@@ -468,6 +469,10 @@ impl WorkspaceModel {
         let old_paused = self.is_paused();
         let visual_changed =
             self.settings.theme != new_settings.theme || self.settings.glass != new_settings.glass;
+        let layout_changed = self.settings.preview_mode != new_settings.preview_mode
+            || (self.settings.panel_width - new_settings.panel_width).abs() > 0.5
+            || (self.settings.panel_height - new_settings.panel_height).abs() > 0.5
+            || (self.settings.preview_width - new_settings.preview_width).abs() > 0.5;
         if self
             .service
             .update_settings(new_settings.clone(), apply_prune)
@@ -477,6 +482,49 @@ impl WorkspaceModel {
             self.locale = resolve_locale(self.settings.language);
             if self.locale != old_locale || self.is_paused() != old_paused {
                 self.tray_needs_refresh = true;
+            }
+            if layout_changed && self.panel_window.is_some() {
+                let desired = effective_panel_size(&self.settings);
+                let displays = self.service.platform().current_displays();
+                let anchor_pos = Some((self.panel_bounds.origin.x, self.panel_bounds.origin.y));
+                let next_panel_rect = compute_panel_bounds(
+                    snipark_domain::PanelPlacementMode::RememberLast,
+                    desired,
+                    None,
+                    None,
+                    anchor_pos,
+                    &displays,
+                );
+                self.panel_bounds = next_panel_rect;
+                let preview_probe = compute_preview_bounds(
+                    next_panel_rect,
+                    100.0,
+                    self.settings.preview_width,
+                    220.0,
+                    self.settings.preview_mode,
+                    &displays,
+                );
+                self.preview_side = preview_probe.side;
+                let next_win_rect = inflate_for_shadow(next_panel_rect);
+                let scale = self.target_scale;
+                if self.settings.glass.engine != GlassEngine::Solid {
+                    self.rebuild_panel_glass_image();
+                }
+                if let Some(panel_h) = self.panel_window {
+                    cx.defer(move |cx| {
+                        let _ = panel_h.update(cx, |_, window, _| {
+                            window.resize(GpuiSize::new(
+                                px(next_win_rect.size.width),
+                                px(next_win_rect.size.height),
+                            ));
+                            if let Ok(raw) =
+                                raw_window_handle::HasWindowHandle::window_handle(window)
+                            {
+                                position_floating_window(raw.as_raw(), next_win_rect, scale);
+                            }
+                        });
+                    });
+                }
             }
             if visual_changed {
                 match self.settings.theme {
@@ -488,8 +536,10 @@ impl WorkspaceModel {
                 self.rebuild_bubble_glass_image();
                 let panel_h = self.panel_window;
                 let preview_h = self.preview_window;
+                let settings_h = self.settings_window;
                 let glass_cfg = self.settings.glass;
-                if panel_h.is_some() || preview_h.is_some() {
+                let theme_mode = self.settings.theme;
+                if panel_h.is_some() || preview_h.is_some() || settings_h.is_some() {
                     cx.defer(move |cx| {
                         if let Some(h) = panel_h {
                             let _ = h.update(cx, |_, window, _| {
@@ -506,6 +556,21 @@ impl WorkspaceModel {
                                     raw_window_handle::HasWindowHandle::window_handle(window)
                                 {
                                     configure_floating_window(raw.as_raw(), true, &glass_cfg);
+                                }
+                            });
+                        }
+                        if let Some(h) = settings_h {
+                            let _ = h.update(cx, |_, window, _| {
+                                let is_glass = glass_cfg.engine != GlassEngine::Solid;
+                                let is_dark =
+                                    ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+                                window.set_background_appearance(settings_window_background(
+                                    is_glass,
+                                ));
+                                if let Ok(raw) =
+                                    raw_window_handle::HasWindowHandle::window_handle(window)
+                                {
+                                    configure_settings_window(raw.as_raw(), is_glass, is_dark);
                                 }
                             });
                         }
@@ -703,7 +768,7 @@ impl WorkspaceModel {
                 if perform_paste && !keep_open {
                     let ws_entity = cx.entity();
                     let service = self.service.clone();
-                    close_panel_and_preview_from(self, current_window, cx);
+                    close_panel_and_preview_from(self, current_window, true, cx);
                     let trim_gen = self.bump_idle_trim_generation();
                     spawn_idle_memory_trim(ws_entity, trim_gen, cx);
                     cx.background_executor()
@@ -747,7 +812,7 @@ impl WorkspaceModel {
         if perform_paste && !keep_open {
             let ws_entity = cx.entity();
             let service = self.service.clone();
-            close_panel_and_preview_from(self, current_window, cx);
+            close_panel_and_preview_from(self, current_window, true, cx);
             let trim_gen = self.bump_idle_trim_generation();
             spawn_idle_memory_trim(ws_entity, trim_gen, cx);
             cx.background_executor()
@@ -770,7 +835,7 @@ impl WorkspaceModel {
             Ok(PasteResult::CopiedOnlyFallback(_)) => {
                 if !perform_paste && !keep_open {
                     let ws_entity = cx.entity();
-                    close_panel_and_preview_from(self, current_window, cx);
+                    close_panel_and_preview_from(self, current_window, true, cx);
                     let trim_gen = self.bump_idle_trim_generation();
                     spawn_idle_memory_trim(ws_entity, trim_gen, cx);
                 } else {
@@ -1106,7 +1171,7 @@ impl SniparkAppController {
                         if outside_fg_ticks >= 2 {
                             outside_fg_ticks = 0;
                             let trim_gen = ws_poll.update(cx, |ws, cx| {
-                                close_panel_and_preview(ws, cx);
+                                close_panel_and_preview(ws, false, cx);
                                 ws.bump_idle_trim_generation()
                             });
                             spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
@@ -1148,6 +1213,24 @@ pub fn inflate_for_shadow(rect: Rect) -> Rect {
     )
 }
 
+/// Computes the effective logical panel size, expanding horizontally when `Embedded` preview
+/// mode is enabled so list and preview sit side-by-side with full vertical height.
+pub fn effective_panel_size(settings: &AppSettings) -> Size {
+    if settings.preview_mode == PreviewDisplayMode::Embedded {
+        let list_w = settings.panel_width.clamp(380.0, 440.0);
+        let preview_w = settings.preview_width.clamp(260.0, 380.0);
+        Size {
+            width: list_w + preview_w,
+            height: settings.panel_height,
+        }
+    } else {
+        Size {
+            width: settings.panel_width,
+            height: settings.panel_height,
+        }
+    }
+}
+
 fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance {
     #[cfg(target_os = "macos")]
     {
@@ -1164,11 +1247,26 @@ fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance
     }
 }
 
+pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance {
+    if is_glass {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
 pub fn close_panel_and_preview_from(
     ws: &mut WorkspaceModel,
     current_window: Option<&mut Window>,
+    restore_focus: bool,
     cx: &mut App,
 ) {
+    let target_to_restore = if restore_focus {
+        ws.target_context.clone()
+    } else {
+        None
+    };
+
     ws.translation.close_session();
     ws.large_preview = false;
     ws.panel_active = false;
@@ -1197,17 +1295,26 @@ pub fn close_panel_and_preview_from(
     let panel_handle = ws.panel_window.take();
     let current_handle = current_window.as_ref().map(|w| w.window_handle());
 
+    // Close preview bubble first (never owns foreground)
+    if let Some(handle) = preview_handle
+        && Some(handle) != current_handle
+    {
+        close_window_handle_safe(handle, cx);
+    }
+
+    // Restore OS foreground focus to the original external window BEFORE destroying our foreground
+    // panel HWND so Windows transfers focus directly back to the exact previous input box instead
+    // of falling back to an arbitrary Z-order window!
+    if let Some(target) = target_to_restore.as_ref() {
+        let _ = ws.service.platform().restore_target_focus(Some(target));
+    }
+
     if let Some(win) = current_window
         && (current_handle == panel_handle || current_handle == preview_handle)
     {
         win.remove_window();
     }
 
-    if let Some(handle) = preview_handle
-        && Some(handle) != current_handle
-    {
-        close_window_handle_safe(handle, cx);
-    }
     if let Some(handle) = panel_handle
         && Some(handle) != current_handle
     {
@@ -1215,8 +1322,8 @@ pub fn close_panel_and_preview_from(
     }
 }
 
-pub fn close_panel_and_preview(ws: &mut WorkspaceModel, cx: &mut App) {
-    close_panel_and_preview_from(ws, None, cx);
+pub fn close_panel_and_preview(ws: &mut WorkspaceModel, restore_focus: bool, cx: &mut App) {
+    close_panel_and_preview_from(ws, None, restore_focus, cx);
 }
 
 /// Spawns a one-shot OS working-set trim timer without touching `workspace.update` synchronously.
@@ -1456,13 +1563,14 @@ fn open_bubble_window_now(
         GpuiSize::new(px(win_pb.size.width), px(win_pb.size.height)),
     );
     let ws_bubble = workspace.clone();
+    let defer_show = cfg!(target_os = "windows");
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bubble_bounds)),
             display_id,
             titlebar: None,
             focus: false,
-            show: true,
+            show: !defer_show,
             kind: WindowKind::PopUp,
             is_movable: false,
             is_resizable: false,
@@ -1477,6 +1585,9 @@ fn open_bubble_window_now(
                 configure_floating_window(raw_handle, true, &glass_cfg);
                 position_floating_window(raw_handle, win_pb, scale);
                 preview_token = native_window_token(raw_handle);
+                if defer_show {
+                    prepare_cloaked_floating_window(raw_handle);
+                }
             }
             let handle = window.window_handle();
             let panel_still_open = ws_bubble.update(cx, |ws, _| {
@@ -1491,6 +1602,28 @@ fn open_bubble_window_now(
             });
             if !panel_still_open {
                 window.remove_window();
+            } else if defer_show {
+                let ws_reveal = ws_bubble.clone();
+                window.refresh();
+                // GPUI runs `next_frame_callbacks` right BEFORE `window.draw() + window.present()`.
+                // Nesting one frame guarantees Frame 1 has already been presented into DirectComposition
+                // while cloaked before DWM uncloaks the bubble surface.
+                window.on_next_frame(move |window, _cx| {
+                    window.on_next_frame(move |window, cx| {
+                        let valid = {
+                            let ws = ws_reveal.read(cx);
+                            ws.panel_window.is_some()
+                                && ws.preview_window == Some(handle)
+                                && ws.bubble_transition_epoch == expected_epoch
+                        };
+                        if valid
+                            && let Ok(raw) =
+                                raw_window_handle::HasWindowHandle::window_handle(window)
+                        {
+                            let _ = reveal_floating_window(raw.as_raw(), false);
+                        }
+                    });
+                });
             }
             cx.new(|cx| PreviewBubbleView::new(ws_bubble.clone(), window, cx))
         },
@@ -1499,7 +1632,7 @@ fn open_bubble_window_now(
 }
 
 /// Synchronizes the pure content-only Liquid Glass side preview bubble with a smooth two-phase
-/// Close (80ms retract/fade-out) -> Open (175ms spring pop-in + fresh desktop refraction capture)
+/// Close (80ms retract/fade-out) -> Open (spring pop-in + fresh desktop refraction capture)
 /// transition whenever switching entries, coalescing rapid arrow-key bursts cleanly.
 pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     let (
@@ -1660,10 +1793,10 @@ pub fn open_or_toggle_panel(
         return;
     }
 
-    // If panel is already open, close it cleanly (D01: pressing Ctrl+` again dismisses)
+    // If panel is already open, close it cleanly and restore original target focus (D01)
     if is_open && forced_category.is_none() {
         let trim_gen = workspace.update(cx, |ws, cx| {
-            close_panel_and_preview(ws, cx);
+            close_panel_and_preview(ws, true, cx);
             ws.bump_idle_trim_generation()
         });
         spawn_idle_memory_trim(workspace, trim_gen, cx);
@@ -1711,10 +1844,7 @@ pub fn open_or_toggle_panel(
 
             let panel_rect = compute_panel_bounds(
                 ws.settings.placement,
-                Size {
-                    width: ws.settings.panel_width,
-                    height: ws.settings.panel_height,
-                },
+                effective_panel_size(&ws.settings),
                 caret,
                 cursor,
                 ws.settings.last_window_pos,
@@ -1766,14 +1896,15 @@ pub fn open_or_toggle_panel(
     );
 
     let ws_main = workspace.clone();
+    let defer_show = cfg!(target_os = "windows");
 
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id: target_display_id,
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: !defer_show,
+            show: !defer_show,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -1788,30 +1919,69 @@ pub fn open_or_toggle_panel(
                 let raw_handle = raw.as_raw();
                 configure_floating_window(raw_handle, false, &glass_cfg);
                 position_floating_window(raw_handle, win_bounds, target_scale);
-                activated_sync = force_activate_floating_window(raw_handle);
                 panel_token = native_window_token(raw_handle);
+                if defer_show {
+                    prepare_cloaked_floating_window(raw_handle);
+                } else {
+                    activated_sync = force_activate_floating_window(raw_handle);
+                }
             }
-            if !activated_sync {
+            if !defer_show && !activated_sync {
                 window.activate_window();
             }
             let appearance = window.appearance();
             let handle = window.window_handle();
-            let active_now = activated_sync || window.is_window_active();
+            let active_now = if defer_show {
+                true
+            } else {
+                activated_sync || window.is_window_active()
+            };
             ws_main.update(cx, |ws, _| {
-                ws.opening_panel = false;
+                ws.opening_panel = defer_show;
                 ws.panel_window = Some(handle);
                 ws.panel_native_token = panel_token;
                 ws.panel_active = active_now;
                 ws.panel_bounds = panel_bounds;
                 ws.sync_resolved_appearance(appearance);
             });
-            schedule_preview_bubble_sync(ws_main.clone(), cx);
+            if defer_show {
+                let ws_reveal = ws_main.clone();
+                window.refresh();
+                // Wait until after Frame 1 `draw() + present()` finishes while DWM-cloaked so no
+                // unrendered frame or white border line ever reaches the compositor.
+                window.on_next_frame(move |window, _cx| {
+                    window.on_next_frame(move |window, cx| {
+                        if ws_reveal.read(cx).panel_window != Some(handle) {
+                            return;
+                        }
+                        let mut revealed_active = false;
+                        if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                            revealed_active = reveal_floating_window(raw.as_raw(), true);
+                        }
+                        if !revealed_active {
+                            window.activate_window();
+                        }
+                        cx.activate(true);
+                        let active_after = revealed_active || window.is_window_active();
+                        ws_reveal.update(cx, |ws, _| {
+                            ws.opening_panel = false;
+                            ws.panel_active = active_after;
+                            ws.last_open_instant = Some(Instant::now());
+                        });
+                        schedule_preview_bubble_sync(ws_reveal, cx);
+                    });
+                });
+            } else {
+                schedule_preview_bubble_sync(ws_main.clone(), cx);
+            }
             cx.new(|cx| MainPanelView::new(ws_main.clone(), window, cx))
         },
     )
     .detach_and_log_err(cx);
 
-    cx.activate(true);
+    if !defer_show {
+        cx.activate(true);
+    }
 }
 
 /// P08 / D15 Dual-Window Focus Coordination:
@@ -1852,7 +2022,7 @@ pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &m
             };
             if should_close {
                 let trim_gen = workspace.update(cx, |ws, cx| {
-                    close_panel_and_preview(ws, cx);
+                    close_panel_and_preview(ws, false, cx);
                     ws.bump_idle_trim_generation()
                 });
                 spawn_idle_memory_trim(workspace.clone(), trim_gen, cx);
@@ -1873,22 +2043,26 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         }
     }
 
-    let bounds = Bounds::centered(None, gpui::size(px(800.0), px(570.0)), cx);
+    let bounds = Bounds::centered(None, gpui::size(px(840.0), px(600.0)), cx);
     let ws_clone = workspace.clone();
-    let title = t(workspace.read(cx).locale, TextKey::SettingsTitle);
-
-    #[cfg(target_os = "windows")]
-    let window_background = WindowBackgroundAppearance::MicaBackdrop;
-    #[cfg(not(target_os = "windows"))]
-    let window_background = WindowBackgroundAppearance::Blurred;
+    let (title, is_glass, theme_mode) = {
+        let ws = workspace.read(cx);
+        (
+            t(ws.locale, TextKey::SettingsTitle),
+            ws.settings.glass.engine != GlassEngine::Solid,
+            ws.settings.theme,
+        )
+    };
+    let window_background = settings_window_background(is_glass);
 
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(GpuiSize::new(px(720.0), px(520.0))),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(title.into()),
-                appears_transparent: false,
-                traffic_light_position: None,
+                appears_transparent: true,
+                traffic_light_position: Some(GpuiPoint::new(px(16.0), px(15.0))),
             }),
             focus: true,
             show: true,
@@ -1900,6 +2074,11 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
+            let is_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+            window.set_background_appearance(settings_window_background(is_glass));
+            if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                configure_settings_window(raw.as_raw(), is_glass, is_dark);
+            }
             let handle = window.window_handle();
             ws_clone.update(cx, |ws, _| {
                 ws.settings_window = Some(handle);
@@ -2042,5 +2221,29 @@ mod tests {
         assert!(short_sz.height < long_sz.height);
         assert!((60.0..=110.0).contains(&short_sz.height));
         assert!((140.0..=296.0).contains(&long_sz.height));
+    }
+
+    #[test]
+    fn effective_panel_size_expands_horizontally_for_embedded_preview() {
+        let mut settings = AppSettings {
+            preview_mode: PreviewDisplayMode::FloatingBubble,
+            ..AppSettings::default()
+        };
+        let floating_sz = effective_panel_size(&settings);
+        assert!((floating_sz.width - settings.panel_width).abs() < 0.01);
+        assert!((floating_sz.height - settings.panel_height).abs() < 0.01);
+
+        settings.preview_mode = PreviewDisplayMode::Disabled;
+        let disabled_sz = effective_panel_size(&settings);
+        assert!((disabled_sz.width - settings.panel_width).abs() < 0.01);
+
+        settings.preview_mode = PreviewDisplayMode::Embedded;
+        let embedded_sz = effective_panel_size(&settings);
+        assert!(
+            embedded_sz.width > floating_sz.width + 200.0,
+            "embedded horizontal preview should expand panel width, got {:?}",
+            embedded_sz
+        );
+        assert!((embedded_sz.height - floating_sz.height).abs() < 0.01);
     }
 }

@@ -24,6 +24,10 @@ impl PlatformClipboardBridge for LinuxPlatformBridge {
         PasteResult::CopiedOnlyFallback("manual paste on linux".into())
     }
 
+    fn restore_target_focus(&self, _expected_target: Option<&TargetWindowContext>) -> bool {
+        false
+    }
+
     fn capture_target_context(&self) -> Option<TargetWindowContext> {
         None
     }

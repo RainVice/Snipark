@@ -220,6 +220,75 @@ pub fn position_floating_window(
     }
 }
 
+/// Temporarily cloaks a newly created borderless floating window (`DWMWA_CLOAK = 1`) and marks it
+/// logically visible (`SW_SHOWNOACTIVATE`) on Windows so GPUI composites Frame 1 into the
+/// transparent DirectComposition swapchain before uncloaking — completely eliminating the 1-frame
+/// DWM top white border flash.
+pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::prepare_cloaked_floating_window(raw);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw;
+    }
+}
+
+/// Uncloaks and reveals a floating window once its first transparent frame is ready, optionally
+/// activating foreground keyboard focus (`activate = true` for MainPanel, `false` for PreviewBubble).
+pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::reveal_floating_window(raw, activate)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if activate {
+            macos_impl::force_activate_floating_window(raw)
+        } else {
+            false
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (raw, activate);
+        false
+    }
+}
+
+/// Configures the Settings window OS backdrop and rounded corners dynamically when toggling
+/// between Liquid Glass (real-time Acrylic on Windows 11 / `NSGlassEffectView` on macOS 26+)
+/// and Solid opaque mode.
+pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::configure_settings_window(raw, is_glass, is_dark);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::configure_settings_window(raw, is_glass, is_dark);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (raw, is_glass, is_dark);
+    }
+}
+
+/// Toggles window maximize / restore state cleanly on Windows (GPUI's built-in `zoom_window`
+/// only issues `SW_MAXIMIZE` without restoring when already zoomed).
+pub fn toggle_window_maximize(raw: RawWindowHandle) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::toggle_window_maximize(raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
 /// Signals the background clipboard listener thread to exit its blocking message loop cleanly.
 pub fn signal_clipboard_listener_stop() {
     #[cfg(target_os = "windows")]
@@ -244,14 +313,378 @@ pub fn configure_accessory_app() {
     }
 }
 
+/// Converts raw PNG bytes into BOTH Windows standard clipboard bitmap payloads:
+/// - `cf_dib`: 24-bit bottom-up `BITMAPINFOHEADER` (`CF_DIB`, alpha composited onto white, 4-byte
+///   aligned rows) for universal compatibility across WeChat, QQ, Office, Paint, legacy Win32, etc.
+/// - `cf_dibv5`: 32-bit bottom-up BGRA `BITMAPV5HEADER` (`CF_DIBV5` with `BI_BITFIELDS` + `LCS_sRGB`)
+///   preserving full alpha transparency for modern rich-text & Chromium/Electron targets.
+pub fn encode_png_to_dib_and_dibv5(png: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let decoded = image::load_from_memory(png).ok()?.to_rgba8();
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return None;
+    }
+
+    // 1. 24-bit BGR bottom-up CF_DIB (4-byte padded scanlines, alpha composited on white)
+    let row_bytes_24 = (w as usize) * 3;
+    let stride_24 = (row_bytes_24 + 3) & !3;
+    let img_size_24 = stride_24.checked_mul(h as usize)?;
+    let mut dib = Vec::with_capacity(40 + img_size_24);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(img_size_24 as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&3780i32.to_le_bytes()); // biXPelsPerMeter (~96 DPI)
+    dib.extend_from_slice(&3780i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let raw = decoded.as_raw();
+    let pad_bytes = stride_24 - row_bytes_24;
+    for y in (0..h as usize).rev() {
+        let row_start = y * (w as usize) * 4;
+        for x in 0..w as usize {
+            let idx = row_start + x * 4;
+            let r = raw[idx] as u32;
+            let g = raw[idx + 1] as u32;
+            let b = raw[idx + 2] as u32;
+            let a = raw[idx + 3] as u32;
+            let inv_a = 255 - a;
+            // Composite transparent pixels cleanly onto white background
+            let out_b = ((b * a + 255 * inv_a) / 255) as u8;
+            let out_g = ((g * a + 255 * inv_a) / 255) as u8;
+            let out_r = ((r * a + 255 * inv_a) / 255) as u8;
+            dib.push(out_b);
+            dib.push(out_g);
+            dib.push(out_r);
+        }
+        dib.resize(dib.len() + pad_bytes, 0);
+    }
+
+    // 2. 32-bit BGRA bottom-up CF_DIBV5 (124-byte BITMAPV5HEADER + full alpha channel)
+    let img_size_32 = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut dibv5 = Vec::with_capacity(124 + img_size_32);
+    dibv5.extend_from_slice(&124u32.to_le_bytes()); // bV5Size
+    dibv5.extend_from_slice(&(w as i32).to_le_bytes()); // bV5Width
+    dibv5.extend_from_slice(&(h as i32).to_le_bytes()); // bV5Height (>0 = bottom-up)
+    dibv5.extend_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    dibv5.extend_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    dibv5.extend_from_slice(&3u32.to_le_bytes()); // bV5Compression = BI_BITFIELDS
+    dibv5.extend_from_slice(&(img_size_32 as u32).to_le_bytes()); // bV5SizeImage
+    dibv5.extend_from_slice(&3780i32.to_le_bytes()); // bV5XPelsPerMeter
+    dibv5.extend_from_slice(&3780i32.to_le_bytes()); // bV5YPelsPerMeter
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5ClrUsed
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5ClrImportant
+    dibv5.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+    dibv5.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+    dibv5.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+    dibv5.extend_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+    dibv5.extend_from_slice(&0x7352_4742u32.to_le_bytes()); // bV5CSType = LCS_sRGB ('sRGB')
+    dibv5.extend_from_slice(&[0u8; 36]); // bV5Endpoints (CIEXYZTRIPLE = 36 bytes)
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5GammaRed
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5GammaGreen
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5GammaBlue
+    dibv5.extend_from_slice(&4u32.to_le_bytes()); // bV5Intent = LCS_GM_IMAGES
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5ProfileData
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5ProfileSize
+    dibv5.extend_from_slice(&0u32.to_le_bytes()); // bV5Reserved
+    debug_assert_eq!(dibv5.len(), 124);
+
+    for y in (0..h as usize).rev() {
+        let row_start = y * (w as usize) * 4;
+        for x in 0..w as usize {
+            let idx = row_start + x * 4;
+            dibv5.push(raw[idx + 2]); // B
+            dibv5.push(raw[idx + 1]); // G
+            dibv5.push(raw[idx]); // R
+            dibv5.push(raw[idx + 3]); // A
+        }
+    }
+
+    Some((dib, dibv5))
+}
+
+/// Encodes a list of file paths into a Windows `CF_HDROP` (`DROPFILES` + double-null UTF-16LE)
+/// clipboard payload.
+pub fn encode_hdrop_bytes(paths: &[String]) -> Option<Vec<u8>> {
+    let valid: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    // Standard Win32 `DROPFILES` layout (20 bytes):
+    // pFiles: u32 (20), pt.x: i32 (0), pt.y: i32 (0), fNC: i32 (0), fWide: i32 (1)
+    let mut buf =
+        Vec::with_capacity(20 + valid.iter().map(|p| (p.len() + 1) * 2).sum::<usize>() + 2);
+    buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    buf.extend_from_slice(&0i32.to_le_bytes()); // fNC = FALSE
+    buf.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE (UTF-16)
+
+    for path in valid {
+        for unit in path.encode_utf16() {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    // Final double-null terminator
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    Some(buf)
+}
+
+/// Pure classifier mapping Win32 / UIA target metadata into [`TargetInputKind`].
+/// Conservative toward `RichOrUnknown` so rich-text/AI chat/browser editors never lose native
+/// image/file pasting, while strictly plain-text controls (terminals, Notepad, Win32 Edit,
+/// URL/search bars, single-line ValuePattern inputs) automatically receive file/image paths.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_target_input_kind(
+    process_name: Option<&str>,
+    window_class: Option<&str>,
+    focus_child_class: Option<&str>,
+    uia_control_type: Option<i32>,
+    uia_class_name: Option<&str>,
+    uia_aria_role: Option<&str>,
+    uia_has_value_pattern: bool,
+    uia_has_text_pattern: bool,
+) -> snipark_application::TargetInputKind {
+    use snipark_application::TargetInputKind;
+
+    let proc_lower = process_name.unwrap_or("").trim().to_ascii_lowercase();
+    let win_cls = window_class.unwrap_or("").trim();
+    let child_cls = focus_child_class.unwrap_or("").trim();
+    let uia_cls = uia_class_name.unwrap_or("").trim();
+    let aria = uia_aria_role.unwrap_or("").trim().to_ascii_lowercase();
+
+    // 1. File managers / desktop surfaces accept file drops (including screenshot .png files)
+    //    UNLESS the user is focused inside Explorer's address/search Edit control!
+    let is_explorer_shell = matches!(
+        win_cls,
+        "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW"
+    ) || proc_lower == "finder";
+
+    let child_is_plain_edit = child_cls.eq_ignore_ascii_case("Edit")
+        || child_cls.eq_ignore_ascii_case("ComboBox")
+        || child_cls.eq_ignore_ascii_case("Scintilla")
+        || child_cls.eq_ignore_ascii_case("RichEditD2DPT");
+
+    if is_explorer_shell {
+        if child_is_plain_edit
+            || matches!(aria.as_str(), "searchbox" | "combobox" | "textbox")
+            || uia_control_type == Some(50004) // UIA_EditControlTypeId
+            || uia_control_type == Some(50003)
+        // UIA_ComboBoxControlTypeId
+        {
+            return TargetInputKind::PlainTextOnly;
+        }
+        return TargetInputKind::FileManager;
+    }
+
+    // 2. Dedicated terminals and plain-text editors
+    if matches!(
+        proc_lower.as_str(),
+        "windowsterminal"
+            | "wt"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "conhost"
+            | "mintty"
+            | "alacritty"
+            | "wezterm-gui"
+            | "wezterm"
+            | "kitty"
+            | "hyper"
+            | "tabby"
+            | "putty"
+            | "mobaxterm"
+            | "notepad"
+            | "notepad++"
+            | "sublime_text"
+            | "terminal"
+            | "iterm2"
+            | "warp"
+            | "ghostty"
+    ) || matches!(
+        win_cls,
+        "ConsoleWindowClass"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "mintty"
+            | "VirtualConsoleClass"
+            | "Notepad"
+    ) {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    // 3. Classic Win32 plain-text child controls (Run dialog, address bar, Scintilla, Win11 Notepad)
+    if child_is_plain_edit {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    // 4. UIA inspection for browsers / modern apps (address bars, search boxes, single-line inputs)
+    if matches!(aria.as_str(), "searchbox" | "combobox" | "spinbutton") {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    let uia_cls_lower = uia_cls.to_ascii_lowercase();
+    if uia_cls_lower.contains("omnibox")
+        || uia_cls_lower.contains("addressbar")
+        || uia_cls_lower.contains("searchbox")
+        || uia_cls_lower.contains("richeditd2dpt")
+        || uia_cls_lower.contains("xterm")
+        || uia_cls_lower.contains("termcontrol")
+    {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    // UIA_ComboBoxControlTypeId (50003) is strictly text
+    if uia_control_type == Some(50003) {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    // Single-line UIA Edit control with ValuePattern only (no TextPattern document model)
+    // reliably catches WinUI/XAML/browser single-line text boxes while leaving multiline
+    // rich-text editors / contenteditable / AI chat inputs as RichOrUnknown.
+    if uia_control_type == Some(50004) && uia_has_value_pattern && !uia_has_text_pattern {
+        return TargetInputKind::PlainTextOnly;
+    }
+
+    TargetInputKind::RichOrUnknown
+}
+
 #[cfg(test)]
 mod tests {
-    use super::display_id_from_work_area;
+    use snipark_application::TargetInputKind;
+
+    use super::{
+        classify_target_input_kind, display_id_from_work_area, encode_hdrop_bytes,
+        encode_png_to_dib_and_dibv5,
+    };
 
     #[test]
     fn parses_windows_hmonitor_display_ids() {
         assert_eq!(display_id_from_work_area("hmonitor:65537"), Some(65537));
         assert_eq!(display_id_from_work_area("screen-0"), None);
         assert_eq!(display_id_from_work_area("hmonitor:invalid"), None);
+    }
+
+    #[test]
+    fn encodes_png_into_valid_cf_dib_and_cf_dibv5() {
+        // 3x2 RGBA image (odd width tests 4-byte scanline stride padding for 24-bit CF_DIB)
+        let mut rgba = image::RgbaImage::new(3, 2);
+        rgba.put_pixel(0, 0, image::Rgba([255, 0, 0, 255])); // top-left opaque red
+        rgba.put_pixel(1, 0, image::Rgba([0, 255, 0, 0])); // transparent -> white in CF_DIB, alpha=0 in DIBV5
+        rgba.put_pixel(2, 1, image::Rgba([0, 0, 255, 128])); // bottom-right semi-blue
+
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let (dib, dibv5) = encode_png_to_dib_and_dibv5(&png).expect("valid DIB payloads");
+        // 24-bit 3px row = 9 bytes -> padded to 12 bytes * 2 rows = 24 bytes + 40-byte header = 64
+        assert_eq!(dib.len(), 64);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        // Bottom-up: top-left pixel (y=0) is stored in the SECOND row (offset 40 + 12 = 52) as BGR [0, 0, 255]
+        assert_eq!(&dib[52..55], &[0, 0, 255]);
+        // Transparent pixel at (1, 0) composites cleanly onto white [255, 255, 255]
+        assert_eq!(&dib[55..58], &[255, 255, 255]);
+
+        // 32-bit DIBV5: 124-byte header + 3*2*4 = 148 bytes
+        assert_eq!(dibv5.len(), 148);
+        assert_eq!(u32::from_le_bytes(dibv5[0..4].try_into().unwrap()), 124);
+        // Transparent pixel at (1, 0) in row 1 (offset 124 + 12 + 4 = 140) preserves alpha = 0
+        assert_eq!(dibv5[143], 0);
+        // Bottom-right pixel (2, 1) is in first bottom-up row (offset 124 + 8 = 132) as BGRA [255, 0, 0, 128]
+        assert_eq!(&dibv5[132..136], &[255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn encodes_hdrop_dropfiles_double_null_utf16() {
+        let paths = vec!["C:\\A\\1.png".to_string(), "D:\\文档\\测试.pdf".to_string()];
+        let raw = encode_hdrop_bytes(&paths).expect("non-empty HDROP");
+        // Header: pFiles=20, fWide=1
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 20);
+        assert_eq!(i32::from_le_bytes(raw[16..20].try_into().unwrap()), 1);
+        // Must end with double UTF-16 null (4 zero bytes)
+        assert_eq!(&raw[raw.len() - 4..], &[0, 0, 0, 0]);
+        assert!(encode_hdrop_bytes(&[]).is_none());
+    }
+
+    #[test]
+    fn classifies_plain_text_file_manager_and_rich_targets() {
+        assert_eq!(
+            classify_target_input_kind(
+                Some("WindowsTerminal"),
+                Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+                None,
+                None,
+                None,
+                None,
+                false,
+                true,
+            ),
+            TargetInputKind::PlainTextOnly
+        );
+        assert_eq!(
+            classify_target_input_kind(
+                Some("explorer"),
+                Some("CabinetWClass"),
+                Some("DirectUIHWND"),
+                Some(50008),
+                None,
+                None,
+                false,
+                false,
+            ),
+            TargetInputKind::FileManager
+        );
+        assert_eq!(
+            classify_target_input_kind(
+                Some("explorer"),
+                Some("CabinetWClass"),
+                Some("Edit"),
+                Some(50004),
+                None,
+                None,
+                true,
+                false,
+            ),
+            TargetInputKind::PlainTextOnly
+        );
+        assert_eq!(
+            classify_target_input_kind(
+                Some("chrome"),
+                Some("Chrome_WidgetWin_1"),
+                None,
+                Some(50004),
+                Some("OmniboxViewViews"),
+                Some("combobox"),
+                true,
+                true,
+            ),
+            TargetInputKind::PlainTextOnly
+        );
+        // Multiline rich web/Electron chat box remains RichOrUnknown so images & files paste natively
+        assert_eq!(
+            classify_target_input_kind(
+                Some("Antigravity"),
+                Some("Chrome_WidgetWin_1"),
+                None,
+                Some(50004),
+                None,
+                Some("textbox"),
+                true,
+                true,
+            ),
+            TargetInputKind::RichOrUnknown
+        );
     }
 }

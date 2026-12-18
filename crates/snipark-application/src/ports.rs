@@ -1,11 +1,28 @@
 use snipark_domain::{DisplayWorkArea, Point, Rect};
 
+/// Detected input capability of the focused target control captured before Snipark opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetInputKind {
+    /// Rich-text editors, chat inputs, documents, or unknown targets: preserve native image/file formats.
+    #[default]
+    RichOrUnknown,
+    /// File managers & desktop surfaces (Explorer, Finder): accept files and image files via drop.
+    FileManager,
+    /// Strictly plain-text inputs (terminals, Notepad, Win32 Edit, URL/search bars):
+    /// automatically convert image/file pastes into local filesystem paths.
+    PlainTextOnly,
+}
+
 /// Snapshot of the target external window captured BEFORE Snipark opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetWindowContext {
     pub window_token: u64,
     pub process_id: u32,
     pub app_name: Option<String>,
+    /// Focused child control handle (e.g. Win32 `GUITHREADINFO::hwndFocus`) if available.
+    pub focus_child_token: Option<u64>,
+    /// Classified input capability of the focused target control.
+    pub input_kind: TargetInputKind,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +60,10 @@ pub trait PlatformClipboardBridge: Send + Sync {
     /// if target changed, closed, elevated, or permission is denied, returns `CopiedOnlyFallback`.
     fn paste_into_target(&self, expected_target: Option<&TargetWindowContext>) -> PasteResult;
 
+    /// Restores OS foreground focus cleanly back to `expected_target` when dismissing Snipark
+    /// via keyboard (`Esc`, toggle hotkey, etc.) without injecting any paste keystroke.
+    fn restore_target_focus(&self, expected_target: Option<&TargetWindowContext>) -> bool;
+
     fn capture_target_context(&self) -> Option<TargetWindowContext>;
 
     fn current_displays(&self) -> Vec<DisplayWorkArea>;
@@ -74,6 +95,10 @@ impl PlatformClipboardBridge for NoopPlatformBridge {
         } else {
             PasteResult::CopiedOnlyFallback("no verified target window".into())
         }
+    }
+
+    fn restore_target_focus(&self, expected_target: Option<&TargetWindowContext>) -> bool {
+        expected_target.is_some()
     }
 
     fn capture_target_context(&self) -> Option<TargetWindowContext> {

@@ -1,11 +1,17 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, SpringAnimation, SpringConfig, Subscription, Window, div,
-    ease_out_quint, img, prelude::*, px,
+    MouseButton, MouseDownEvent, ObjectFit, RenderImage, SpringAnimation, Subscription, Window,
+    WindowControlArea, div, ease_out_quint, img, prelude::*, px,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui::{rgb, rgba};
 
 use snipark_domain::{
     CommandId, GlassEngine, GlassSettings, KeyChord, KeybindingProfile, LanguageSetting, Modifiers,
@@ -13,13 +19,17 @@ use snipark_domain::{
     TranslationTargetLanguage, current_platform_tag,
 };
 use snipark_i18n::{TextKey, t, t_args};
+#[cfg(not(target_os = "macos"))]
+use snipark_platform::toggle_window_maximize;
 use snipark_storage::ClearRange;
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    LiveGlassPreviewFrame, PREVIEW_BUBBLE_H, PREVIEW_BUBBLE_LEFT, PREVIEW_BUBBLE_TOP,
-    PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT, PREVIEW_PANEL_TOP, PREVIEW_PANEL_W,
-    PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W, PreviewBackdropPreset,
+    LiveGlassPreviewFrame, PILL_SHADOW_PAD, PREVIEW_BUBBLE_H, PREVIEW_BUBBLE_LEFT,
+    PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT, PREVIEW_PANEL_TOP,
+    PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W, PreviewBackdropPreset,
+    SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB,
+    synthesize_glass_capsule_thumb_image, synthesize_glass_pill_image,
     synthesize_settings_glass_preview,
 };
 use crate::preview_view::format_bytes;
@@ -82,8 +92,41 @@ impl SettingsTab {
     }
 }
 
-/// Tabbed Preferences Window (`800 × 550`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
-/// Intentionally contains zero unshipped Sync or Screenshot stubs.
+struct SettingsControlGlassCache {
+    key: (GlassSettings, bool),
+    toggle_thumb_rest: Option<Arc<RenderImage>>,
+    toggle_thumb_clear: Option<Arc<RenderImage>>,
+    slider_thumb: Option<Arc<RenderImage>>,
+    segment_pill: Option<Arc<RenderImage>>,
+    nav_pill: Option<Arc<RenderImage>>,
+}
+
+type SegmentRectStore = Rc<RefCell<HashMap<String, Vec<(f32, f32, f32)>>>>;
+
+#[derive(Clone)]
+struct SettingsVisualStyle {
+    theme: ThemeTokens,
+    is_glass: bool,
+    toggle_thumb_rest: Option<Arc<RenderImage>>,
+    toggle_thumb_clear: Option<Arc<RenderImage>>,
+    slider_thumb: Option<Arc<RenderImage>>,
+    segment_pill: Option<Arc<RenderImage>>,
+    nav_pill: Option<Arc<RenderImage>>,
+    segment_rects: SegmentRectStore,
+}
+
+type SegmentClickHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static>;
+
+struct SegmentChoice {
+    id: String,
+    label: String,
+    active: bool,
+    on_mouse_down: SegmentClickHandler,
+}
+
+/// Tabbed Preferences Window (`840 × 600`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
+/// Renders Apple macOS 26 Liquid Glass window & controls when Liquid Glass is active, reverting
+/// cleanly to crisp opaque Solid surfaces & classic controls when `GlassEngine::Solid` is selected.
 pub struct SettingsWindowView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -113,6 +156,11 @@ pub struct SettingsWindowView {
         (GlassSettings, bool, PreviewBackdropPreset),
         LiveGlassPreviewFrame,
     )>,
+
+    // Cached 2x-HiDPI Apple Liquid Glass control textures + measured layout rects for sliding pills
+    control_glass_cache: Option<SettingsControlGlassCache>,
+    segment_rects: SegmentRectStore,
+    nav_rects: Rc<RefCell<Vec<(f32, f32)>>>,
 
     _subscriptions: Vec<Subscription>,
 }
@@ -203,7 +251,56 @@ impl SettingsWindowView {
             status_banner: None,
             preview_preset: PreviewBackdropPreset::Vivid,
             preview_cache: None,
+            control_glass_cache: None,
+            segment_rects: Rc::new(RefCell::new(HashMap::new())),
+            nav_rects: Rc::new(RefCell::new(Vec::new())),
             _subscriptions: vec![ws_obs],
+        }
+    }
+
+    fn ensure_control_glass_cache(&mut self, glass: GlassSettings, is_dark: bool) {
+        let key = (glass, is_dark);
+        if self
+            .control_glass_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let is_glass = glass.engine != GlassEngine::Solid;
+        self.control_glass_cache = Some(SettingsControlGlassCache {
+            key,
+            toggle_thumb_rest: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(26.0, 20.0, is_dark, &glass, false))
+                .flatten(),
+            toggle_thumb_clear: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(30.0, 22.0, is_dark, &glass, true))
+                .flatten(),
+            slider_thumb: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(24.0, 14.0, is_dark, &glass, false))
+                .flatten(),
+            segment_pill: is_glass
+                .then(|| synthesize_glass_capsule_thumb_image(76.0, 24.0, is_dark, &glass, true))
+                .flatten(),
+            nav_pill: is_glass
+                .then(|| synthesize_glass_pill_image(176.0, 32.0, 10.0, is_dark, &glass, None))
+                .flatten(),
+        });
+    }
+
+    fn visual_style(&mut self, theme: ThemeTokens, glass: GlassSettings) -> SettingsVisualStyle {
+        let clamped = glass.clamped();
+        self.ensure_control_glass_cache(clamped, theme.is_dark);
+        let cache = self.control_glass_cache.as_ref();
+        SettingsVisualStyle {
+            theme,
+            is_glass: clamped.engine != GlassEngine::Solid,
+            toggle_thumb_rest: cache.and_then(|c| c.toggle_thumb_rest.clone()),
+            toggle_thumb_clear: cache.and_then(|c| c.toggle_thumb_clear.clone()),
+            slider_thumb: cache.and_then(|c| c.slider_thumb.clone()),
+            segment_pill: cache.and_then(|c| c.segment_pill.clone()),
+            nav_pill: cache.and_then(|c| c.nav_pill.clone()),
+            segment_rects: self.segment_rects.clone(),
         }
     }
 
@@ -312,30 +409,31 @@ impl SettingsWindowView {
 
     fn render_tab_content(
         &mut self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.active_tab {
-            SettingsTab::General => self.render_general(theme, locale, cx),
-            SettingsTab::Window => self.render_window(theme, locale, cx),
-            SettingsTab::Preview => self.render_preview(theme, locale, cx),
-            SettingsTab::Categories => self.render_categories(theme, locale, cx),
-            SettingsTab::History => self.render_history(theme, locale, cx),
-            SettingsTab::Privacy => self.render_privacy(theme, locale, cx),
-            SettingsTab::Hotkeys => self.render_hotkeys(theme, locale, cx),
-            SettingsTab::Translation => self.render_translation(theme, locale, cx),
-            SettingsTab::Storage => self.render_storage(theme, locale, cx),
+            SettingsTab::General => self.render_general(style, locale, cx),
+            SettingsTab::Window => self.render_window(style, locale, cx),
+            SettingsTab::Preview => self.render_preview(style, locale, cx),
+            SettingsTab::Categories => self.render_categories(style, locale, cx),
+            SettingsTab::History => self.render_history(style, locale, cx),
+            SettingsTab::Privacy => self.render_privacy(style, locale, cx),
+            SettingsTab::Hotkeys => self.render_hotkeys(style, locale, cx),
+            SettingsTab::Translation => self.render_translation(style, locale, cx),
+            SettingsTab::Storage => self.render_storage(style, locale, cx),
         }
     }
 
     fn render_glass_live_preview(
         &mut self,
         glass: &GlassSettings,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let cache_key = (*glass, theme.is_dark, self.preview_preset);
         let cache_hit = self
             .preview_cache
@@ -357,7 +455,7 @@ impl SettingsWindowView {
         let is_solid = glass.engine == GlassEngine::Solid;
         let current_preset = self.preview_preset;
 
-        let preset_items: Vec<AnyElement> = [
+        let preset_choices: Vec<SegmentChoice> = [
             (
                 PreviewBackdropPreset::Vivid,
                 TextKey::SettingGlassPreviewBackdropVivid,
@@ -372,41 +470,14 @@ impl SettingsWindowView {
             ),
         ]
         .into_iter()
-        .map(|(preset, key)| {
-            let active = current_preset == preset;
-            div()
-                .id(gpui::SharedString::from(format!("glass-bg-{preset:?}")))
-                .cursor_pointer()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if active {
-                    theme.panel_bg
-                } else {
-                    gpui::transparent_black()
-                })
-                .when(active, |el| el.shadow(theme.control_lift_shadow()))
-                .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
-                .text_size(px(11.0))
-                .font_weight(if active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.preview_preset = preset;
-                        cx.notify();
-                    }),
-                )
-                .child(t(locale, key))
-                .into_any_element()
+        .map(|(preset, key)| SegmentChoice {
+            id: format!("glass-bg-{preset:?}"),
+            label: t(locale, key).to_string(),
+            active: current_preset == preset,
+            on_mouse_down: Box::new(cx.listener(move |this, _, _, cx| {
+                this.preview_preset = preset;
+                cx.notify();
+            })),
         })
         .collect();
 
@@ -624,7 +695,11 @@ impl SettingsWindowView {
                             .child(icon(Icon::Sparkles, 12.5, theme.accent))
                             .child(t(locale, TextKey::SettingGlassPreviewTitle)),
                     )
-                    .child(segmented_control(theme, preset_items)),
+                    .child(segmented_control(
+                        "glass-backdrop-preset",
+                        style,
+                        preset_choices,
+                    )),
             )
             .child(
                 div().w_full().flex().justify_center().child(
@@ -666,10 +741,11 @@ impl SettingsWindowView {
 
     fn render_general(
         &mut self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let settings = self.workspace.read(cx).settings.clone();
         let glass = settings.glass.clamped();
         let ws_lang = self.workspace.clone();
@@ -688,7 +764,8 @@ impl SettingsWindowView {
                 theme,
                 t(locale, TextKey::SettingGlassEngine),
                 segmented_control(
-                    theme,
+                    "glass-engine",
+                    style,
                     [
                         (GlassEngine::LiquidGl, TextKey::SettingGlassEngineLiquidGl),
                         (GlassEngine::AppleMeniscus, TextKey::SettingGlassEngineApple),
@@ -696,26 +773,24 @@ impl SettingsWindowView {
                     ]
                     .into_iter()
                     .map(move |(val, key)| {
-                        let active = glass.engine == val;
                         let ws_c = ws_glass_engine.clone();
-                        segment_item(
-                            format!("glass-engine-{val:?}"),
-                            t(locale, key).to_string(),
-                            active,
-                            theme,
-                            move |cx| {
+                        SegmentChoice {
+                            id: format!("glass-engine-{val:?}"),
+                            label: t(locale, key).to_string(),
+                            active: glass.engine == val,
+                            on_mouse_down: Box::new(move |_, _, cx| {
                                 ws_c.update(cx, |ws, cx| {
                                     let mut next = ws.settings.clone();
                                     next.glass.engine = val;
                                     ws.apply_settings(next, false, cx);
                                 });
-                            },
-                        )
+                            }),
+                        }
                     })
                     .collect(),
                 ),
             ),
-            self.render_glass_live_preview(&glass, theme, locale, cx),
+            self.render_glass_live_preview(&glass, style, locale, cx),
         ];
 
         if glass.engine != GlassEngine::Solid {
@@ -726,7 +801,7 @@ impl SettingsWindowView {
                 0,
                 100,
                 5,
-                theme,
+                style,
                 move |val, cx| {
                     ws_glass_refract.update(cx, |ws, cx| {
                         let mut next = ws.settings.clone();
@@ -742,7 +817,7 @@ impl SettingsWindowView {
                 8,
                 42,
                 2,
-                theme,
+                style,
                 move |val, cx| {
                     ws_glass_bevel.update(cx, |ws, cx| {
                         let mut next = ws.settings.clone();
@@ -758,7 +833,7 @@ impl SettingsWindowView {
                 0,
                 100,
                 5,
-                theme,
+                style,
                 move |val, cx| {
                     ws_glass_core.update(cx, |ws, cx| {
                         let mut next = ws.settings.clone();
@@ -774,7 +849,7 @@ impl SettingsWindowView {
                 0,
                 100,
                 5,
-                theme,
+                style,
                 move |val, cx| {
                     ws_glass_disp.update(cx, |ws, cx| {
                         let mut next = ws.settings.clone();
@@ -797,8 +872,14 @@ impl SettingsWindowView {
                             .cursor_pointer()
                             .px(px(10.0))
                             .py(px(5.0))
-                            .rounded(px(RADIUS_CHIP))
+                            .rounded_full()
                             .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim.opacity(0.6)
+                            } else {
+                                theme.divider
+                            })
                             .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -821,13 +902,14 @@ impl SettingsWindowView {
             .flex_col()
             .gap(px(16.0))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     card_control_row(
                         theme,
                         t(locale, TextKey::SettingLanguage),
                         segmented_control(
-                            theme,
+                            "setting-language",
+                            style,
                             [
                                 (LanguageSetting::System, TextKey::SettingLanguageSystem),
                                 (LanguageSetting::ZhCn, TextKey::SettingLanguageZhCn),
@@ -835,21 +917,19 @@ impl SettingsWindowView {
                             ]
                             .into_iter()
                             .map(move |(val, key)| {
-                                let active = settings.language == val;
                                 let ws_c = ws_lang.clone();
-                                segment_item(
-                                    format!("lang-{val:?}"),
-                                    t(locale, key).to_string(),
-                                    active,
-                                    theme,
-                                    move |cx| {
+                                SegmentChoice {
+                                    id: format!("lang-{val:?}"),
+                                    label: t(locale, key).to_string(),
+                                    active: settings.language == val,
+                                    on_mouse_down: Box::new(move |_, _, cx| {
                                         ws_c.update(cx, |ws, cx| {
                                             let mut next = ws.settings.clone();
                                             next.language = val;
                                             ws.apply_settings(next, false, cx);
                                         });
-                                    },
-                                )
+                                    }),
+                                }
                             })
                             .collect(),
                         ),
@@ -858,7 +938,8 @@ impl SettingsWindowView {
                         theme,
                         t(locale, TextKey::SettingTheme),
                         segmented_control(
-                            theme,
+                            "setting-theme",
+                            style,
                             [
                                 (ThemeMode::System, TextKey::SettingThemeSystem),
                                 (ThemeMode::Light, TextKey::SettingThemeLight),
@@ -866,21 +947,19 @@ impl SettingsWindowView {
                             ]
                             .into_iter()
                             .map(move |(val, key)| {
-                                let active = settings.theme == val;
                                 let ws_c = ws_theme.clone();
-                                segment_item(
-                                    format!("theme-{val:?}"),
-                                    t(locale, key).to_string(),
-                                    active,
-                                    theme,
-                                    move |cx| {
+                                SegmentChoice {
+                                    id: format!("theme-{val:?}"),
+                                    label: t(locale, key).to_string(),
+                                    active: settings.theme == val,
+                                    on_mouse_down: Box::new(move |_, _, cx| {
                                         ws_c.update(cx, |ws, cx| {
                                             let mut next = ws.settings.clone();
                                             next.theme = val;
                                             ws.apply_settings(next, false, cx);
                                         });
-                                    },
-                                )
+                                    }),
+                                }
                             })
                             .collect(),
                         ),
@@ -896,17 +975,17 @@ impl SettingsWindowView {
                         theme,
                         t(locale, TextKey::SettingGlassSection),
                     ))
-                    .child(setting_card(theme, glass_rows)),
+                    .child(setting_card(style, glass_rows)),
             )
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     toggle_card_row(
                         "toggle-launch-login",
                         t(locale, TextKey::SettingLaunchAtLogin),
                         None,
                         settings.launch_at_login,
-                        theme,
+                        style,
                         move |cx| {
                             ws_login.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -920,7 +999,7 @@ impl SettingsWindowView {
                         t(locale, TextKey::SettingRememberLastCategory),
                         None,
                         settings.remember_last_category,
-                        theme,
+                        style,
                         move |cx| {
                             ws_cat.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -936,10 +1015,11 @@ impl SettingsWindowView {
 
     fn render_window(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let current = self.workspace.read(cx).settings.placement;
         let ws = self.workspace.clone();
 
@@ -971,7 +1051,7 @@ impl SettingsWindowView {
                 t(locale, TextKey::SettingPlacementMode),
             ))
             .child(setting_card(
-                theme,
+                style,
                 opts.into_iter()
                     .enumerate()
                     .map(move |(i, (mode, key))| {
@@ -998,10 +1078,11 @@ impl SettingsWindowView {
 
     fn render_preview(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let current = self.workspace.read(cx).settings.preview_mode;
         let ws = self.workspace.clone();
 
@@ -1026,7 +1107,7 @@ impl SettingsWindowView {
             .gap(px(10.0))
             .child(section_label(theme, t(locale, TextKey::SettingPreviewMode)))
             .child(setting_card(
-                theme,
+                style,
                 opts.into_iter()
                     .enumerate()
                     .map(move |(i, (mode, key))| {
@@ -1053,10 +1134,11 @@ impl SettingsWindowView {
 
     fn render_categories(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let cats = self.workspace.read(cx).custom_categories.clone();
         let ws_del = self.workspace.clone();
 
@@ -1117,7 +1199,7 @@ impl SettingsWindowView {
             )
             .when(!cats.is_empty(), |el| {
                 el.child(setting_card(
-                    theme,
+                    style,
                     cats.into_iter()
                         .map(move |cat| {
                             let ws_c = ws_del.clone();
@@ -1181,10 +1263,11 @@ impl SettingsWindowView {
 
     fn render_history(
         &mut self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let dedup = self.workspace.read(cx).settings.deduplicate;
         let ws_dedup = self.workspace.clone();
         let limits = self.draft_limits.clone();
@@ -1208,99 +1291,59 @@ impl SettingsWindowView {
             (None, t(locale, TextKey::SettingUnlimited).into()),
         ];
 
-        fn build_limit_segments<T: Copy + PartialEq + 'static>(
+        fn build_limit_choices<T: Copy + PartialEq + 'static>(
             prefix: &'static str,
             choices: [(Option<T>, String); 4],
             current: Option<T>,
-            theme: ThemeTokens,
             cx: &mut Context<SettingsWindowView>,
             apply: fn(&mut RetentionLimits, Option<T>),
-        ) -> Vec<AnyElement> {
+        ) -> Vec<SegmentChoice> {
             choices
                 .into_iter()
                 .enumerate()
-                .map(|(i, (val, lbl))| {
-                    let active = current == val;
-                    div()
-                        .id(gpui::SharedString::from(format!("{prefix}-{i}")))
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(if active {
-                            theme.panel_bg
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .when(active, |el| el.shadow(theme.control_lift_shadow()))
-                        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
-                        .text_size(px(12.0))
-                        .font_weight(if active {
-                            gpui::FontWeight::MEDIUM
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                apply(&mut this.draft_limits, val);
-                                this.pending_prune_count = this
-                                    .workspace
-                                    .read(cx)
-                                    .service
-                                    .preview_retention_prune(&this.draft_limits)
-                                    .ok();
-                                cx.notify();
-                            }),
-                        )
-                        .child(lbl)
-                        .into_any_element()
+                .map(|(i, (val, lbl))| SegmentChoice {
+                    id: format!("{prefix}-{i}"),
+                    label: lbl,
+                    active: current == val,
+                    on_mouse_down: Box::new(cx.listener(move |this, _, _, cx| {
+                        apply(&mut this.draft_limits, val);
+                        this.pending_prune_count = this
+                            .workspace
+                            .read(cx)
+                            .service
+                            .preview_retention_prune(&this.draft_limits)
+                            .ok();
+                        cx.notify();
+                    })),
                 })
                 .collect()
         }
 
-        let day_segments = build_limit_segments(
-            "days",
-            day_choices,
-            limits.retention_days,
-            theme,
-            cx,
-            |l, v| l.retention_days = v,
-        );
-        let count_segments = build_limit_segments(
-            "maxe",
-            count_choices,
-            limits.max_entries,
-            theme,
-            cx,
-            |l, v| l.max_entries = v,
-        );
-        let cap_segments = build_limit_segments(
-            "cap",
-            cap_choices,
-            limits.max_total_bytes,
-            theme,
-            cx,
-            |l, v| l.max_total_bytes = v,
-        );
+        let day_segments =
+            build_limit_choices("days", day_choices, limits.retention_days, cx, |l, v| {
+                l.retention_days = v;
+            });
+        let count_segments =
+            build_limit_choices("maxe", count_choices, limits.max_entries, cx, |l, v| {
+                l.max_entries = v;
+            });
+        let cap_segments =
+            build_limit_choices("cap", cap_choices, limits.max_total_bytes, cx, |l, v| {
+                l.max_total_bytes = v;
+            });
 
         div()
             .flex()
             .flex_col()
             .gap(px(16.0))
             .child(setting_card(
-                theme,
+                style,
                 vec![toggle_card_row(
                     "toggle-dedup",
                     t(locale, TextKey::SettingDeduplicate),
                     None,
                     dedup,
-                    theme,
+                    style,
                     move |cx| {
                         ws_dedup.update(cx, |ws, cx| {
                             let mut next = ws.settings.clone();
@@ -1311,22 +1354,22 @@ impl SettingsWindowView {
                 )],
             ))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     card_control_row(
                         theme,
                         t(locale, TextKey::SettingRetentionDays),
-                        segmented_control(theme, day_segments),
+                        segmented_control("history-days", style, day_segments),
                     ),
                     card_control_row(
                         theme,
                         t(locale, TextKey::SettingMaxEntries),
-                        segmented_control(theme, count_segments),
+                        segmented_control("history-max-entries", style, count_segments),
                     ),
                     card_control_row(
                         theme,
                         t(locale, TextKey::SettingMaxTotalMb),
-                        segmented_control(theme, cap_segments),
+                        segmented_control("history-cap-bytes", style, cap_segments),
                     ),
                 ],
             ))
@@ -1496,10 +1539,11 @@ impl SettingsWindowView {
 
     fn render_privacy(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let privacy = self.workspace.read(cx).settings.privacy.clone();
         let ws_sens = self.workspace.clone();
         let ws_hide = self.workspace.clone();
@@ -1510,14 +1554,14 @@ impl SettingsWindowView {
             .flex_col()
             .gap(px(16.0))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     toggle_card_row(
                         "toggle-skip-sensitive",
                         t(locale, TextKey::SettingSkipSensitive),
                         Some(t(locale, TextKey::SettingSkipSensitiveDesc)),
                         privacy.skip_sensitive_content,
-                        theme,
+                        style,
                         move |cx| {
                             ws_sens.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -1532,7 +1576,7 @@ impl SettingsWindowView {
                         t(locale, TextKey::SettingHidePreview),
                         None,
                         privacy.hide_preview_content,
-                        theme,
+                        style,
                         move |cx| {
                             ws_hide.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -1600,16 +1644,24 @@ impl SettingsWindowView {
                             .px(px(14.0))
                             .py(px(12.0))
                             .rounded(px(RADIUS_CARD))
-                            .bg(theme.card_bg)
+                            .bg(if style.is_glass {
+                                theme.settings_glass_card_bg
+                            } else {
+                                theme.solid_card_bg
+                            })
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim
+                            } else {
+                                theme.border
+                            })
                             .text_size(px(12.0))
                             .text_color(theme.text_tertiary)
                             .child(t(locale, TextKey::SettingBlacklistEmpty))
                             .into_any_element()
                     } else {
                         setting_card(
-                            theme,
+                            style,
                             privacy
                                 .app_blacklist
                                 .into_iter()
@@ -1664,10 +1716,11 @@ impl SettingsWindowView {
 
     fn render_hotkeys(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let profile = self.workspace.read(cx).keybindings.clone();
         let is_macos = profile.platform == "macos";
         let recording = self.recording_command.clone();
@@ -1813,7 +1866,7 @@ impl SettingsWindowView {
                         theme,
                         t(locale, TextKey::SettingHotkeysGlobal),
                     ))
-                    .child(setting_card(theme, global_rows)),
+                    .child(setting_card(style, global_rows)),
             )
             .child(
                 div()
@@ -1824,7 +1877,7 @@ impl SettingsWindowView {
                         theme,
                         t(locale, TextKey::SettingHotkeysPanel),
                     ))
-                    .child(setting_card(theme, panel_rows)),
+                    .child(setting_card(style, panel_rows)),
             )
             .child(
                 div()
@@ -1843,7 +1896,11 @@ impl SettingsWindowView {
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
                             .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
@@ -1874,7 +1931,11 @@ impl SettingsWindowView {
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
                             .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
@@ -1909,10 +1970,11 @@ impl SettingsWindowView {
 
     fn render_translation(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let ts = self.workspace.read(cx).settings.translation.clone();
         let has_key = self.workspace.read(cx).service.has_translation_api_key();
         let ws_en = self.workspace.clone();
@@ -1936,14 +1998,14 @@ impl SettingsWindowView {
             .flex_col()
             .gap(px(16.0))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     toggle_card_row(
                         "toggle-trans-enable",
                         t(locale, TextKey::SettingTranslationEnable),
                         None,
                         ts.enabled,
-                        theme,
+                        style,
                         move |cx| {
                             ws_en.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -1957,7 +2019,7 @@ impl SettingsWindowView {
                         t(locale, TextKey::SettingTranslationOfflineOnly),
                         None,
                         ts.offline_only,
-                        theme,
+                        style,
                         move |cx| {
                             ws_off.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -1971,7 +2033,7 @@ impl SettingsWindowView {
                         t(locale, TextKey::SettingTranslationSensitiveConfirm),
                         None,
                         ts.require_sensitive_confirm,
-                        theme,
+                        style,
                         move |cx| {
                             ws_sens.update(cx, |ws, cx| {
                                 let mut next = ws.settings.clone();
@@ -1984,7 +2046,7 @@ impl SettingsWindowView {
                 ],
             ))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     div()
                         .flex()
@@ -1999,26 +2061,25 @@ impl SettingsWindowView {
                                 .child(t(locale, TextKey::SettingTranslationTargetLang)),
                         )
                         .child(segmented_control(
-                            theme,
+                            "translation-target-lang",
+                            style,
                             langs
                                 .into_iter()
                                 .enumerate()
                                 .map(move |(i, (lang, lbl))| {
-                                    let active = ts.target_language == lang;
                                     let ws_c = ws_lang.clone();
-                                    segment_item(
-                                        format!("tlang-{i}"),
-                                        lbl.to_string(),
-                                        active,
-                                        theme,
-                                        move |cx| {
+                                    SegmentChoice {
+                                        id: format!("tlang-{i}"),
+                                        label: lbl.to_string(),
+                                        active: ts.target_language == lang,
+                                        on_mouse_down: Box::new(move |_, _, cx| {
                                             ws_c.update(cx, |ws, cx| {
                                                 let mut next = ws.settings.clone();
                                                 next.translation.target_language = lang;
                                                 ws.apply_settings(next, false, cx);
                                             });
-                                        },
-                                    )
+                                        }),
+                                    }
                                 })
                                 .collect(),
                         ))
@@ -2100,7 +2161,11 @@ impl SettingsWindowView {
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
                             .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
@@ -2152,10 +2217,11 @@ impl SettingsWindowView {
 
     fn render_storage(
         &self,
-        theme: ThemeTokens,
+        style: &SettingsVisualStyle,
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = style.theme;
         let stats = self.workspace.read(cx).service.storage_stats().unwrap_or(
             snipark_storage::StorageStats {
                 db_bytes: 0,
@@ -2170,7 +2236,7 @@ impl SettingsWindowView {
             .flex_col()
             .gap(px(16.0))
             .child(setting_card(
-                theme,
+                style,
                 vec![
                     stat_card_row(
                         theme,
@@ -2206,7 +2272,11 @@ impl SettingsWindowView {
                             .rounded(px(RADIUS_ROW))
                             .bg(theme.chip_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if style.is_glass {
+                                theme.settings_glass_rim.opacity(0.6)
+                            } else {
+                                theme.border
+                            })
                             .hover(|s| s.bg(theme.row_hover_bg))
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
@@ -2288,190 +2358,520 @@ impl Focusable for SettingsWindowView {
 
 impl Render for SettingsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme_mode, locale) = {
+        let (theme_mode, locale, glass) = {
             let ws = self.workspace.read(cx);
-            (ws.settings.theme, ws.locale)
+            (ws.settings.theme, ws.locale, ws.settings.glass)
         };
         let theme = ThemeTokens::resolve(theme_mode, window.appearance());
-        let content = self.render_tab_content(theme, locale, cx);
+        let style = self.visual_style(theme, glass);
+        let content = self.render_tab_content(&style, locale, cx);
         let banner = self.status_banner.clone();
+        #[cfg(not(target_os = "macos"))]
+        let is_window_active = window.is_window_active();
+
+        let active_nav_idx = SettingsTab::ALL
+            .iter()
+            .position(|&tab| tab == self.active_tab)
+            .unwrap_or(0);
+        let measured_nav = {
+            let rects = self.nav_rects.borrow();
+            if rects.len() == SettingsTab::ALL.len() {
+                rects.get(active_nav_idx).copied()
+            } else {
+                None
+            }
+        };
+        let has_nav_slider = measured_nav.is_some();
+        let nav_spring = if style.is_glass {
+            SPRING_SLIDE_CAPSULE
+        } else {
+            SPRING_SOLID_SNAP
+        };
+        let nav_rects_store = self.nav_rects.clone();
+        let nav_pill_img = style.nav_pill.clone();
+        let is_glass = style.is_glass;
+
+        let nav_items_col = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_children_prepainted(move |bounds, window, _cx| {
+                if bounds.is_empty() {
+                    return;
+                }
+                let origin_y = bounds[0].origin.y.as_f32();
+                let next: Vec<(f32, f32)> = bounds
+                    .iter()
+                    .map(|b| (b.origin.y.as_f32() - origin_y, b.size.height.as_f32()))
+                    .collect();
+                let changed = {
+                    let prev = nav_rects_store.borrow();
+                    prev.len() != next.len()
+                        || prev
+                            .iter()
+                            .zip(next.iter())
+                            .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5)
+                };
+                if changed {
+                    *nav_rects_store.borrow_mut() = next;
+                    window.refresh();
+                }
+            })
+            .children(SettingsTab::ALL.into_iter().map(|tab| {
+                let active = self.active_tab == tab;
+                div()
+                    .id(gpui::SharedString::from(format!("stab-{tab:?}")))
+                    .relative()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(if is_glass { 10.0 } else { RADIUS_ROW }))
+                    .bg(if active && !has_nav_slider {
+                        theme.row_selected_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                    .text_size(px(13.0))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.active_tab = tab;
+                            this.recording_command = None;
+                            this.status_banner = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(
+                        tab.icon(),
+                        14.5,
+                        if active {
+                            theme.accent
+                        } else {
+                            theme.text_tertiary
+                        },
+                    ))
+                    .child(div().truncate().child(t(locale, tab.title_key())))
+            }));
+
+        let nav_section = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .when_some(measured_nav, |el, (target_y, target_h)| {
+                let has_pill = nav_pill_img.is_some();
+                let indicator = div()
+                    .relative()
+                    .size_full()
+                    .rounded(px(if is_glass { 10.0 } else { RADIUS_ROW }))
+                    .bg(if has_pill {
+                        gpui::transparent_black()
+                    } else {
+                        theme.row_selected_bg
+                    })
+                    .when(!has_pill && !is_glass, |p| {
+                        p.border_1().border_color(theme.divider)
+                    })
+                    .when_some(nav_pill_img, |p, g_img| {
+                        p.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                    });
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .child(div().w_full().child(indicator).with_spring(
+                            "settings-nav-h",
+                            SpringAnimation::new(nav_spring).to(target_h.max(28.0)),
+                            |el, h| el.h(px(h.max(24.0))),
+                        ))
+                        .with_spring(
+                            "settings-nav-y",
+                            SpringAnimation::new(nav_spring).to(target_y),
+                            |el, y| el.top(px(y.max(0.0))),
+                        ),
+                )
+            })
+            .child(nav_items_col);
+
+        let sidebar_top_bar = {
+            let mut row = div()
+                .w_full()
+                .h(px(30.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center();
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .pl(px(if is_glass { 4.0 } else { 12.0 }))
+                        .pr(px(6.0))
+                        .child(render_mac_traffic_lights(
+                            self.workspace.clone(),
+                            theme,
+                            is_window_active,
+                        )),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                row = row.child(div().flex_shrink_0().w(px(68.0)).h(px(18.0)));
+            }
+
+            row.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+        };
+
+        let sidebar_inner = div()
+            .w(px(if is_glass { 204.0 } else { 212.0 }))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(10.0))
+            .pt(px(if is_glass { 6.0 } else { 10.0 }))
+            .pb(px(12.0))
+            .when(is_glass, |el| {
+                el.rounded(px(16.0))
+                    .bg(theme.settings_glass_sidebar_bg)
+                    .border_1()
+                    .border_color(theme.settings_glass_rim)
+                    .shadow(theme.popover_shadow())
+            })
+            .when(!is_glass, |el| {
+                el.bg(theme.solid_sidebar_bg)
+                    .border_r_1()
+                    .border_color(theme.divider)
+            })
+            .child(sidebar_top_bar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(10.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .rounded(px(7.0))
+                            .bg(theme.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Icon::Clipboard, 13.5, theme.text_on_accent)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .truncate()
+                            .child(t(locale, TextKey::AppName)),
+                    ),
+            )
+            .child(nav_section);
+
+        let sidebar_slot = if is_glass {
+            div()
+                .flex_shrink_0()
+                .h_full()
+                .pl(px(8.0))
+                .py(px(8.0))
+                .child(sidebar_inner)
+        } else {
+            div().flex_shrink_0().h_full().child(sidebar_inner)
+        };
 
         div()
             .id("snipark-settings-window")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .bg(theme.panel_bg)
+            .bg(if is_glass {
+                theme.settings_glass_bg
+            } else {
+                theme.solid_panel_bg
+            })
             .text_color(theme.text_primary)
             .on_action(cx.listener(Self::on_dismiss_action))
             .on_key_down(cx.listener(Self::on_key_down))
-            // Linear / macOS-grade left navigation sidebar with crisp SVG icons
+            // macOS 26 Tahoe floating Liquid Glass sidebar (or docked Solid sidebar)
+            .child(sidebar_slot)
+            // Right content workspace with frameless draggable titlebar header
             .child(
                 div()
-                    .w(px(204.0))
-                    .flex_shrink_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .px(px(12.0))
-                    .py(px(16.0))
-                    .bg(theme.sidebar_bg)
-                    .border_r_1()
-                    .border_color(theme.divider)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .px(px(8.0))
-                            .pb(px(14.0))
-                            .child(
-                                div()
-                                    .size(px(24.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme.accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(Icon::Clipboard, 13.5, theme.text_on_accent)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(t(locale, TextKey::AppName)),
-                            ),
-                    )
-                    .children(SettingsTab::ALL.into_iter().map(|tab| {
-                        let active = self.active_tab == tab;
-                        div()
-                            .id(gpui::SharedString::from(format!("stab-{tab:?}")))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .px(px(10.0))
-                            .py(px(7.5))
-                            .rounded(px(RADIUS_ROW))
-                            .bg(if active {
-                                theme.row_selected_bg
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
-                            .text_size(px(13.0))
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.active_tab = tab;
-                                    this.recording_command = None;
-                                    this.status_banner = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(
-                                tab.icon(),
-                                14.5,
-                                if active {
-                                    theme.accent
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            ))
-                            .child(div().truncate().child(t(locale, tab.title_key())))
-                    })),
-            )
-            // Right content workspace with generous spatial rhythm
-            .child(
-                div()
-                    .id("settings-content-scroll")
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(18.0))
-                    .p(px(24.0))
                     .child(
                         div()
+                            .w_full()
+                            .h(px(48.0))
+                            .flex_shrink_0()
+                            .px(px(24.0))
                             .flex()
                             .items_center()
                             .gap(px(9.0))
-                            .child(icon(self.active_tab.icon(), 18.0, theme.accent))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(icon(self.active_tab.icon(), 17.5, theme.accent))
                             .child(
                                 div()
-                                    .text_size(px(18.0))
+                                    .text_size(px(17.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .child(t(locale, self.active_tab.title_key())),
                             ),
                     )
-                    .when_some(banner, |el, (msg, is_err)| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .px(px(12.0))
-                                .py(px(9.0))
-                                .rounded(px(RADIUS_ROW))
-                                .bg(if is_err {
-                                    theme.danger_soft
-                                } else {
-                                    theme.success_soft
-                                })
-                                .border_1()
-                                .border_color(if is_err {
-                                    theme.danger.opacity(0.25)
-                                } else {
-                                    theme.success.opacity(0.25)
-                                })
-                                .child(icon(
-                                    if is_err {
-                                        Icon::AlertTriangle
-                                    } else {
-                                        Icon::Check
-                                    },
-                                    13.5,
-                                    if is_err { theme.danger } else { theme.success },
-                                ))
-                                .child(
+                    .child(
+                        div()
+                            .id("settings-content-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .px(px(24.0))
+                            .pt(px(4.0))
+                            .pb(px(24.0))
+                            .when_some(banner, |el, (msg, is_err)| {
+                                el.child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .w_full()
-                                        .text_size(px(12.0))
-                                        .line_height(px(17.0))
-                                        .text_color(if is_err {
-                                            theme.danger
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .px(px(12.0))
+                                        .py(px(9.0))
+                                        .rounded(px(RADIUS_ROW))
+                                        .bg(if is_err {
+                                            theme.danger_soft
                                         } else {
-                                            theme.success
+                                            theme.success_soft
                                         })
-                                        .child(msg),
+                                        .border_1()
+                                        .border_color(if is_err {
+                                            theme.danger.opacity(0.25)
+                                        } else {
+                                            theme.success.opacity(0.25)
+                                        })
+                                        .child(icon(
+                                            if is_err {
+                                                Icon::AlertTriangle
+                                            } else {
+                                                Icon::Check
+                                            },
+                                            13.5,
+                                            if is_err { theme.danger } else { theme.success },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .w_full()
+                                                .text_size(px(12.0))
+                                                .line_height(px(17.0))
+                                                .text_color(if is_err {
+                                                    theme.danger
+                                                } else {
+                                                    theme.success
+                                                })
+                                                .child(msg),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div().w_full().min_w_0().child(content).with_animation(
+                                    gpui::SharedString::from(format!(
+                                        "settings-tab-{:?}",
+                                        self.active_tab
+                                    )),
+                                    Animation::new(Duration::from_millis(120))
+                                        .with_easing(ease_out_quint()),
+                                    |el, delta| {
+                                        el.opacity(0.35 + 0.65 * delta).mt(px((1.0 - delta) * 4.0))
+                                    },
                                 ),
-                        )
-                    })
-                    .child(div().w_full().min_w_0().child(content).with_animation(
-                        gpui::SharedString::from(format!("settings-tab-{:?}", self.active_tab)),
-                        Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
-                        |el, delta| el.opacity(0.35 + 0.65 * delta).mt(px((1.0 - delta) * 4.0)),
-                    )),
+                            ),
+                    ),
             )
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_mac_traffic_lights(
+    workspace: Entity<WorkspaceModel>,
+    theme: ThemeTokens,
+    window_active: bool,
+) -> AnyElement {
+    let inactive_dot = if theme.is_dark {
+        rgba(0xFFFFFF2E)
+    } else {
+        rgba(0x0F172A24)
+    };
+    let inactive_border = if theme.is_dark {
+        rgba(0xFFFFFF20)
+    } else {
+        rgba(0x0F172A18)
+    };
+
+    let close_ws = workspace;
+    div()
+        .group("mac-traffic-lights")
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        // Red Close dot
+        .child(
+            div()
+                .id("mac-dot-close")
+                .cursor_pointer()
+                .size(px(12.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if window_active {
+                    rgb(0xFF5F57)
+                } else {
+                    inactive_dot
+                })
+                .border_1()
+                .border_color(if window_active {
+                    rgba(0xE0443E88)
+                } else {
+                    inactive_border
+                })
+                .group_hover("mac-traffic-lights", |s| {
+                    s.bg(rgb(0xFF5F57)).border_color(rgba(0xE0443E99))
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    close_ws.update(cx, |ws, _| {
+                        ws.settings_window = None;
+                    });
+                    schedule_idle_memory_trim(close_ws.clone(), cx);
+                    window.remove_window();
+                })
+                .child(
+                    div()
+                        .opacity(0.0)
+                        .group_hover("mac-traffic-lights", |s| s.opacity(1.0))
+                        .child(icon(Icon::Close, 7.5, rgba(0x520000D8).into())),
+                ),
+        )
+        // Yellow Minimize dot
+        .child(
+            div()
+                .id("mac-dot-min")
+                .cursor_pointer()
+                .size(px(12.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if window_active {
+                    rgb(0xFEBC2E)
+                } else {
+                    inactive_dot
+                })
+                .border_1()
+                .border_color(if window_active {
+                    rgba(0xD89E2488)
+                } else {
+                    inactive_border
+                })
+                .group_hover("mac-traffic-lights", |s| {
+                    s.bg(rgb(0xFEBC2E)).border_color(rgba(0xD89E2499))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.minimize_window();
+                })
+                .child(
+                    div()
+                        .opacity(0.0)
+                        .group_hover("mac-traffic-lights", |s| s.opacity(1.0))
+                        .w(px(6.5))
+                        .h(px(1.5))
+                        .rounded_full()
+                        .bg(rgba(0x6B4200D8)),
+                ),
+        )
+        // Green Maximize / Restore dot
+        .child(
+            div()
+                .id("mac-dot-max")
+                .cursor_pointer()
+                .size(px(12.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if window_active {
+                    rgb(0x28C840)
+                } else {
+                    inactive_dot
+                })
+                .border_1()
+                .border_color(if window_active {
+                    rgba(0x1AAB2988)
+                } else {
+                    inactive_border
+                })
+                .group_hover("mac-traffic-lights", |s| {
+                    s.bg(rgb(0x28C840)).border_color(rgba(0x1AAB2999))
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    let toggled = raw_window_handle::HasWindowHandle::window_handle(window)
+                        .ok()
+                        .is_some_and(|raw| toggle_window_maximize(raw.as_raw()));
+                    if !toggled {
+                        window.zoom_window();
+                    }
+                })
+                .child(
+                    div()
+                        .opacity(0.0)
+                        .group_hover("mac-traffic-lights", |s| s.opacity(1.0))
+                        .child(icon(Icon::Plus, 7.5, rgba(0x004D0AD8).into())),
+                ),
+        )
+        .into_any_element()
+}
+
+fn control_glass_bleed_layer(img_arc: Arc<RenderImage>, pad: f32) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(-pad))
+        .top(px(-pad))
+        .right(px(-pad))
+        .bottom(px(-pad))
+        .child(img(img_arc).size_full().object_fit(ObjectFit::Fill))
+        .into_any_element()
 }
 
 fn section_label(theme: ThemeTokens, label: &'static str) -> AnyElement {
@@ -2485,14 +2885,25 @@ fn section_label(theme: ThemeTokens, label: &'static str) -> AnyElement {
 }
 
 /// Grouped setting card with crisp 1px internal dividers between rows (never nested).
-fn setting_card(theme: ThemeTokens, rows: Vec<AnyElement>) -> AnyElement {
+/// Translucent Liquid Glass card when glass mode is active; crisp opaque card in Solid mode.
+fn setting_card(style: &SettingsVisualStyle, rows: Vec<AnyElement>) -> AnyElement {
+    let theme = style.theme;
     let mut container = div()
         .w_full()
         .min_w_0()
         .rounded(px(RADIUS_CARD))
-        .bg(theme.card_bg)
+        .bg(if style.is_glass {
+            theme.settings_glass_card_bg
+        } else {
+            theme.solid_card_bg
+        })
         .border_1()
-        .border_color(theme.border)
+        .border_color(if style.is_glass {
+            theme.settings_glass_rim
+        } else {
+            theme.border
+        })
+        .when(style.is_glass, |el| el.shadow(theme.control_lift_shadow()))
         .flex()
         .flex_col()
         .overflow_hidden();
@@ -2533,54 +2944,186 @@ fn card_control_row(
         .into_any_element()
 }
 
-fn segmented_control(theme: ThemeTokens, items: Vec<AnyElement>) -> AnyElement {
-    div()
+/// Apple Liquid Glass continuous sliding segmented control (with full Solid fallback).
+/// Automatically falls back to per-item active highlight if a narrow viewport wraps onto 2+ rows.
+fn segmented_control(
+    control_id: &'static str,
+    style: &SettingsVisualStyle,
+    choices: Vec<SegmentChoice>,
+) -> AnyElement {
+    let theme = style.theme;
+    let is_glass = style.is_glass;
+    let item_count = choices.len();
+    let active_idx = choices.iter().position(|c| c.active);
+
+    let measured_active = {
+        let map = style.segment_rects.borrow();
+        map.get(control_id).and_then(|rects| {
+            if rects.len() != item_count || rects.is_empty() {
+                return None;
+            }
+            let min_y = rects.iter().map(|r| r.2).fold(f32::INFINITY, f32::min);
+            let max_y = rects.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
+            if (max_y - min_y).abs() > 4.0 {
+                return None;
+            }
+            active_idx.and_then(|idx| rects.get(idx).map(|&(x, w, _)| (x, w)))
+        })
+    };
+
+    let has_slider = measured_active.is_some();
+    let spring_cfg = if is_glass {
+        SPRING_SLIDE_CAPSULE
+    } else {
+        SPRING_SOLID_SNAP
+    };
+    let pill_img = style.segment_pill.clone();
+    let rects_store = style.segment_rects.clone();
+    let key_owned = control_id.to_string();
+
+    let items_row = div()
+        .relative()
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(2.0))
+        .on_children_prepainted(move |bounds, window, _cx| {
+            if bounds.is_empty() {
+                return;
+            }
+            let origin_x = bounds[0].origin.x.as_f32();
+            let origin_y = bounds[0].origin.y.as_f32();
+            let next: Vec<(f32, f32, f32)> = bounds
+                .iter()
+                .map(|b| {
+                    (
+                        b.origin.x.as_f32() - origin_x,
+                        b.size.width.as_f32(),
+                        b.origin.y.as_f32() - origin_y,
+                    )
+                })
+                .collect();
+            let changed = {
+                let map = rects_store.borrow();
+                map.get(&key_owned).is_none_or(|prev| {
+                    prev.len() != next.len()
+                        || prev.iter().zip(next.iter()).any(|(a, b)| {
+                            (a.0 - b.0).abs() > 0.5
+                                || (a.1 - b.1).abs() > 0.5
+                                || (a.2 - b.2).abs() > 0.5
+                        })
+                })
+            };
+            if changed {
+                rects_store.borrow_mut().insert(key_owned.clone(), next);
+                window.refresh();
+            }
+        })
+        .children(choices.into_iter().map(move |choice| {
+            let active = choice.active;
+            let on_click = choice.on_mouse_down;
+            let fallback_pill = if active && !has_slider {
+                pill_img.clone()
+            } else {
+                None
+            };
+            let has_fallback_pill = fallback_pill.is_some();
+            div()
+                .id(gpui::SharedString::from(choice.id))
+                .relative()
+                .cursor_pointer()
+                .px(px(10.5))
+                .py(px(4.5))
+                .when(is_glass, |el| el.rounded_full())
+                .when(!is_glass, |el| el.rounded(px(6.0)))
+                .bg(if active && !has_slider && !has_fallback_pill {
+                    theme.solid_card_bg
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(active && !has_slider && !has_fallback_pill, |el| {
+                    el.shadow(theme.control_lift_shadow())
+                })
+                .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                    on_click(ev, window, cx);
+                })
+                .when_some(fallback_pill, |el, g_img| {
+                    el.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                })
+                .child(div().relative().child(choice.label))
+        }));
+
+    let slider_img = style.segment_pill.clone();
+    div()
+        .relative()
         .p(px(3.0))
-        .rounded(px(8.0))
+        .when(is_glass, |el| el.rounded_full())
+        .when(!is_glass, |el| el.rounded(px(8.0)))
         .bg(theme.input_bg)
         .border_1()
-        .border_color(theme.divider)
-        .children(items)
-        .into_any_element()
-}
-
-fn segment_item(
-    id: String,
-    label: String,
-    active: bool,
-    theme: ThemeTokens,
-    on_click: impl Fn(&mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(gpui::SharedString::from(id))
-        .cursor_pointer()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(if active {
-            theme.panel_bg
+        .border_color(if is_glass {
+            theme.settings_glass_rim.opacity(0.55)
         } else {
-            gpui::transparent_black()
+            theme.divider
         })
-        .when(active, |el| el.shadow(theme.control_lift_shadow()))
-        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
-        .text_size(px(12.0))
-        .font_weight(if active {
-            gpui::FontWeight::MEDIUM
-        } else {
-            gpui::FontWeight::NORMAL
-        })
-        .text_color(if active {
-            theme.text_primary
-        } else {
-            theme.text_secondary
-        })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| on_click(cx))
-        .child(label)
+        .child(
+            div()
+                .relative()
+                .when_some(measured_active, |el, (target_x, target_w)| {
+                    let has_glass_pill = slider_img.is_some();
+                    let inner_pill = div()
+                        .relative()
+                        .size_full()
+                        .when(is_glass, |p| p.rounded_full())
+                        .when(!is_glass, |p| p.rounded(px(6.0)))
+                        .bg(if has_glass_pill {
+                            gpui::transparent_black()
+                        } else {
+                            theme.solid_card_bg
+                        })
+                        .when(!has_glass_pill, |p| p.shadow(theme.control_lift_shadow()))
+                        .when_some(slider_img, |p, g_img| {
+                            p.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                        });
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .child(div().h_full().with_spring(
+                                gpui::SharedString::from(format!("seg-w-{control_id}")),
+                                SpringAnimation::new(spring_cfg).to(target_w.max(24.0)),
+                                |el, w| el.w(px(w.max(20.0))),
+                            ))
+                            .child(div().absolute().inset_0().child(inner_pill))
+                            .with_spring(
+                                gpui::SharedString::from(format!("seg-x-{control_id}")),
+                                SpringAnimation::new(spring_cfg).to(target_x),
+                                move |el, x| {
+                                    let stretch = if is_glass {
+                                        ((x - target_x).abs() * 0.14).min(7.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    el.left(px((x - stretch * 0.5).max(0.0))).pr(px(stretch))
+                                },
+                            ),
+                    )
+                })
+                .child(items_row),
+        )
         .into_any_element()
 }
 
@@ -2645,16 +3188,98 @@ fn radio_card_row(
         .into_any_element()
 }
 
+/// Apple iOS 26 / macOS 26 Liquid Glass capsule toggle switch with velocity-driven clear-lens
+/// elongation during spring bounce; reverts to classic opaque circular switch in Solid mode.
 fn toggle_card_row(
     id: &'static str,
     label: &'static str,
     description: Option<&'static str>,
     checked: bool,
-    theme: ThemeTokens,
+    style: &SettingsVisualStyle,
     on_toggle: impl Fn(&mut gpui::App) + 'static,
 ) -> AnyElement {
+    let theme = style.theme;
+    let is_glass = style.is_glass;
     let spring_id = gpui::SharedString::from(format!("switch-knob-{id}"));
     let target_x = if checked { 16.0 } else { 0.0 };
+
+    let switch_track = if is_glass {
+        let rest_img = style.toggle_thumb_rest.clone();
+        let clear_img = style.toggle_thumb_clear.clone();
+        div()
+            .flex_shrink_0()
+            .relative()
+            .w(px(48.0))
+            .h(px(26.0))
+            .rounded_full()
+            .bg(if checked {
+                theme.accent
+            } else {
+                theme.toggle_track_off
+            })
+            .border_1()
+            .border_color(if checked {
+                theme.accent.opacity(0.50)
+            } else {
+                theme.settings_glass_rim.opacity(0.45)
+            })
+            .child(div().absolute().rounded_full().with_spring(
+                spring_id,
+                SpringAnimation::new(SPRING_TOGGLE_THUMB).to(target_x),
+                move |el, x| {
+                    let travel = x.clamp(-1.8, 17.8);
+                    let vel = ((x - target_x).abs() / 11.0).clamp(0.0, 1.0);
+                    let stretch_w = vel * 4.5;
+                    let stretch_h = vel * 2.0;
+                    let thumb_w = 26.0 + stretch_w;
+                    let thumb_h = 20.0 + stretch_h;
+                    let left_px = (3.0 + travel - stretch_w * 0.5).clamp(1.0, 48.0 - thumb_w - 1.0);
+                    let top_px = (26.0 - thumb_h) * 0.5;
+                    let chosen_img = if vel > 0.16 {
+                        clear_img.or(rest_img)
+                    } else {
+                        rest_img
+                    };
+                    let has_img = chosen_img.is_some();
+                    el.left(px(left_px))
+                        .top(px(top_px))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .when(!has_img, |k| {
+                            k.bg(gpui::white()).shadow(theme.control_lift_shadow())
+                        })
+                        .when_some(chosen_img, |k, g_img| {
+                            k.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                        })
+                },
+            ))
+    } else {
+        div()
+            .flex_shrink_0()
+            .w(px(38.0))
+            .h(px(22.0))
+            .rounded_full()
+            .p(px(2.0))
+            .flex()
+            .items_center()
+            .bg(if checked {
+                theme.accent
+            } else {
+                theme.toggle_track_off
+            })
+            .child(
+                div()
+                    .size(px(18.0))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .shadow(theme.control_lift_shadow())
+                    .with_spring(
+                        spring_id,
+                        SpringAnimation::new(SPRING_SOLID_SNAP).to(target_x),
+                        |el, x| el.ml(px(x.clamp(0.0, 16.0))),
+                    ),
+            )
+    };
 
     div()
         .id(id)
@@ -2697,33 +3322,7 @@ fn toggle_card_row(
                     )
                 }),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(38.0))
-                .h(px(22.0))
-                .rounded_full()
-                .p(px(2.0))
-                .flex()
-                .items_center()
-                .bg(if checked {
-                    theme.accent
-                } else {
-                    theme.toggle_track_off
-                })
-                .child(
-                    div()
-                        .size(px(18.0))
-                        .rounded_full()
-                        .bg(gpui::white())
-                        .shadow(theme.control_lift_shadow())
-                        .with_spring(
-                            spring_id,
-                            SpringAnimation::new(SpringConfig::new(340.0, 28.0, 1.0)).to(target_x),
-                            |el, x| el.ml(px(x.clamp(0.0, 16.0))),
-                        ),
-                ),
-        )
+        .child(switch_track)
         .into_any_element()
 }
 
@@ -2794,6 +3393,7 @@ fn stat_card_row(theme: ThemeTokens, label: &'static str, value: String) -> AnyE
         .into_any_element()
 }
 
+/// Apple Liquid Glass capsule slider with bouncy spring gliding (or classic circular knob in Solid mode).
 #[allow(clippy::too_many_arguments)]
 fn glass_param_row(
     id: &'static str,
@@ -2802,13 +3402,23 @@ fn glass_param_row(
     min: u8,
     max: u8,
     step: u8,
-    theme: ThemeTokens,
+    style: &SettingsVisualStyle,
     on_change: impl Fn(u8, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    const TRACK_W: f32 = 148.0;
-    const THUMB_SIZE: f32 = 12.0;
+    const TRACK_W: f32 = 156.0;
+    const TRACK_H: f32 = 24.0;
 
-    let cb = std::rc::Rc::new(on_change);
+    let theme = style.theme;
+    let is_glass = style.is_glass;
+    let thumb_w = if is_glass { 24.0 } else { 14.0 };
+    let thumb_h = 14.0;
+    let spring_cfg = if is_glass {
+        SPRING_TOGGLE_THUMB
+    } else {
+        SPRING_SOLID_SNAP
+    };
+
+    let cb = Rc::new(on_change);
     let cb_dec = cb.clone();
     let cb_inc = cb.clone();
 
@@ -2829,7 +3439,11 @@ fn glass_param_row(
     }
     ticks.push(max);
 
-    let thumb_left = ((TRACK_W - THUMB_SIZE) * ratio).clamp(0.0, TRACK_W - THUMB_SIZE);
+    let max_thumb_x = (TRACK_W - thumb_w).max(0.0);
+    let thumb_left = (max_thumb_x * ratio).clamp(0.0, max_thumb_x);
+    let slider_img = style.slider_thumb.clone();
+    let fill_spring_id = gpui::SharedString::from(format!("{id}-fill"));
+    let thumb_spring_id = gpui::SharedString::from(format!("{id}-thumb"));
 
     div()
         .w_full()
@@ -2860,7 +3474,8 @@ fn glass_param_row(
                         .id(gpui::SharedString::from(format!("{id}-dec")))
                         .w(px(26.0))
                         .h(px(24.0))
-                        .rounded(px(6.0))
+                        .when(is_glass, |el| el.rounded_full())
+                        .when(!is_glass, |el| el.rounded(px(6.0)))
                         .bg(theme.input_bg)
                         .flex()
                         .items_center()
@@ -2885,7 +3500,7 @@ fn glass_param_row(
                     div()
                         .relative()
                         .w(px(TRACK_W))
-                        .h(px(20.0))
+                        .h(px(TRACK_H))
                         .flex()
                         .items_center()
                         .child(
@@ -2895,26 +3510,35 @@ fn glass_param_row(
                                 .rounded_full()
                                 .bg(theme.input_bg)
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(px(TRACK_W * ratio))
-                                        .rounded_full()
-                                        .bg(theme.accent),
-                                ),
+                                .child(div().h_full().rounded_full().bg(theme.accent).with_spring(
+                                    fill_spring_id,
+                                    SpringAnimation::new(spring_cfg).to(TRACK_W * ratio),
+                                    |el, w| el.w(px(w.clamp(0.0, TRACK_W))),
+                                )),
                         )
-                        .child(
+                        .child({
+                            let has_glass_knob = is_glass && slider_img.is_some();
                             div()
                                 .absolute()
-                                .left(px(thumb_left))
-                                .top(px((20.0 - THUMB_SIZE) * 0.5))
-                                .size(px(THUMB_SIZE))
+                                .top(px((TRACK_H - thumb_h) * 0.5))
+                                .w(px(thumb_w))
+                                .h(px(thumb_h))
                                 .rounded_full()
-                                .bg(gpui::white())
-                                .border_2()
-                                .border_color(theme.accent)
-                                .shadow(theme.control_lift_shadow()),
-                        )
+                                .when(!has_glass_knob, |k| {
+                                    k.bg(gpui::white())
+                                        .border_2()
+                                        .border_color(theme.accent)
+                                        .shadow(theme.control_lift_shadow())
+                                })
+                                .when_some(if is_glass { slider_img } else { None }, |k, g_img| {
+                                    k.child(control_glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                                })
+                                .with_spring(
+                                    thumb_spring_id,
+                                    SpringAnimation::new(spring_cfg).to(thumb_left),
+                                    move |el, x| el.left(px(x.clamp(0.0, max_thumb_x))),
+                                )
+                        })
                         .child(div().absolute().inset_0().flex().children(
                             ticks.into_iter().enumerate().map(|(ix, tv)| {
                                 let cb_t = cb.clone();
@@ -2934,7 +3558,8 @@ fn glass_param_row(
                         .id(gpui::SharedString::from(format!("{id}-inc")))
                         .w(px(26.0))
                         .h(px(24.0))
-                        .rounded(px(6.0))
+                        .when(is_glass, |el| el.rounded_full())
+                        .when(!is_glass, |el| el.rounded(px(6.0)))
                         .bg(theme.input_bg)
                         .flex()
                         .items_center()

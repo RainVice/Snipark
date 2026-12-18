@@ -4,15 +4,15 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, Subscription, Window, div, ease_out_quint, img, prelude::*, px,
+    MouseButton, ObjectFit, Subscription, Window, div, img, prelude::*, px, sampled_easing,
 };
 
 use snipark_application::TranslationViewState;
-use snipark_domain::{ContentKind, Entry, PlacementSide, ResolvedLocale};
+use snipark_domain::{ContentKind, Entry, GlassEngine, PlacementSide, ResolvedLocale};
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::icons::{Icon, icon};
-use crate::liquid_glass::GLASS_SHADOW_PAD;
+use crate::liquid_glass::{GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP};
 use crate::rich_text::parse_rich_entry;
 use crate::theme::{RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
@@ -25,7 +25,7 @@ const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 /// Pure content-only borderless Liquid Glass side preview bubble.
 /// Zero header bar, zero copy button, zero bottom metadata bar, zero white borders.
 /// Supports rich styled HTML/RTF text, IDE syntax-highlighted code, tight aspect-ratio images,
-/// and two-phase Close (80ms) -> Open (175ms) switching animation.
+/// and two-phase Close (80ms retract) -> Open (bouncy spring pop-in + fresh desktop refraction).
 pub struct PreviewBubbleView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -70,7 +70,8 @@ impl PreviewBubbleView {
             true
         });
 
-        window.focus(&focus_handle, cx);
+        // Do NOT call `window.focus` here: PreviewBubble is non-activating (`WS_EX_NOACTIVATE`)
+        // so opening/switching bubbles never steals focus from MainPanelView or perturbs Z-order.
 
         Self {
             workspace,
@@ -89,7 +90,7 @@ impl PreviewBubbleView {
                 .update(cx, |ws, cx| ws.return_translation_to_original(cx));
         } else {
             let trim_gen = self.workspace.update(cx, |ws, cx| {
-                close_panel_and_preview_from(ws, Some(window), cx);
+                close_panel_and_preview_from(ws, Some(window), true, cx);
                 ws.bump_idle_trim_generation()
             });
             spawn_idle_memory_trim(self.workspace.clone(), trim_gen, cx);
@@ -196,6 +197,7 @@ impl Render for PreviewBubbleView {
             -1.0
         };
 
+        let is_solid = glass_engine == GlassEngine::Solid;
         let card = div()
             .id("snipark-preview-bubble")
             .track_focus(&self.focus_handle)
@@ -205,6 +207,11 @@ impl Render for PreviewBubbleView {
             .flex_col()
             .rounded(px(RADIUS_BUBBLE))
             .bg(surface_bg)
+            .when(is_solid, |el| {
+                el.border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.popover_shadow())
+            })
             .text_color(theme.text_primary)
             .overflow_hidden()
             .on_action(cx.listener(Self::on_dismiss_action))
@@ -226,24 +233,26 @@ impl Render for PreviewBubbleView {
                 data_dir,
             ));
 
-        let root = div()
+        // Wrap optical glass texture + content card together inside a relative box whose insets
+        // spring dynamically so the refracted glass bevel stretches, overshoots, and settles
+        // like liquid glass without clipping against the window frame!
+        let glass_shell = div()
             .relative()
             .size_full()
             .when_some(glass_image, |el, img_arc| {
                 el.child(
                     div()
                         .absolute()
-                        .inset_0()
+                        .top(px(-GLASS_SHADOW_PAD))
+                        .bottom(px(-GLASS_SHADOW_PAD))
+                        .left(px(-GLASS_SHADOW_PAD))
+                        .right(px(-GLASS_SHADOW_PAD))
                         .child(img(img_arc).size_full().object_fit(ObjectFit::Fill)),
                 )
             })
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .p(px(GLASS_SHADOW_PAD))
-                    .child(card),
-            );
+            .child(card);
+
+        let root = div().relative().size_full().child(glass_shell);
 
         if anim_phase == BubbleAnimPhase::Closing {
             root.with_animation(
@@ -251,18 +260,42 @@ impl Render for PreviewBubbleView {
                 Animation::new(Duration::from_millis(80)),
                 move |el, delta| {
                     let ease = delta * delta;
-                    let shift = slide_dir * 8.0 * ease;
-                    el.opacity((1.0 - ease).max(0.0)).ml(px(shift))
+                    let pad_x = GLASS_SHADOW_PAD + ease * 10.0;
+                    let pad_y = GLASS_SHADOW_PAD + ease * 12.0;
+                    let shift = slide_dir * 10.0 * ease;
+                    el.opacity((1.0 - ease).max(0.0))
+                        .pl(px((pad_x + shift).max(2.0)))
+                        .pr(px((pad_x - shift).max(2.0)))
+                        .pt(px(pad_y))
+                        .pb(px(pad_y))
                 },
             )
             .into_any_element()
         } else {
+            let spring_cfg = if is_solid {
+                SPRING_SOLID_SNAP
+            } else {
+                SPRING_BUBBLE_ENTER
+            };
+            let (dur, easing) = sampled_easing(spring_cfg, 0.002);
+            let stretch_x = if is_solid { 8.0 } else { 15.0 };
+            let stretch_y = if is_solid { 10.0 } else { 20.0 };
+            let slide_amp = if is_solid { 9.0 } else { 14.0 };
+            let min_pad = (GLASS_SHADOW_PAD * 0.25).max(0.0);
+
             root.with_animation(
                 ("bubble-open", transition_epoch),
-                Animation::new(Duration::from_millis(175)).with_easing(ease_out_quint()),
+                Animation::new(dur).with_easing(easing),
                 move |el, delta| {
-                    let shift = slide_dir * 8.0 * (1.0 - delta);
-                    el.opacity(delta).ml(px(shift))
+                    let remain = 1.0 - delta;
+                    let pad_x = (GLASS_SHADOW_PAD + remain * stretch_x).max(min_pad);
+                    let pad_y = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
+                    let shift = slide_dir * slide_amp * remain;
+                    el.opacity((delta * 1.55).clamp(0.0, 1.0))
+                        .pl(px((pad_x + shift).max(min_pad)))
+                        .pr(px((pad_x - shift).max(min_pad)))
+                        .pt(px(pad_y))
+                        .pb(px(pad_y))
                 },
             )
             .into_any_element()

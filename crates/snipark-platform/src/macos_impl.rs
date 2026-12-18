@@ -6,17 +6,18 @@ use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 use chrono::Utc;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSAutoresizingMaskOptions, NSEvent, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSRunningApplication, NSScreen, NSView, NSWindowCollectionBehavior,
-    NSWorkspace,
+    NSPasteboardTypeTIFF, NSPasteboardWriting, NSRunningApplication, NSScreen, NSView,
+    NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
-use objc2_foundation::{NSData, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use raw_window_handle::RawWindowHandle;
 
 use snipark_application::{
@@ -28,7 +29,7 @@ use snipark_domain::{
     Representation, SourceApp, SourceConfidence, SourceMethod,
 };
 
-use crate::ListenerEvent;
+use crate::{ListenerEvent, classify_target_input_kind};
 
 // macOS ApplicationServices Accessibility trust check
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -56,11 +57,54 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
 
+        let mut wrote_files = false;
+        if !plain_only && let Some(paths) = &payload.file_paths {
+            let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| {
+                    let ns_path = NSString::from_str(p);
+                    let url = NSURL::fileURLWithPath(&ns_path);
+                    ProtocolObject::from_retained(url)
+                })
+                .collect();
+            if !writers.is_empty() {
+                let arr = NSArray::from_retained_slice(&writers);
+                wrote_files = pb.writeObjects(&arr);
+            }
+        }
+
+        // If `writeObjects` already initialized pasteboard item(s), explicitly add any extra
+        // representations (e.g. PNG/TIFF alongside file URL for Finder) before setting their data.
+        if wrote_files {
+            // SAFETY: Static AppKit pasteboard type constants.
+            let mut extra_types = Vec::new();
+            unsafe {
+                if payload.plain_text.is_some() {
+                    extra_types.push(NSPasteboardTypeString);
+                }
+                if !plain_only && payload.html.is_some() {
+                    extra_types.push(NSPasteboardTypeHTML);
+                }
+                if !plain_only && payload.rtf.is_some() {
+                    extra_types.push(NSPasteboardTypeRTF);
+                }
+                if !plain_only && payload.image_png.is_some() {
+                    extra_types.push(NSPasteboardTypePNG);
+                    extra_types.push(NSPasteboardTypeTIFF);
+                }
+                if !extra_types.is_empty() {
+                    let types_arr = NSArray::from_slice(&extra_types);
+                    let _ = pb.addTypes_owner(&types_arr, None);
+                }
+            }
+        }
+
         if let Some(text) = &payload.plain_text {
             let ns_text = NSString::from_str(text);
             // SAFETY: `NSPasteboardTypeString` is a valid static AppKit pasteboard type.
             let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
-            if !ok {
+            if !ok && !wrote_files {
                 return Err("NSPasteboard setString_forType failed".into());
             }
         }
@@ -81,6 +125,22 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
             let data = NSData::with_bytes(png);
             // SAFETY: `NSPasteboardTypePNG` is a valid static AppKit pasteboard type.
             let _ = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
+
+            // Also write TIFF for native AppKit rich-text / Notes / Office compatibility
+            if let Ok(img) = image::load_from_memory(png) {
+                let mut tiff = Vec::new();
+                if img
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut tiff),
+                        image::ImageFormat::Tiff,
+                    )
+                    .is_ok()
+                {
+                    let tiff_data = NSData::with_bytes(&tiff);
+                    // SAFETY: `NSPasteboardTypeTIFF` is a valid static AppKit pasteboard type.
+                    let _ = unsafe { pb.setData_forType(Some(&tiff_data), NSPasteboardTypeTIFF) };
+                }
+            }
         }
 
         let seq = pb.changeCount().max(0) as u64;
@@ -102,14 +162,8 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
             );
         }
 
-        if let Some(app) =
-            NSRunningApplication::runningApplicationWithProcessIdentifier(target.process_id as i32)
-        {
-            #[allow(deprecated)]
-            let _ =
-                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-            std::thread::sleep(Duration::from_millis(45));
-        }
+        let _ = self.restore_target_focus(Some(target));
+        std::thread::sleep(Duration::from_millis(45));
 
         // Verify target app actually regained frontmost focus before injecting Cmd+V (Q10)
         let ws = NSWorkspace::sharedWorkspace();
@@ -134,6 +188,20 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
         PasteResult::Pasted
     }
 
+    fn restore_target_focus(&self, expected_target: Option<&TargetWindowContext>) -> bool {
+        let Some(target) = expected_target else {
+            return false;
+        };
+        if let Some(app) =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(target.process_id as i32)
+        {
+            #[allow(deprecated)]
+            return app
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
+        false
+    }
+
     fn capture_target_context(&self) -> Option<TargetWindowContext> {
         let ws = NSWorkspace::sharedWorkspace();
         let app = ws.frontmostApplication()?;
@@ -142,10 +210,14 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
             return None;
         }
         let name = app.localizedName().map(|n| n.to_string());
+        let input_kind =
+            classify_target_input_kind(name.as_deref(), None, None, None, None, None, false, false);
         Some(TargetWindowContext {
             window_token: u64::from(pid),
             process_id: pid,
             app_name: name,
+            focus_child_token: None,
+            input_kind,
         })
     }
 
@@ -321,6 +393,60 @@ pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, glass: &
                             let _: () = msg_send![existing, setStyle: style];
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, _is_dark: bool) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    let ns_view_ptr = handle.ns_view.as_ptr().cast::<NSView>();
+    if ns_view_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ns_view` is a live AppKit NSView owned by GPUI's window on the main thread.
+    unsafe {
+        let ns_view = &*ns_view_ptr;
+        if let Some(window) = ns_view.window()
+            && let Some(content_view) = window.contentView()
+            && let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView")
+        {
+            let subviews = content_view.subviews();
+            let mut existing: *mut AnyObject = std::ptr::null_mut();
+            for idx in 0..subviews.count() {
+                let sub = subviews.objectAtIndex(idx);
+                let sub_ptr: *const AnyObject = (&*sub as *const NSView).cast();
+                let is_kind: Bool = msg_send![sub_ptr, isKindOfClass: glass_cls];
+                if is_kind == Bool::YES {
+                    existing = sub_ptr as *mut AnyObject;
+                    break;
+                }
+            }
+
+            if !is_glass {
+                if !existing.is_null() {
+                    let _: () = msg_send![existing, removeFromSuperview];
+                }
+            } else if existing.is_null() {
+                let frame = content_view.bounds();
+                let glass_view: *mut AnyObject = msg_send![glass_cls, alloc];
+                let glass_view: *mut AnyObject = msg_send![glass_view, initWithFrame: frame];
+                if !glass_view.is_null() {
+                    let mask = NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable;
+                    let _: () = msg_send![glass_view, setAutoresizingMask: mask];
+                    let _: () = msg_send![glass_view, setCornerRadius: 16.0f64];
+                    let _: () = msg_send![glass_view, setStyle: 0isize];
+                    let _: () = msg_send![
+                        &*content_view,
+                        addSubview: glass_view,
+                        positioned: -1isize,
+                        relativeTo: std::ptr::null_mut::<AnyObject>()
+                    ];
+                    let _: () = msg_send![glass_view, release];
                 }
             }
         }

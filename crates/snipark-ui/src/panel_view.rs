@@ -1,22 +1,27 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, RenderImage, ScrollStrategy, Subscription, UniformListScrollHandle,
-    Window, div, ease_out_quint, img, prelude::*, px, uniform_list,
+    MouseButton, ObjectFit, RenderImage, ScrollStrategy, SpringAnimation, Subscription,
+    UniformListScrollHandle, Window, div, ease_out_quint, img, prelude::*, px, sampled_easing,
+    uniform_list,
 };
 
 use snipark_application::TranslationViewState;
 use snipark_domain::{
-    CategoryFilter, CommandId, ContentKind, Entry, GlassSettings, PlacementSide,
+    CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
     PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, OVERLAY_SHADOW_PAD, PILL_SHADOW_PAD, synthesize_glass_pill_image,
+    GLASS_SHADOW_PAD, OVERLAY_SHADOW_PAD, PILL_SHADOW_PAD, SPRING_PANEL_ENTER,
+    SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
+    synthesize_glass_capsule_thumb_image, synthesize_glass_pill_image,
     synthesize_popover_glass_image,
 };
 use crate::preview_view::{
@@ -60,7 +65,7 @@ struct OverlayGlassCache {
     image: Option<Arc<RenderImage>>,
 }
 
-/// Primary `480 × 440` borderless floating Snipark workbench panel (`doc/02-interaction.md`).
+/// Primary floating Snipark workbench panel (`480 × 440`, expanding horizontally when Embedded preview is active).
 pub struct MainPanelView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -71,6 +76,9 @@ pub struct MainPanelView {
     overlay: ActiveOverlay,
     pill_cache: Option<GlassPillCache>,
     overlay_glass_cache: Option<OverlayGlassCache>,
+    /// Measured `(left_offset, width)` for each category tab so the Apple Liquid Glass capsule
+    /// glides smoothly with spring physics across variable-width localized & custom tabs.
+    tab_rects: Rc<RefCell<Vec<(f32, f32)>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -204,7 +212,7 @@ impl MainPanelView {
         let ws_close = workspace.clone();
         window.on_window_should_close(cx, move |window, cx| {
             let trim_gen = ws_close.update(cx, |ws, cx| {
-                close_panel_and_preview_from(ws, Some(window), cx);
+                close_panel_and_preview_from(ws, Some(window), false, cx);
                 ws.bump_idle_trim_generation()
             });
             spawn_idle_memory_trim(ws_close.clone(), trim_gen, cx);
@@ -223,6 +231,7 @@ impl MainPanelView {
             overlay: ActiveOverlay::None,
             pill_cache: None,
             overlay_glass_cache: None,
+            tab_rects: Rc::new(RefCell::new(Vec::new())),
             _subscriptions: vec![ws_obs, act_obs],
         }
     }
@@ -244,7 +253,7 @@ impl MainPanelView {
         };
         self.pill_cache = Some(GlassPillCache {
             key,
-            tab_pill: synthesize_glass_pill_image(72.0, 28.0, 14.0, is_dark, glass, None),
+            tab_pill: synthesize_glass_capsule_thumb_image(76.0, 26.0, is_dark, glass, true),
             source_pill: synthesize_glass_pill_image(108.0, 34.0, 17.0, is_dark, glass, None),
             source_pill_active: synthesize_glass_pill_image(
                 108.0,
@@ -342,7 +351,7 @@ impl MainPanelView {
             window.focus(&self.focus_handle, cx);
         } else {
             let trim_gen = self.workspace.update(cx, |ws, cx| {
-                close_panel_and_preview_from(ws, Some(window), cx);
+                close_panel_and_preview_from(ws, Some(window), true, cx);
                 ws.bump_idle_trim_generation()
             });
             spawn_idle_memory_trim(self.workspace.clone(), trim_gen, cx);
@@ -847,6 +856,7 @@ impl MainPanelView {
         let ws = self.workspace.read(cx);
         let active_cat = ws.category.clone();
         let custom_cats = ws.custom_categories.clone();
+        let is_solid = ws.settings.glass.engine == GlassEngine::Solid;
 
         let mut tabs: Vec<(String, String, Option<String>, CategoryFilter)> =
             SystemCategory::ORDERED
@@ -882,28 +892,67 @@ impl MainPanelView {
             }
         }
 
+        let active_idx = tabs
+            .iter()
+            .position(|(_, _, _, f)| *f == active_cat)
+            .unwrap_or(0);
+        let tab_count = tabs.len();
+        let measured_active = {
+            let rects = self.tab_rects.borrow();
+            if rects.len() == tab_count {
+                rects.get(active_idx).copied()
+            } else {
+                None
+            }
+        };
+
         let ws_ent = self.workspace.clone();
         let tab_pill_img = self.pill_cache.as_ref().and_then(|c| c.tab_pill.clone());
-        div()
-            .id("category-strip")
-            .flex_shrink_0()
+        let has_slider = measured_active.is_some();
+        let spring_cfg = if is_solid {
+            SPRING_SOLID_SNAP
+        } else {
+            SPRING_SLIDE_CAPSULE
+        };
+
+        let tab_rects_store = self.tab_rects.clone();
+        let tabs_row = div()
+            .relative()
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .px(px(12.0))
-            .pt(px(2.0))
-            .pb(px(7.0))
-            .overflow_x_scroll()
+            .gap(px(2.0))
+            .on_children_prepainted(move |bounds, window, _cx| {
+                if bounds.is_empty() {
+                    return;
+                }
+                let origin_x = bounds[0].origin.x.as_f32();
+                let next: Vec<(f32, f32)> = bounds
+                    .iter()
+                    .map(|b| (b.origin.x.as_f32() - origin_x, b.size.width.as_f32()))
+                    .collect();
+                let changed = {
+                    let prev = tab_rects_store.borrow();
+                    prev.len() != next.len()
+                        || prev
+                            .iter()
+                            .zip(next.iter())
+                            .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5)
+                };
+                if changed {
+                    *tab_rects_store.borrow_mut() = next;
+                    window.refresh();
+                }
+            })
             .children(tabs.into_iter().map(move |(id, label, color_hex, filter)| {
                 let is_active = filter == active_cat;
                 let ws_click = ws_ent.clone();
                 let dot_color = color_hex.map(|hex| theme.parse_hex_or_accent(&hex));
-                let active_glass = if is_active {
+                let fallback_glass = if is_active && !has_slider {
                     tab_pill_img.clone()
                 } else {
                     None
                 };
-                let has_active_glass = active_glass.is_some();
+                let has_fallback_glass = fallback_glass.is_some();
                 div()
                     .id(gpui::SharedString::from(format!("cat-{id}")))
                     .relative()
@@ -912,11 +961,15 @@ impl MainPanelView {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .px(px(11.0))
-                    .py(px(5.0))
+                    .px(px(10.5))
+                    .py(px(4.5))
                     .rounded_full()
-                    .bg(if is_active && !has_active_glass {
-                        theme.row_selected_bg
+                    .bg(if is_active && !has_slider && !has_fallback_glass {
+                        if is_solid {
+                            theme.solid_card_bg
+                        } else {
+                            theme.row_selected_bg
+                        }
                     } else {
                         gpui::transparent_black()
                     })
@@ -941,14 +994,86 @@ impl MainPanelView {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         ws_click.update(cx, |ws, cx| ws.select_category(filter.clone(), cx));
                     })
-                    .when_some(active_glass, |el, g_img| {
+                    .when_some(fallback_glass, |el, g_img| {
                         el.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
                     })
                     .when_some(dot_color, |el, c| {
                         el.child(div().relative().size(px(6.0)).rounded_full().bg(c))
                     })
                     .child(div().relative().child(label))
-            }))
+            }));
+
+        let slider_glass_img = self.pill_cache.as_ref().and_then(|c| c.tab_pill.clone());
+        let track = div()
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .p(px(3.0))
+            .rounded_full()
+            .bg(theme.input_bg)
+            .when(is_solid, |el| el.border_1().border_color(theme.divider))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .when_some(measured_active, |el, (target_x, target_w)| {
+                        let has_glass = slider_glass_img.is_some();
+                        let inner_pill = div()
+                            .relative()
+                            .size_full()
+                            .rounded_full()
+                            .bg(if has_glass {
+                                gpui::transparent_black()
+                            } else if is_solid {
+                                theme.solid_card_bg
+                            } else {
+                                theme.row_selected_bg
+                            })
+                            .when(!has_glass, |p| p.shadow(theme.control_lift_shadow()))
+                            .when_some(slider_glass_img, |p, g_img| {
+                                p.child(glass_bleed_layer(g_img, PILL_SHADOW_PAD))
+                            });
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .child(div().h_full().with_spring(
+                                    "cat-slider-w",
+                                    SpringAnimation::new(spring_cfg).to(target_w.max(24.0)),
+                                    |el, w| el.w(px(w.max(20.0))),
+                                ))
+                                .child(div().absolute().inset_0().child(inner_pill))
+                                .with_spring(
+                                    "cat-slider-x",
+                                    SpringAnimation::new(spring_cfg).to(target_x),
+                                    move |el, x| {
+                                        // Subtle Apple Liquid Glass lensing elongation while gliding
+                                        let stretch = if is_solid {
+                                            0.0
+                                        } else {
+                                            ((x - target_x).abs() * 0.14).min(7.0)
+                                        };
+                                        el.left(px((x - stretch * 0.5).max(0.0))).pr(px(stretch))
+                                    },
+                                ),
+                        )
+                    })
+                    .child(tabs_row),
+            );
+
+        div()
+            .id("category-strip")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .px(px(12.0))
+            .pt(px(2.0))
+            .pb(px(7.0))
+            .overflow_x_scroll()
+            .child(track)
             .into_any_element()
     }
 
@@ -1944,6 +2069,7 @@ impl Render for MainPanelView {
             toggle_hotkey,
             toast,
             show_embedded_preview,
+            embedded_preview_w,
             hide_preview,
             selected,
             translation_state,
@@ -1954,6 +2080,9 @@ impl Render for MainPanelView {
             let show_emb = ws.settings.preview_mode == PreviewDisplayMode::Embedded
                 || (ws.settings.preview_mode == PreviewDisplayMode::FloatingBubble
                     && ws.preview_side == PlacementSide::Embedded);
+            let panel_w = ws.panel_bounds.size.width.max(480.0);
+            let pref_prev_w = ws.settings.preview_width.clamp(260.0, 380.0);
+            let emb_w = (panel_w * 0.44).clamp(236.0, pref_prev_w);
             let dark = if ws.panel_backdrop.is_some() {
                 ws.resolved_dark
             } else {
@@ -1971,6 +2100,7 @@ impl Render for MainPanelView {
                     .unwrap_or_else(|| "Ctrl+`".into()),
                 ws.toast.clone(),
                 show_emb,
+                emb_w,
                 ws.settings.privacy.hide_preview_content,
                 ws.selected_entry().cloned(),
                 ws.translation.state().clone(),
@@ -1984,6 +2114,7 @@ impl Render for MainPanelView {
             ThemeTokens::light()
         };
         self.ensure_pill_cache(&glass_settings, resolved_dark);
+        let is_solid = glass_settings.engine == GlassEngine::Solid;
         let has_optical_backing =
             panel_glass_image.is_some() || snipark_platform::has_native_liquid_glass();
         let surface_bg = theme.floating_surface_bg(glass_settings.engine, has_optical_backing);
@@ -1994,7 +2125,7 @@ impl Render for MainPanelView {
         let ws_undo = self.workspace.clone();
         let overlay = self.render_overlay(&glass_settings, theme, locale, cx);
 
-        // Borderless Liquid Glass floating panel (zero white borders, soft optical drop shadow)
+        // Borderless Liquid Glass floating panel (reverts to crisp Solid frame when Solid selected)
         let card = div()
             .id("snipark-main-panel")
             .track_focus(&self.focus_handle)
@@ -2004,6 +2135,11 @@ impl Render for MainPanelView {
             .flex_col()
             .rounded(px(RADIUS_PANEL))
             .bg(surface_bg)
+            .when(is_solid, |el| {
+                el.border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.popover_shadow())
+            })
             .text_color(theme.text_primary)
             .overflow_hidden()
             .on_action(cx.listener(Self::on_dismiss_action))
@@ -2136,28 +2272,52 @@ impl Render for MainPanelView {
             })
             .child(self.render_command_top_bar(theme, locale, window, cx))
             .child(self.render_category_bar(theme, locale, cx))
-            .child(self.render_list(theme, locale, cx))
-            .when(show_embedded_preview, |el| {
-                el.child(
-                    div()
-                        .h(px(154.0))
-                        .border_t_1()
-                        .border_color(theme.divider)
-                        .bg(theme.input_bg)
-                        .flex()
-                        .flex_col()
-                        .child(render_preview_body(
-                            self.workspace.clone(),
-                            theme,
-                            locale,
-                            hide_preview,
-                            selected,
-                            translation_state,
-                            force_load_id,
-                            data_dir,
-                        )),
-                )
-            })
+            // Horizontal body split: left clipboard history list + right embedded preview (full height!)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(self.render_list(theme, locale, cx)),
+                    )
+                    .when(show_embedded_preview, |el| {
+                        el.child(div().w(px(1.0)).h_full().bg(theme.divider)).child(
+                            div()
+                                .w(px(embedded_preview_w))
+                                .flex_shrink_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .bg(if is_solid {
+                                    theme.solid_card_bg
+                                } else {
+                                    theme.input_bg
+                                })
+                                .child(render_preview_body(
+                                    self.workspace.clone(),
+                                    theme,
+                                    locale,
+                                    hide_preview,
+                                    selected,
+                                    translation_state,
+                                    force_load_id,
+                                    data_dir,
+                                )),
+                        )
+                    }),
+            )
             .when_some(toast, |el, notice| {
                 el.child(
                     div()
@@ -2233,35 +2393,56 @@ impl Render for MainPanelView {
             })
             .child(self.render_footer(theme, locale, cx))
             .when_some(overlay, |el, ov| {
-                el.child(div().absolute().inset_0().child(ov).with_animation(
-                    "overlay-enter",
-                    Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(delta),
-                ))
+                el.child(div().absolute().inset_0().child(ov))
             });
 
-        div()
+        // Wrap Liquid Glass optical texture + panel card together so our Q弹 underdamped spring
+        // stretches, overshoots outward into `GLASS_SHADOW_PAD`, and jiggles like liquid glass!
+        let glass_shell = div()
             .relative()
             .size_full()
             .when_some(panel_glass_image, |el, img_arc| {
                 el.child(
                     div()
                         .absolute()
-                        .inset_0()
+                        .top(px(-GLASS_SHADOW_PAD))
+                        .bottom(px(-GLASS_SHADOW_PAD))
+                        .left(px(-GLASS_SHADOW_PAD))
+                        .right(px(-GLASS_SHADOW_PAD))
                         .child(img(img_arc).size_full().object_fit(ObjectFit::Fill)),
                 )
             })
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .p(px(GLASS_SHADOW_PAD))
-                    .child(card),
-            )
+            .child(card);
+
+        let spring_cfg = if is_solid {
+            SPRING_SOLID_SNAP
+        } else {
+            SPRING_PANEL_ENTER
+        };
+        let (dur, easing) = sampled_easing(spring_cfg, 0.002);
+        let stretch_x = if is_solid { 10.0 } else { 18.0 };
+        let stretch_y = if is_solid { 12.0 } else { 26.0 };
+        let lift_amp = if is_solid { 6.0 } else { 11.0 };
+        let min_pad = (GLASS_SHADOW_PAD * 0.22).max(0.0);
+
+        div()
+            .relative()
+            .size_full()
+            .child(glass_shell)
             .with_animation(
                 "panel-enter",
-                Animation::new(Duration::from_millis(145)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.25 + 0.75 * delta).mt(px((1.0 - delta) * 6.0)),
+                Animation::new(dur).with_easing(easing),
+                move |el, delta| {
+                    let remain = 1.0 - delta;
+                    let pad_x = (GLASS_SHADOW_PAD + remain * stretch_x).max(min_pad);
+                    let pad_y = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
+                    let lift = remain * lift_amp;
+                    el.opacity((delta * 1.45).clamp(0.0, 1.0))
+                        .pl(px(pad_x))
+                        .pr(px(pad_x))
+                        .pt(px((pad_y + lift).max(min_pad)))
+                        .pb(px((pad_y - lift * 0.5).max(min_pad)))
+                },
             )
     }
 }
@@ -2282,6 +2463,13 @@ fn glass_popover_surface(
     inner_card: gpui::Div,
 ) -> AnyElement {
     let has_glass = glass_img.is_some();
+    let spring_cfg = if has_glass {
+        SPRING_POPOVER_ENTER
+    } else {
+        SPRING_SOLID_SNAP
+    };
+    let (dur, easing) = sampled_easing(spring_cfg, 0.002);
+
     div()
         .relative()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2298,7 +2486,24 @@ fn glass_popover_surface(
                 } else {
                     theme.solid_panel_bg
                 })
-                .when(!has_glass, |el| el.shadow(theme.popover_shadow())),
+                .when(!has_glass, |el| {
+                    el.border_1()
+                        .border_color(theme.border)
+                        .shadow(theme.popover_shadow())
+                }),
+        )
+        .with_animation(
+            "popover-spring-enter",
+            Animation::new(dur).with_easing(easing),
+            move |el, delta| {
+                let remain = 1.0 - delta;
+                // Bouncy Q弹 drop-in from trigger button with gentle overshoot!
+                let drop_y = -remain * if has_glass { 12.0 } else { 7.0 };
+                let squeeze_x = (remain * if has_glass { 6.0 } else { 3.0 }).max(-2.5);
+                el.opacity((delta * 1.6).clamp(0.0, 1.0))
+                    .mt(px(drop_y))
+                    .px(px(squeeze_x.max(0.0)))
+            },
         )
         .into_any_element()
 }
