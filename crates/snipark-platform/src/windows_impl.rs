@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -596,6 +596,8 @@ pub fn capture_monitor_backdrop_rgba(work_area: Rect, scale_factor: f32) -> Opti
     )
 }
 
+static CAPTURE_GATE: Mutex<()> = Mutex::new(());
+
 pub fn capture_window_backdrop_downsampled(
     window_token: usize,
     max_dim: u32,
@@ -603,6 +605,7 @@ pub fn capture_window_backdrop_downsampled(
     if window_token == 0 {
         return None;
     }
+    let _gate = CAPTURE_GATE.lock().ok()?;
     let hwnd = HWND(window_token as *mut core::ffi::c_void);
     let mut rc = RECT::default();
     // SAFETY: Validates live non-minimized visible HWND before reading its virtual-screen bounds.
@@ -626,6 +629,90 @@ pub fn capture_window_backdrop_downsampled(
         phys_w.clamp(1, 7680),
         phys_h.clamp(1, 4320),
         max_dim.clamp(32, 640) as f32,
+        1.0,
+    )
+}
+
+pub fn capture_own_window_region_rgba(
+    raw: RawWindowHandle,
+    shadow_pad_logical: f32,
+    scale_factor: f32,
+    capture_excluded: bool,
+) -> Option<BackdropRgba> {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let pad_px = (shadow_pad_logical.max(0.0) * scale).round() as i32;
+
+    let _gate = CAPTURE_GATE.lock().ok()?;
+    let mut rc = RECT::default();
+    // SAFETY: Validates live non-minimized visible HWND owned by this process before reading bounds.
+    let valid = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rc).is_ok()
+    };
+    if !valid {
+        return None;
+    }
+    let inner_x = rc.left + pad_px;
+    let inner_y = rc.top + pad_px;
+    let inner_w = (rc.right - rc.left) - pad_px * 2;
+    let inner_h = (rc.bottom - rc.top) - pad_px * 2;
+    if inner_w < 16 || inner_h < 16 {
+        return None;
+    }
+
+    struct RestoreAffinityGuard {
+        hwnd: HWND,
+        restore: bool,
+    }
+    impl Drop for RestoreAffinityGuard {
+        fn drop(&mut self) {
+            if self.restore {
+                // SAFETY: Restores display affinity on the valid same-process top-level HWND.
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
+        }
+    }
+
+    let _restore = if capture_excluded {
+        // SAFETY: Briefly switches same-process HWND to WDA_NONE for a single compositor frame
+        // so BitBlt captures Snipark's actual rendered UI pixels (not the desktop behind it).
+        // The window stays 100% visible on the physical monitor, and RestoreAffinityGuard
+        // unconditionally re-applies WDA_EXCLUDEFROMCAPTURE on return.
+        let cleared = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE).is_ok() };
+        if cleared {
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
+        RestoreAffinityGuard {
+            hwnd,
+            restore: cleared,
+        }
+    } else {
+        RestoreAffinityGuard {
+            hwnd,
+            restore: false,
+        }
+    };
+
+    capture_physical_rect_downsampled_rgba(
+        inner_x,
+        inner_y,
+        inner_w.clamp(16, 2560),
+        inner_h.clamp(16, 2560),
+        960.0,
         1.0,
     )
 }

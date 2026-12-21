@@ -16,14 +16,16 @@ use snipark_domain::{
     Point, PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
-use snipark_platform::capture_window_backdrop_downsampled;
+use snipark_platform::{
+    BackdropRgba, capture_own_window_region_rgba, capture_window_backdrop_downsampled,
+};
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, ProxyRowSpec, RealtimeGlassProfile,
+    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile,
     SPRING_GLASS_PRESS, SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE,
     SPRING_SOLID_SNAP, backdrop_fingerprint, measure_average_luminance,
-    synthesize_live_window_glass, synthesize_panel_proxy_surface, synthesize_popover_glass_image,
+    synthesize_live_window_glass, synthesize_popover_glass_image,
     synthesize_segmented_lens_droplet,
 };
 use crate::preview_view::{
@@ -43,7 +45,6 @@ const CAT_TRACK_HEIGHT: f32 = 34.0;
 const CAT_TRACK_PAD: f32 = 3.0;
 const CAT_PILL_HEIGHT: f32 = 28.0;
 const CAT_LENS_HEIGHT: f32 = 36.0;
-const CAT_LENS_MAG: f32 = 1.14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveOverlay {
@@ -70,7 +71,7 @@ struct CategoryTrackLayout {
 }
 
 struct CategoryLensCache {
-    key: (i32, GlassSettings, bool),
+    key: (i32, Option<[u8; 3]>, GlassSettings, bool),
     image: Option<Arc<RenderImage>>,
 }
 
@@ -89,7 +90,7 @@ struct ActiveCategoryDrag {
 }
 
 struct OverlayGlassCache {
-    key: (OverlayKindTag, u32, usize, usize, GlassSettings, bool),
+    key: (OverlayKindTag, u32, u64, GlassSettings, bool),
     image: Option<Arc<RenderImage>>,
 }
 
@@ -102,9 +103,14 @@ pub struct MainPanelView {
     edit_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     overlay: ActiveOverlay,
+    /// Actual composited pixels of this MainPanel window captured directly before opening an
+    /// overlay so dropdowns and menus blur/refract the real UI rows underneath (never desktop
+    /// pixels behind the panel and never a synthetic proxy).
+    live_panel_surface: Option<BackdropRgba>,
+    live_surface_gen: u64,
     overlay_glass_cache: Option<OverlayGlassCache>,
     /// Measured window-local origin & `(left_offset, width)` for each category tab so the resting
-    /// capsule and dual-layer optical drag lens align pixel-accurately over variable-width tabs.
+    /// capsule and lifted Liquid Glass drag pill align pixel-accurately over variable-width tabs.
     cat_layout: Rc<RefCell<CategoryTrackLayout>>,
     cat_drag: Option<ActiveCategoryDrag>,
     pressed_btn: Option<&'static str>,
@@ -252,7 +258,7 @@ impl MainPanelView {
             };
             if moved_far {
                 if !matches!(this.overlay, ActiveOverlay::None) {
-                    this.set_overlay(ActiveOverlay::None, cx);
+                    this.set_overlay(ActiveOverlay::None, None, cx);
                 }
                 if this.cat_drag.take().is_some() {
                     cx.notify();
@@ -498,6 +504,8 @@ impl MainPanelView {
             edit_input,
             list_scroll: UniformListScrollHandle::new(),
             overlay: ActiveOverlay::None,
+            live_panel_surface: None,
+            live_surface_gen: 0,
             overlay_glass_cache: None,
             cat_layout: Rc::new(RefCell::new(CategoryTrackLayout::default())),
             cat_drag: None,
@@ -507,14 +515,44 @@ impl MainPanelView {
         }
     }
 
-    fn set_overlay(&mut self, next: ActiveOverlay, cx: &mut Context<Self>) {
+    fn set_overlay(
+        &mut self,
+        next: ActiveOverlay,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(next, ActiveOverlay::None) {
             self.overlay = ActiveOverlay::None;
+            self.live_panel_surface = None;
             self.overlay_glass_cache = None;
             cx.notify();
             return;
         }
         self.cat_drag = None;
+        if matches!(self.overlay, ActiveOverlay::None)
+            && let Some(win) = window
+        {
+            let (is_glass, capture_excluded) = {
+                let ws = self.workspace.read(cx);
+                (
+                    ws.settings.glass.engine != GlassEngine::Solid,
+                    ws.panel_capture_excluded,
+                )
+            };
+            self.live_panel_surface = if is_glass
+                && let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(win)
+            {
+                capture_own_window_region_rgba(
+                    raw.as_raw(),
+                    GLASS_SHADOW_PAD,
+                    win.scale_factor(),
+                    capture_excluded,
+                )
+            } else {
+                None
+            };
+            self.live_surface_gen = self.live_surface_gen.wrapping_add(1);
+        }
         self.overlay = next;
         self.overlay_glass_cache = None;
         cx.notify();
@@ -613,19 +651,10 @@ impl MainPanelView {
             self.overlay_glass_cache = None;
             return None;
         }
-        let top_idx = self
-            .list_scroll
-            .0
-            .borrow()
-            .base_handle
-            .logical_scroll_top()
-            .0;
-        let ws = self.workspace.read(cx);
         let key = (
             tag,
             overlay_h.round().max(1.0) as u32,
-            top_idx,
-            ws.selected_index,
+            self.live_surface_gen,
             *glass,
             is_dark,
         );
@@ -634,49 +663,11 @@ impl MainPanelView {
         {
             return cache.image.clone();
         }
-        let theme = if is_dark {
-            ThemeTokens::dark()
-        } else {
-            ThemeTokens::light()
-        };
-        let panel_w = ws.panel_bounds.size.width.max(320.0);
-        let panel_h = ws.panel_bounds.size.height.max(320.0);
-        let rows: Vec<ProxyRowSpec> = ws
-            .entries
-            .iter()
-            .enumerate()
-            .skip(top_idx)
-            .take(12)
-            .map(|(ix, entry)| {
-                let app_key = entry
-                    .matched_occurrence(&ws.source_filter)
-                    .and_then(|o| o.app.as_ref().map(|a| a.app_key.as_str()))
-                    .unwrap_or("unknown");
-                let (tile_hsla, _) = theme.app_tile_style(app_key, entry.kind);
-                let title_ratio = (entry.summary.chars().count() as f32 / 42.0).clamp(0.24, 0.88);
-                let meta_ratio = (0.20 + (ix % 4) as f32 * 0.08).clamp(0.20, 0.50);
-                ProxyRowSpec {
-                    tile_rgb: hsla_to_rgb_u8(tile_hsla),
-                    selected: ix == ws.selected_index,
-                    title_ratio,
-                    meta_ratio,
-                    is_code: entry.kind == ContentKind::Code,
-                }
-            })
-            .collect();
-        let proxy = synthesize_panel_proxy_surface(
-            panel_w,
-            panel_h,
-            100.0,
-            DEFAULT_ROW_HEIGHT,
-            &rows,
-            is_dark,
-            hsla_to_rgb_u8(theme.accent),
-        );
+        let ws = self.workspace.read(cx);
         let image = synthesize_popover_glass_image(
-            Some(&proxy),
-            panel_w,
-            panel_h,
+            self.live_panel_surface.as_ref(),
+            ws.panel_bounds.size.width,
+            ws.panel_bounds.size.height,
             overlay_x,
             overlay_y,
             overlay_w,
@@ -716,7 +707,7 @@ impl MainPanelView {
             return;
         }
         if !matches!(self.overlay, ActiveOverlay::None) {
-            self.set_overlay(ActiveOverlay::None, cx);
+            self.set_overlay(ActiveOverlay::None, None, cx);
             window.focus(&self.focus_handle, cx);
             return;
         }
@@ -778,7 +769,7 @@ impl MainPanelView {
                         cx.notify();
                     });
                 }
-                self.set_overlay(ActiveOverlay::None, cx);
+                self.set_overlay(ActiveOverlay::None, None, cx);
                 window.focus(&self.focus_handle, cx);
                 cx.stop_propagation();
                 return;
@@ -872,7 +863,7 @@ impl MainPanelView {
             }
             "g" if primary => {
                 if let Some(id) = self.workspace.read(cx).selected_entry_id.clone() {
-                    self.set_overlay(ActiveOverlay::CategoryAssign(id), cx);
+                    self.set_overlay(ActiveOverlay::CategoryAssign(id), Some(window), cx);
                 }
                 cx.stop_propagation();
             }
@@ -893,7 +884,7 @@ impl MainPanelView {
                     let initial = text.to_string();
                     self.edit_input
                         .update(cx, |inp, cx| inp.set_text(initial, cx));
-                    self.set_overlay(ActiveOverlay::EditEntry(entry.id), cx);
+                    self.set_overlay(ActiveOverlay::EditEntry(entry.id), Some(window), cx);
                     let fh = self.edit_input.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
                 }
@@ -1100,7 +1091,7 @@ impl MainPanelView {
                     .justify_center()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.pressed_btn = Some("source-filter-btn");
                             let next = if matches!(this.overlay, ActiveOverlay::SourceDropdown) {
@@ -1108,7 +1099,7 @@ impl MainPanelView {
                             } else {
                                 ActiveOverlay::SourceDropdown
                             };
-                            this.set_overlay(next, cx);
+                            this.set_overlay(next, Some(window), cx);
                         }),
                     )
                     .child(
@@ -1357,22 +1348,22 @@ impl MainPanelView {
             .map(|d| d.hover_idx)
             .unwrap_or(active_idx);
 
-        let tab_metas: Vec<(String, Option<gpui::Hsla>)> = tabs
-            .iter()
-            .map(|(_, label, color_hex, _)| {
-                let dot = color_hex
-                    .as_deref()
-                    .map(|hex| theme.parse_hex_or_accent(hex));
-                (label.clone(), dot)
-            })
-            .collect();
+        let hovered_accent = tabs
+            .get(highlighted_idx)
+            .and_then(|(_, _, color_hex, _)| color_hex.as_deref())
+            .map(|hex| hsla_to_rgb_u8(theme.parse_hex_or_accent(hex)));
 
-        // Synthesize zero-BitBlt Fresnel meniscus lens shell when dragging in Glass mode
+        // Synthesize translucent Liquid Glass capsule placed BEHIND 1.0x tab labels when dragging
         let lens_overlay: Option<(Arc<RenderImage>, f32, f32)> =
             if !is_solid && let Some(drag) = self.cat_drag.as_mut() {
-                let lens_w = (drag.pill_w + 12.0).max(38.0);
+                let lens_w = (drag.pill_w + 10.0).max(38.0);
                 let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
-                let cache_key = ((lens_w * 2.0).round() as i32, glass_settings, theme.is_dark);
+                let cache_key = (
+                    (lens_w * 2.0).round() as i32,
+                    hovered_accent,
+                    glass_settings,
+                    theme.is_dark,
+                );
                 let cached_img = if let Some(ref cache) = drag.cached_lens
                     && cache.key == cache_key
                 {
@@ -1382,6 +1373,7 @@ impl MainPanelView {
                         lens_w,
                         CAT_LENS_HEIGHT,
                         theme.is_dark,
+                        hovered_accent,
                         &glass_settings,
                     );
                     drag.cached_lens = Some(CategoryLensCache {
@@ -1439,11 +1431,6 @@ impl MainPanelView {
             theme.divider
         } else {
             theme.glass_btn_rim
-        };
-        let lens_bed_bg = if theme.is_dark {
-            gpui::rgba(0x1D2535F0)
-        } else {
-            gpui::rgba(0xF1F5FCF2)
         };
 
         let mut tab_elements = Vec::with_capacity(tab_count);
@@ -1645,66 +1632,8 @@ impl MainPanelView {
                                 ),
                         )
                     })
-                    .child(tabs_row)
-                    // Dual-layer 1.14x optical magnifier + Fresnel glass meniscus shell ON TOP of labels!
+                    // Lifted Liquid Glass capsule rendered BEHIND the single 1.0x tab row (no zoom/clip!)
                     .when_some(lens_overlay, |el, (lens_img, cx_pos, lens_w)| {
-                        let magnified_tabs: Vec<AnyElement> = measured_rects
-                            .as_ref()
-                            .map(|rects| {
-                                rects
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(idx, &(rx, rw))| {
-                                        let (lbl, dot) = tab_metas.get(idx)?;
-                                        let item_cx = rx + rw * 0.5;
-                                        let mag_cx =
-                                            lens_w * 0.5 + (item_cx - cx_pos) * CAT_LENS_MAG;
-                                        let mag_w = rw * CAT_LENS_MAG;
-                                        if mag_cx + mag_w * 0.5 < -2.0
-                                            || mag_cx - mag_w * 0.5 > lens_w + 2.0
-                                        {
-                                            return None;
-                                        }
-                                        let is_hi = idx == highlighted_idx;
-                                        Some(
-                                            div()
-                                                .absolute()
-                                                .left(px(mag_cx - mag_w * 0.5))
-                                                .top(px(0.0))
-                                                .w(px(mag_w))
-                                                .h_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(5.0 * CAT_LENS_MAG))
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.0 * CAT_LENS_MAG))
-                                                .font_weight(if is_hi {
-                                                    gpui::FontWeight::BOLD
-                                                } else {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                })
-                                                .text_color(if is_hi {
-                                                    theme.text_primary
-                                                } else {
-                                                    theme.text_tertiary
-                                                })
-                                                .when_some(*dot, |d, c| {
-                                                    d.child(
-                                                        div()
-                                                            .size(px(6.0 * CAT_LENS_MAG))
-                                                            .rounded_full()
-                                                            .bg(c),
-                                                    )
-                                                })
-                                                .child(lbl.clone())
-                                                .into_any_element(),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
                         let left_px = cx_pos - lens_w * 0.5;
                         let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
                         el.child(
@@ -1714,15 +1643,6 @@ impl MainPanelView {
                                 .top(px(top_px))
                                 .w(px(lens_w))
                                 .h(px(CAT_LENS_HEIGHT))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .overflow_hidden()
-                                        .bg(lens_bed_bg)
-                                        .children(magnified_tabs),
-                                )
                                 .child(
                                     div()
                                         .absolute()
@@ -1738,17 +1658,18 @@ impl MainPanelView {
                                     "cat-lens-pop",
                                     SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
                                     move |el, p| {
-                                        let swell_x = (1.0 - p) * -5.0;
-                                        let swell_y = (1.0 - p) * -4.0;
+                                        let swell_x = (1.0 - p) * -4.0;
+                                        let swell_y = (1.0 - p) * -3.0;
                                         el.left(px(left_px - swell_x))
                                             .top(px(top_px - swell_y))
                                             .w(px((lens_w + swell_x * 2.0).max(20.0)))
                                             .h(px((CAT_LENS_HEIGHT + swell_y * 2.0).max(20.0)))
-                                            .opacity((p * 1.8).clamp(0.0, 1.0))
+                                            .opacity((p * 1.9).clamp(0.0, 1.0))
                                     },
                                 ),
                         )
-                    }),
+                    })
+                    .child(tabs_row),
             );
 
         div()
@@ -1955,6 +1876,7 @@ impl MainPanelView {
         let overlay = self.overlay.clone();
         match overlay {
             ActiveOverlay::None => {
+                self.live_panel_surface = None;
                 self.overlay_glass_cache = None;
                 None
             }
@@ -2021,7 +1943,7 @@ impl MainPanelView {
                                         ws.set_source_filter(SourceFilter::All, cx);
                                     });
                                     v.update(cx, |this, cx| {
-                                        this.set_overlay(ActiveOverlay::None, cx);
+                                        this.set_overlay(ActiveOverlay::None, None, cx);
                                     });
                                 }
                             })
@@ -2053,7 +1975,7 @@ impl MainPanelView {
                                         ws.set_source_filter(SourceFilter::Unknown, cx);
                                     });
                                     v.update(cx, |this, cx| {
-                                        this.set_overlay(ActiveOverlay::None, cx);
+                                        this.set_overlay(ActiveOverlay::None, None, cx);
                                     });
                                 }
                             })
@@ -2104,7 +2026,7 @@ impl MainPanelView {
                                             );
                                         });
                                         v.update(cx, |this, cx| {
-                                            this.set_overlay(ActiveOverlay::None, cx);
+                                            this.set_overlay(ActiveOverlay::None, None, cx);
                                         });
                                     })
                                     .child(div().truncate().child(facet.display_name))
@@ -2133,7 +2055,7 @@ impl MainPanelView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_overlay(ActiveOverlay::None, cx);
+                                this.set_overlay(ActiveOverlay::None, None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
                         )
@@ -2220,7 +2142,7 @@ impl MainPanelView {
                                     this.overlay,
                                     ActiveOverlay::CategoryAssign(_) | ActiveOverlay::EditEntry(_)
                                 ) {
-                                    this.set_overlay(ActiveOverlay::None, cx);
+                                    this.set_overlay(ActiveOverlay::None, None, cx);
                                 }
                             }),
                         )
@@ -2295,7 +2217,11 @@ impl MainPanelView {
                         ),
                         false,
                         Box::new(move |this, _, cx| {
-                            this.set_overlay(ActiveOverlay::CategoryAssign(entry_id.clone()), cx);
+                            this.set_overlay(
+                                ActiveOverlay::CategoryAssign(entry_id.clone()),
+                                None,
+                                cx,
+                            );
                         }),
                     ))
                     .child(menu_item(
@@ -2423,7 +2349,7 @@ impl MainPanelView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_overlay(ActiveOverlay::None, cx);
+                                this.set_overlay(ActiveOverlay::None, None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
                         )
@@ -2600,7 +2526,7 @@ impl MainPanelView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
-                                    this.set_overlay(ActiveOverlay::None, cx);
+                                    this.set_overlay(ActiveOverlay::None, None, cx);
                                     window.focus(&this.focus_handle, cx);
                                 }),
                             )
@@ -2621,7 +2547,7 @@ impl MainPanelView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_overlay(ActiveOverlay::None, cx);
+                                this.set_overlay(ActiveOverlay::None, None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
                         )
@@ -2677,7 +2603,7 @@ impl MainPanelView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.set_overlay(ActiveOverlay::None, cx);
+                                            this.set_overlay(ActiveOverlay::None, None, cx);
                                             window.focus(&this.focus_handle, cx);
                                         }),
                                     )
@@ -2706,7 +2632,7 @@ impl MainPanelView {
                                                     cx.notify();
                                                 });
                                             }
-                                            this.set_overlay(ActiveOverlay::None, cx);
+                                            this.set_overlay(ActiveOverlay::None, None, cx);
                                             window.focus(&this.focus_handle, cx);
                                         }),
                                     )
@@ -2728,7 +2654,7 @@ impl MainPanelView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.set_overlay(ActiveOverlay::None, cx);
+                                this.set_overlay(ActiveOverlay::None, None, cx);
                                 window.focus(&this.focus_handle, cx);
                             }),
                         )
@@ -3430,11 +3356,11 @@ fn render_entry_row(
                 }
             });
         })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             ws_rclick.update(cx, |ws, cx| ws.select_index(ix, cx));
             let eid = entry_id_ctx.clone();
             panel_view.update(cx, |this, cx| {
-                this.set_overlay(ActiveOverlay::ContextMenu(eid), cx);
+                this.set_overlay(ActiveOverlay::ContextMenu(eid), Some(window), cx);
             });
         })
         // Crisp 3px left accent rail when selected for instant keyboard focus tracking

@@ -159,6 +159,37 @@ pub fn capture_window_backdrop_downsampled(
     }
 }
 
+/// Captures the **actual rendered pixels of Snipark's own window** inset by `shadow_pad_logical`
+/// (in logical DIPs) so in-panel popovers (Source dropdown, Context menu, Category assign, Edit
+/// modal) blur and refract the real UI rows directly beneath them — never the desktop behind the
+/// window and never a fake proxy surface.
+///
+/// On Windows when `capture_excluded` is `true` (`WDA_EXCLUDEFROMCAPTURE`), briefly restores
+/// `WDA_NONE` for a single compositor frame (`DwmFlush`, guarded by a process-wide mutex + `Drop`
+/// guard so the background 20 FPS penetration loop never races and exclusion is always restored).
+/// Returns `None` on macOS/Linux (which keep a translucent frosted popover fallback).
+pub fn capture_own_window_region_rgba(
+    raw: RawWindowHandle,
+    shadow_pad_logical: f32,
+    scale_factor: f32,
+    capture_excluded: bool,
+) -> Option<BackdropRgba> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::capture_own_window_region_rgba(
+            raw,
+            shadow_pad_logical,
+            scale_factor,
+            capture_excluded,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (raw, shadow_pad_logical, scale_factor, capture_excluded);
+        None
+    }
+}
+
 /// Configures OS-level window chrome for borderless floating overlay behavior:
 /// - macOS: `CanJoinAllSpaces | FullScreenAuxiliary`, popup level, rounded layer, native `NSGlassEffectView` on macOS 26+
 /// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `DWMNCRP_DISABLED` + optional `WDA_EXCLUDEFROMCAPTURE`

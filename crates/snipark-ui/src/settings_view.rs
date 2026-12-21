@@ -46,7 +46,6 @@ const SEG_TRACK_H: f32 = 34.0;
 const SEG_TRACK_PAD: f32 = 3.0;
 const SEG_ITEM_H: f32 = 28.0;
 const SEG_LENS_H: f32 = 36.0;
-const SEG_LENS_MAG: f32 = 1.14;
 
 // Fixed Apple Liquid Glass toggle switch metrics
 const SWITCH_GLASS_W: f32 = 52.0;
@@ -3890,11 +3889,11 @@ fn segmented_control(
     let item_count = choices.len();
     let active_idx = choices.iter().position(|c| c.active);
 
-    let active_seg_drag: Option<(usize, f32, f32, Option<Arc<RenderImage>>)> = {
+    let active_seg_drag: Option<(f32, f32, Option<Arc<RenderImage>>)> = {
         let mut ctrl = style.drag.borrow_mut();
         match ctrl.active.as_mut() {
             Some(ActiveControlDrag::Segment(seg)) if seg.control_id == control_id => {
-                let lens_w = (seg.pill_w + 12.0).max(38.0);
+                let lens_w = (seg.pill_w + 10.0).max(38.0);
                 let lens_img = if is_glass {
                     let key = ((lens_w * 2.0).round() as i32, theme.is_dark, glass);
                     if seg.lens_key != Some(key) {
@@ -3902,6 +3901,7 @@ fn segmented_control(
                             lens_w,
                             SEG_LENS_H,
                             theme.is_dark,
+                            None,
                             &glass,
                         );
                         seg.lens_key = Some(key);
@@ -3910,16 +3910,21 @@ fn segmented_control(
                 } else {
                     None
                 };
-                Some((seg.hover_idx, seg.center_x, seg.pill_w, lens_img))
+                Some((seg.center_x, seg.pill_w, lens_img))
             }
             _ => None,
         }
     };
     let is_dragging = active_seg_drag.is_some();
-    let highlighted_idx = active_seg_drag
-        .as_ref()
-        .map(|(h, _, _, _)| *h)
-        .or(active_idx);
+    let highlighted_idx = {
+        let ctrl = style.drag.borrow();
+        match ctrl.active.as_ref() {
+            Some(ActiveControlDrag::Segment(seg)) if seg.control_id == control_id => {
+                Some(seg.hover_idx)
+            }
+            _ => active_idx,
+        }
+    };
 
     let measured_row: Option<Vec<(f32, f32)>> = {
         let map = style.segment_rects.borrow();
@@ -3931,11 +3936,9 @@ fn segmented_control(
         })
     };
 
-    let choice_labels: Vec<String> = choices.iter().map(|c| c.label.clone()).collect();
-
     let measured_active = active_seg_drag
         .as_ref()
-        .map(|&(_, cx_pos, pw, _)| ((cx_pos - pw * 0.5).max(0.0), pw))
+        .map(|&(cx_pos, pw, _)| ((cx_pos - pw * 0.5).max(0.0), pw))
         .or_else(|| {
             measured_row
                 .as_ref()
@@ -3956,14 +3959,14 @@ fn segmented_control(
     let rest_pill_bg = if !is_glass {
         theme.solid_card_bg
     } else if theme.is_dark {
-        rgba(0xFFFFFF2E).into()
+        rgba(0xFFFFFF26).into()
     } else {
-        rgba(0xFFFFFFF5).into()
+        rgba(0xFFFFFFEE).into()
     };
     let rest_pill_rim = if !is_glass {
         theme.divider
     } else if theme.is_dark {
-        rgba(0xFFFFFF38).into()
+        rgba(0xFFFFFF2C).into()
     } else {
         rgba(0x0F172A12).into()
     };
@@ -3973,11 +3976,6 @@ fn segmented_control(
         rgba(0x00000057).into()
     } else {
         rgba(0x0F172A12).into()
-    };
-    let lens_bed_bg = if theme.is_dark {
-        rgba(0x1D2535F0)
-    } else {
-        rgba(0xF1F5FCF2)
     };
 
     let rects_store = style.segment_rects.clone();
@@ -4109,8 +4107,8 @@ fn segmented_control(
     } else {
         SpringPlayback::Running
     };
-    let lens_overlay = active_seg_drag.and_then(|(hover_idx, cx_pos, pw, lens)| {
-        lens.map(|lens_arc| (hover_idx, cx_pos, (pw + 12.0).max(38.0), lens_arc))
+    let lens_overlay = active_seg_drag.and_then(|(cx_pos, pw, lens)| {
+        lens.map(|lens_arc| (cx_pos, (pw + 10.0).max(38.0), lens_arc))
     });
 
     div()
@@ -4127,7 +4125,7 @@ fn segmented_control(
                 .h(px(SEG_ITEM_H))
                 .flex()
                 .items_center()
-                // Resting pearl capsule with Q弹 press-swell fade-out & elastic release rebound
+                // Resting pearl capsule with smooth Q弹 press-swell handoff & elastic release
                 .when_some(measured_active, |el, (target_x, target_w)| {
                     el.child(
                         div()
@@ -4158,9 +4156,9 @@ fn segmented_control(
                                                     if is_dragging && is_glass { 1.0 } else { 0.0 },
                                                 ),
                                                 |el, p| {
-                                                    let dx = p * 4.0;
-                                                    let dy = p * 2.5;
-                                                    let op = (1.0 - p * 1.45).clamp(0.0, 1.0);
+                                                    let dx = p * 3.0;
+                                                    let dy = p * 2.0;
+                                                    let op = (1.0 - p * 1.35).clamp(0.0, 1.0);
                                                     el.mt(px(-dy))
                                                         .mb(px(-dy))
                                                         .ml(px(-dx))
@@ -4186,57 +4184,8 @@ fn segmented_control(
                             ),
                     )
                 })
-                // Single-row text labels
-                .child(items_row)
-                // LAST child (ON TOP of text): dual-layer 1.14x optical magnifier + Fresnel glass shell!
-                .when_some(lens_overlay, |el, (hover_idx, cx_pos, lens_w, lens_arc)| {
-                    let magnified_labels: Vec<AnyElement> = measured_row
-                        .as_ref()
-                        .map(|rects| {
-                            rects
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(idx, &(rx, rw))| {
-                                    let lbl = choice_labels.get(idx)?;
-                                    let item_cx = rx + rw * 0.5;
-                                    let mag_cx = lens_w * 0.5 + (item_cx - cx_pos) * SEG_LENS_MAG;
-                                    let mag_w = rw * SEG_LENS_MAG;
-                                    if mag_cx + mag_w * 0.5 < -2.0
-                                        || mag_cx - mag_w * 0.5 > lens_w + 2.0
-                                    {
-                                        return None;
-                                    }
-                                    let is_hi = idx == hover_idx;
-                                    Some(
-                                        div()
-                                            .absolute()
-                                            .left(px(mag_cx - mag_w * 0.5))
-                                            .top(px(0.0))
-                                            .w(px(mag_w))
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.0 * SEG_LENS_MAG))
-                                            .font_weight(if is_hi {
-                                                gpui::FontWeight::BOLD
-                                            } else {
-                                                gpui::FontWeight::SEMIBOLD
-                                            })
-                                            .text_color(if is_hi {
-                                                theme.text_primary
-                                            } else {
-                                                theme.text_secondary
-                                            })
-                                            .child(lbl.clone())
-                                            .into_any_element(),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
+                // Lifted Liquid Glass capsule rendered BEHIND the single 1.0x text row (no zoom/clip!)
+                .when_some(lens_overlay, |el, (cx_pos, lens_w, lens_arc)| {
                     let left_px = cx_pos - lens_w * 0.5;
                     let top_px = (SEG_ITEM_H - SEG_LENS_H) * 0.5;
                     el.child(
@@ -4246,15 +4195,6 @@ fn segmented_control(
                             .top(px(top_px))
                             .w(px(lens_w))
                             .h(px(SEG_LENS_H))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(lens_bed_bg)
-                                    .children(magnified_labels),
-                            )
                             .child(
                                 div()
                                     .absolute()
@@ -4268,17 +4208,19 @@ fn segmented_control(
                                 gpui::SharedString::from(format!("seg-lens-pop-{control_id}")),
                                 SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
                                 move |el, p| {
-                                    let swell_x = (1.0 - p) * -5.0;
-                                    let swell_y = (1.0 - p) * -4.0;
+                                    let swell_x = (1.0 - p) * -4.0;
+                                    let swell_y = (1.0 - p) * -3.0;
                                     el.left(px(left_px - swell_x))
                                         .top(px(top_px - swell_y))
                                         .w(px((lens_w + swell_x * 2.0).max(20.0)))
                                         .h(px((SEG_LENS_H + swell_y * 2.0).max(20.0)))
-                                        .opacity((p * 1.8).clamp(0.0, 1.0))
+                                        .opacity((p * 1.9).clamp(0.0, 1.0))
                                 },
                             ),
                     )
-                }),
+                })
+                // Single-layer razor-sharp 1.0x text labels ON TOP of the glass capsule
+                .child(items_row),
         )
         .into_any_element()
 }
