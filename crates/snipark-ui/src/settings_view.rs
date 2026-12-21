@@ -25,12 +25,13 @@ use snipark_storage::ClearRange;
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    LENS_SHADOW_PAD, LiveGlassPreviewFrame, PREVIEW_BUBBLE_H, PREVIEW_BUBBLE_LEFT,
-    PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT, PREVIEW_PANEL_TOP,
-    PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W, PreviewBackdropPreset,
-    SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB, synthesize_realtime_window_glass,
-    synthesize_segmented_lens_droplet, synthesize_settings_glass_preview,
-    synthesize_slider_lens_droplet, synthesize_switch_lens_droplet,
+    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, LiveGlassPreviewFrame, PREVIEW_BUBBLE_H,
+    PREVIEW_BUBBLE_LEFT, PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT,
+    PREVIEW_PANEL_TOP, PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W,
+    PreviewBackdropPreset, RealtimeGlassProfile, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
+    SPRING_TOGGLE_THUMB, synthesize_realtime_window_glass, synthesize_segmented_lens_droplet,
+    synthesize_settings_glass_preview, synthesize_slider_lens_droplet,
+    synthesize_switch_lens_droplet,
 };
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
@@ -338,7 +339,7 @@ pub struct SettingsWindowView {
 
     // Real-time frosted+refracted Settings window backdrop synthesized from MonitorGlassBackdrop
     window_glass_img: Option<Arc<RenderImage>>,
-    last_glass_key: Option<(i32, i32, i32, i32, GlassSettings, bool)>,
+    last_glass_key: Option<(i32, i32, i32, i32, GlassSettings, bool, bool)>,
 
     // Measured control geometry + interactive Snell's-law drag controller
     segment_rects: SegmentRectStore,
@@ -464,6 +465,10 @@ impl SettingsWindowView {
             return had;
         }
         let is_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+        let is_maximized = window.is_maximized();
+        let rounded_apron = cfg!(target_os = "windows") && !is_maximized;
+        let shadow_pad = if rounded_apron { GLASS_SHADOW_PAD } else { 0.0 };
+        let radius = if rounded_apron { 18.0 } else { 0.0 };
         let wb = window.bounds();
         let win_rect = Rect::new(
             wb.origin.x.as_f32(),
@@ -478,6 +483,7 @@ impl SettingsWindowView {
             win_rect.size.height.round() as i32,
             glass,
             is_dark,
+            is_maximized,
         );
         if self.last_glass_key == Some(key) && self.window_glass_img.is_some() {
             return false;
@@ -485,7 +491,15 @@ impl SettingsWindowView {
         let next_img = {
             let ws = self.workspace.read(cx);
             ws.settings_monitor_backdrop.as_ref().and_then(|mon_bg| {
-                synthesize_realtime_window_glass(mon_bg, win_rect, 12.0, 0.0, is_dark, &glass)
+                synthesize_realtime_window_glass(
+                    mon_bg,
+                    win_rect,
+                    radius,
+                    shadow_pad,
+                    is_dark,
+                    &glass,
+                    RealtimeGlassProfile::SettingsWindow,
+                )
             })
         };
         let changed = self.window_glass_img.is_some() != next_img.is_some() || next_img.is_some();
@@ -3011,43 +3025,33 @@ impl Render for SettingsWindowView {
             window.start_window_move();
         });
 
-        div()
-            .id("snipark-settings-window")
+        let rounded_apron = cfg!(target_os = "windows") && !window.is_maximized();
+        let card_bg = if !is_glass {
+            theme.solid_panel_bg
+        } else if has_window_glass {
+            gpui::transparent_black()
+        } else {
+            theme.settings_glass_bg
+        };
+
+        let window_card = div()
             .relative()
-            .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .bg(if !is_glass {
-                theme.solid_panel_bg
-            } else if has_window_glass {
-                gpui::transparent_black()
-            } else {
-                theme.settings_glass_bg
-            })
+            .bg(card_bg)
             .text_color(theme.text_primary)
-            .on_action(cx.listener(Self::on_dismiss_action))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_move(cx.listener(Self::handle_pointer_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, window, cx| {
-                    this.finish_pointer_drag(window, cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, window, cx| {
-                    this.finish_pointer_drag(window, cx);
-                }),
-            )
-            // Real-time frosted+refracted Liquid Glass canvas (100% opaque, 60+ fps zero-lag drag)
-            .when_some(window_glass_img.filter(|_| is_glass), |el, bg_img| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(img(bg_img).size_full().object_fit(ObjectFit::Fill)),
-                )
+            .when(rounded_apron, |el| el.rounded(px(18.0)).overflow_hidden())
+            .when(rounded_apron && (!is_glass || !has_window_glass), |el| {
+                el.border_1()
+                    .border_color(if is_glass {
+                        theme.settings_glass_rim
+                    } else {
+                        theme.border
+                    })
+                    .shadow(theme.popover_shadow())
+            })
+            .when(rounded_apron && is_glass && has_window_glass, |el| {
+                el.border_1().border_color(theme.settings_glass_rim)
             })
             // macOS 26 Tahoe floating frosted sidebar (or docked Solid sidebar)
             .child(sidebar_slot)
@@ -3132,7 +3136,40 @@ impl Render for SettingsWindowView {
                                 ),
                             ),
                     ),
+            );
+
+        div()
+            .id("snipark-settings-window")
+            .relative()
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(gpui::transparent_black())
+            .when(rounded_apron, |el| el.p(px(GLASS_SHADOW_PAD)))
+            .on_action(cx.listener(Self::on_dismiss_action))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_pointer_drag(window, cx);
+                }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_pointer_drag(window, cx);
+                }),
+            )
+            // Real-time frosted+refracted Liquid Glass canvas (covers shadow apron + 18px rounded card)
+            .when_some(window_glass_img.filter(|_| is_glass), |el, bg_img| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(img(bg_img).size_full().object_fit(ObjectFit::Fill)),
+                )
+            })
+            .child(window_card)
     }
 }
 

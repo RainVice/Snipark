@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
     DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -67,11 +67,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed, MSG,
     OBJID_CARET, PostThreadMessageW, RegisterClassW, SW_MAXIMIZE, SW_NORMAL, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
     USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_THICKFRAME,
+    WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Interface, PWSTR, w};
 
@@ -928,10 +928,20 @@ pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark:
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Configures Win11 rounded corners and immersive dark mode while always setting
-    // `DWMSBT_NONE` — Windows Settings uses `WindowBackgroundAppearance::Opaque` backed by our
-    // real-time Liquid Glass optical canvas (240fps zero-lag drag, zero unblurred code bleed).
+    // SAFETY: Valid Win32 HWND provided by GPUI. Removes native non-client border/caption/shadow
+    // while keeping `WS_EX_APPWINDOW` (taskbar visibility, non-topmost) and `WS_SYSMENU |
+    // WS_MINIMIZEBOX | WS_MAXIMIZEBOX` so GPUI's transparent DirectComposition swapchain paints
+    // smooth antialiased 18px rounded corners + soft outer shadow consistently on Windows 10 & 11
+    // in both Liquid Glass and Solid modes with zero DWM Acrylic drag lag.
     unsafe {
+        let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let next_style = (cur_style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0))
+            | WS_POPUP.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next_style as usize as isize);
+
         let dark = BOOL(i32::from(is_dark));
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -939,12 +949,26 @@ pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark:
             (&raw const dark).cast(),
             std::mem::size_of_val(&dark) as u32,
         );
-        let corner_pref = DWMWCP_ROUND;
+        let ncrp = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&raw const ncrp).cast(),
+            std::mem::size_of_val(&ncrp) as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const corner_pref).cast(),
             std::mem::size_of_val(&corner_pref) as u32,
+        );
+        let border_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_color).cast(),
+            std::mem::size_of_val(&border_color) as u32,
         );
         let backdrop = DWMSBT_NONE;
         let _ = DwmSetWindowAttribute(
@@ -952,6 +976,16 @@ pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark:
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&raw const backdrop).cast(),
             std::mem::size_of_val(&backdrop) as u32,
+        );
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }

@@ -34,7 +34,7 @@ use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
 
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, MonitorGlassBackdrop, build_monitor_glass_backdrop,
+    GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, build_monitor_glass_backdrop,
     measure_average_luminance, synthesize_liquid_glass_image, synthesize_realtime_window_glass,
 };
 use crate::panel_view::MainPanelView;
@@ -192,6 +192,14 @@ impl WorkspaceModel {
         self.panel_monitor_backdrop.is_some() || self.panel_backdrop.is_some()
     }
 
+    pub fn panel_backdrop_luminance(&self) -> Option<f32> {
+        if let Some(ref monitor_bg) = self.panel_monitor_backdrop {
+            Some(monitor_bg.measure_region_luminance(self.panel_bounds))
+        } else {
+            self.panel_backdrop.as_ref().map(measure_average_luminance)
+        }
+    }
+
     pub fn bump_idle_trim_generation(&mut self) -> u64 {
         self.idle_trim_generation = self.idle_trim_generation.wrapping_add(1);
         self.idle_trim_generation
@@ -227,6 +235,7 @@ impl WorkspaceModel {
                 GLASS_SHADOW_PAD,
                 self.resolved_dark,
                 &self.settings.glass,
+                RealtimeGlassProfile::FloatingPanel,
             );
             return;
         }
@@ -263,25 +272,13 @@ impl WorkspaceModel {
     }
 
     pub fn sync_resolved_appearance(&mut self, appearance: WindowAppearance) {
-        let next_dark = match self.settings.theme {
-            snipark_domain::ThemeMode::Light => false,
-            snipark_domain::ThemeMode::Dark => true,
-            snipark_domain::ThemeMode::System => {
-                if let Some(ref bg) = self.panel_backdrop {
-                    // Adaptive backdrop luminance (Apple 26A434 style) with OS appearance tiebreaker
-                    let luma = measure_average_luminance(bg);
-                    if luma < 0.36 {
-                        true
-                    } else if luma > 0.62 {
-                        false
-                    } else {
-                        ThemeTokens::is_dark_mode(self.settings.theme, appearance)
-                    }
-                } else {
-                    ThemeTokens::is_dark_mode(self.settings.theme, appearance)
-                }
-            }
-        };
+        let os_dark = ThemeTokens::is_dark_mode(self.settings.theme, appearance);
+        let next_dark = resolve_adaptive_panel_dark(
+            self.settings.theme,
+            self.panel_backdrop_luminance(),
+            os_dark,
+            None,
+        );
         if next_dark != self.resolved_dark {
             self.resolved_dark = next_dark;
             self.rebuild_panel_glass_image();
@@ -1330,14 +1327,54 @@ fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance
     }
 }
 
+/// Resolves floating MainPanel/PreviewBubble adaptive dark vs light polarity from desktop
+/// backdrop luminance (Apple Liquid Glass adaptive legibility).
+///
+/// - Explicit `Light` / `Dark` user choices always override backdrop luminance.
+/// - In `System` mode with a backdrop luminance sample:
+///   - When dragging (`prev_dark = Some(prev)`): uses `[0.40, 0.54]` hysteresis to prevent flicker.
+///   - On open/appearance sync (`prev_dark = None`): `< 0.44` -> Dark glass + white text,
+///     `> 0.58` -> Light glass + dark ink, mid-tones fall back to `os_dark`.
+pub fn resolve_adaptive_panel_dark(
+    theme_mode: snipark_domain::ThemeMode,
+    backdrop_luma: Option<f32>,
+    os_dark: bool,
+    prev_dark: Option<bool>,
+) -> bool {
+    match theme_mode {
+        snipark_domain::ThemeMode::Light => false,
+        snipark_domain::ThemeMode::Dark => true,
+        snipark_domain::ThemeMode::System => {
+            let Some(luma) = backdrop_luma else {
+                return os_dark;
+            };
+            if let Some(prev) = prev_dark {
+                if !prev && luma < 0.40 {
+                    true
+                } else if prev && luma > 0.54 {
+                    false
+                } else {
+                    prev
+                }
+            } else if luma < 0.44 {
+                true
+            } else if luma > 0.58 {
+                false
+            } else {
+                os_dark
+            }
+        }
+    }
+}
+
 pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance {
     #[cfg(target_os = "windows")]
     {
         let _ = is_glass;
-        // Always opaque on Windows: Settings renders real-time frosted/refracted Liquid Glass
-        // directly from `settings_monitor_backdrop` at 60+ fps with zero DWM Acrylic lag and
-        // zero unblurred desktop bleed-through.
-        WindowBackgroundAppearance::Opaque
+        // Transparent DirectComposition swapchain on Windows (zero Acrylic lag, identical to
+        // MainPanel) so both Liquid Glass and Solid modes render smooth 18px antialiased rounded
+        // corners + soft drop shadow consistently across Windows 10 and Windows 11.
+        WindowBackgroundAppearance::Transparent
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1943,10 +1980,17 @@ pub fn handle_panel_window_moved(
             close_window_handle_safe(stale_preview, cx);
         }
 
-        // Recompute real-time Liquid Glass immediately on every move (<1.2ms, zero cloaking!)
+        // Recompute real-time adaptive contrast + Liquid Glass immediately on every move (<1.2ms!)
         if ws.settings.glass.engine != GlassEngine::Solid
             && let Some(ref monitor_bg) = ws.panel_monitor_backdrop
         {
+            let luma = monitor_bg.measure_region_luminance(ws.panel_bounds);
+            ws.resolved_dark = resolve_adaptive_panel_dark(
+                ws.settings.theme,
+                Some(luma),
+                ws.resolved_dark,
+                Some(ws.resolved_dark),
+            );
             ws.panel_glass_image = synthesize_realtime_window_glass(
                 monitor_bg,
                 inflate_for_shadow(ws.panel_bounds),
@@ -1954,6 +1998,7 @@ pub fn handle_panel_window_moved(
                 GLASS_SHADOW_PAD,
                 ws.resolved_dark,
                 &ws.settings.glass,
+                RealtimeGlassProfile::FloatingPanel,
             );
             cx.notify();
         }
@@ -2104,14 +2149,12 @@ pub fn open_or_toggle_panel(
                 } else {
                     capture_screen_region_rgba(win_rect, scale)
                 };
-                ws.resolved_dark = match ws.settings.theme {
-                    snipark_domain::ThemeMode::Light => false,
-                    snipark_domain::ThemeMode::Dark => true,
-                    snipark_domain::ThemeMode::System => ws
-                        .panel_backdrop
-                        .as_ref()
-                        .is_some_and(|bg| measure_average_luminance(bg) < 0.45),
-                };
+                ws.resolved_dark = resolve_adaptive_panel_dark(
+                    ws.settings.theme,
+                    ws.panel_backdrop_luminance(),
+                    ws.resolved_dark,
+                    None,
+                );
                 ws.rebuild_panel_glass_image();
             } else if !is_open {
                 ws.panel_monitor_backdrop = None;
@@ -2298,7 +2341,16 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         }
     }
 
-    let bounds = Bounds::centered(None, gpui::size(px(840.0), px(600.0)), cx);
+    let shadow_pad = if cfg!(target_os = "windows") {
+        GLASS_SHADOW_PAD * 2.0
+    } else {
+        0.0
+    };
+    let bounds = Bounds::centered(
+        None,
+        gpui::size(px(840.0 + shadow_pad), px(600.0 + shadow_pad)),
+        cx,
+    );
     let center_pt = Point {
         x: bounds.center().x.as_f32(),
         y: bounds.center().y.as_f32(),
@@ -2328,7 +2380,8 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(GpuiSize::new(px(720.0), px(520.0))),
+            window_min_size: (!cfg!(target_os = "windows"))
+                .then(|| GpuiSize::new(px(720.0), px(520.0))),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(title.into()),
                 appears_transparent: true,
@@ -2338,7 +2391,7 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             show: true,
             kind: WindowKind::Normal,
             is_movable: true,
-            is_resizable: true,
+            is_resizable: !cfg!(target_os = "windows"),
             is_minimizable: true,
             window_background,
             ..Default::default()
@@ -2349,6 +2402,8 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 configure_settings_window(raw.as_raw(), is_glass, is_dark);
             }
+            #[cfg(target_os = "windows")]
+            window.bounds_changed(cx);
             let handle = window.window_handle();
             ws_clone.update(cx, |ws, _| {
                 ws.settings_window = Some(handle);
@@ -2562,19 +2617,113 @@ mod tests {
 
     #[test]
     fn settings_window_background_matches_platform_glass_contract() {
-        assert!(matches!(
-            settings_window_background(false),
-            WindowBackgroundAppearance::Opaque
-        ));
         #[cfg(target_os = "windows")]
-        assert!(matches!(
-            settings_window_background(true),
-            WindowBackgroundAppearance::Opaque
-        ));
+        {
+            assert!(matches!(
+                settings_window_background(false),
+                WindowBackgroundAppearance::Transparent
+            ));
+            assert!(matches!(
+                settings_window_background(true),
+                WindowBackgroundAppearance::Transparent
+            ));
+        }
         #[cfg(not(target_os = "windows"))]
-        assert!(matches!(
-            settings_window_background(true),
-            WindowBackgroundAppearance::Blurred
+        {
+            assert!(matches!(
+                settings_window_background(false),
+                WindowBackgroundAppearance::Opaque
+            ));
+            assert!(matches!(
+                settings_window_background(true),
+                WindowBackgroundAppearance::Blurred
+            ));
+        }
+    }
+
+    #[test]
+    fn adaptive_panel_dark_polarity_respects_backdrop_luminance_and_hysteresis() {
+        use snipark_domain::ThemeMode;
+
+        // Dark IDE backdrop under OS Light mode flips panel to Dark (crisp white text)
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.09),
+            false,
+            None
+        ));
+        // Bright document backdrop under OS Dark mode flips panel to Light (crisp dark ink)
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.91),
+            true,
+            None
+        ));
+        // Mid-grey backdrop falls back to OS appearance
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.50),
+            false,
+            None
+        ));
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.50),
+            true,
+            None
+        ));
+        // No backdrop falls back to OS appearance
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            None,
+            false,
+            None
+        ));
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            None,
+            true,
+            None
+        ));
+
+        // Drag hysteresis holds dark until > 0.54, holds light until < 0.40
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.48),
+            false,
+            Some(true)
+        ));
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.75),
+            false,
+            Some(true)
+        ));
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.45),
+            true,
+            Some(false)
+        ));
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::System,
+            Some(0.22),
+            false,
+            Some(false)
+        ));
+
+        // Explicit Light / Dark overrides backdrop luminance unconditionally
+        assert!(!resolve_adaptive_panel_dark(
+            ThemeMode::Light,
+            Some(0.05),
+            true,
+            Some(true)
+        ));
+        assert!(resolve_adaptive_panel_dark(
+            ThemeMode::Dark,
+            Some(0.96),
+            false,
+            Some(false)
         ));
     }
 }

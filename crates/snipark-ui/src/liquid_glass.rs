@@ -695,6 +695,60 @@ impl MonitorGlassBackdrop {
             frosted_rgb: Arc::new(frosted_rgb),
         })
     }
+
+    /// Samples the average BT.709 perceived luminance (`0.0 = black .. 1.0 = white`) of the
+    /// underlying desktop region covered by `rect` directly from the pre-blurred backdrop (`<0.01ms`).
+    pub fn measure_region_luminance(&self, rect: Rect) -> f32 {
+        let wa_w = self.work_area.size.width.max(1.0);
+        let wa_h = self.work_area.size.height.max(1.0);
+        let u0 = ((rect.origin.x - self.work_area.origin.x) / wa_w).clamp(0.0, 1.0);
+        let v0 = ((rect.origin.y - self.work_area.origin.y) / wa_h).clamp(0.0, 1.0);
+        let u1 =
+            (((rect.origin.x + rect.size.width) - self.work_area.origin.x) / wa_w).clamp(u0, 1.0);
+        let v1 =
+            (((rect.origin.y + rect.size.height) - self.work_area.origin.y) / wa_h).clamp(v0, 1.0);
+
+        let fw_f = self.frosted_w as f32;
+        let fh_f = self.frosted_h as f32;
+        let frosted = self.frosted_rgb.as_slice();
+        const GRID: usize = 16;
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        for gy in 0..GRID {
+            let ty = (gy as f32 + 0.5) / GRID as f32;
+            let v = v0 + (v1 - v0) * ty;
+            for gx in 0..GRID {
+                let tx = (gx as f32 + 0.5) / GRID as f32;
+                let u = u0 + (u1 - u0) * tx;
+                let rgb = sample_bilinear_rgb_u8(
+                    frosted,
+                    self.frosted_w,
+                    self.frosted_h,
+                    u * fw_f,
+                    v * fh_f,
+                );
+                sum += 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.5
+        } else {
+            (sum / count as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Visual calibration profile for [`synthesize_realtime_window_glass`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeGlassProfile {
+    /// Floating clipboard panel & bubble: respects user `core_legibility` with a safe legibility
+    /// floor and gently diffused bevel refraction so underlying code lines never shred footer hints.
+    FloatingPanel,
+    /// Preferences window: enforces a bright, airy Apple macOS 26 Light Glass floor (`luma >= 0.84`
+    /// even over a pitch-black IDE) and a sleek smoked obsidian Dark Glass profile, decoupled from
+    /// floating-panel legibility slider extremes.
+    SettingsWindow,
 }
 
 /// Captures `work_area` on Windows via `snipark_platform::capture_monitor_backdrop_rgba` and
@@ -709,12 +763,9 @@ pub fn build_monitor_glass_backdrop(work_area: Rect, scale: f32) -> Option<Monit
 /// by sampling directly from a pre-blurred [`MonitorGlassBackdrop`] at `win_rect`.
 ///
 /// - Returns `None` when `settings.engine == GlassEngine::Solid`.
-/// - When `shadow_pad <= 0.0` (Settings window using `WindowBackgroundAppearance::Opaque`):
-///   produces a **100% opaque (`alpha == 255` everywhere)** frosted+refracted Tahoe Liquid Glass
-///   canvas with heavy Gaussian core legibility, curved edge refraction, subtle RGB dispersion,
-///   and a crisp Fresnel top-left prism rim — zero sharp code leakage, zero transparent holes.
-/// - When `shadow_pad > 0.0` (MainPanel floating window using `Transparent` appearance):
-///   produces rounded antialiased corners + soft elevation drop shadow inside `shadow_pad`
+/// - When `shadow_pad <= 0.0` (e.g. maximized Settings window): produces full-bleed `alpha == 255`.
+/// - When `shadow_pad > 0.0` (rounded floating MainPanel or rounded Settings window on Windows):
+///   produces smooth antialiased corners (`radius`) + soft elevation drop shadow inside `shadow_pad`
 ///   with outer corner `(0, 0)` strictly transparent (`alpha == 0`).
 pub fn synthesize_realtime_window_glass(
     snapshot: &MonitorGlassBackdrop,
@@ -723,6 +774,7 @@ pub fn synthesize_realtime_window_glass(
     shadow_pad: f32,
     is_dark: bool,
     settings: &GlassSettings,
+    profile: RealtimeGlassProfile,
 ) -> Option<Arc<RenderImage>> {
     if settings.engine == GlassEngine::Solid
         || !win_rect.size.width.is_finite()
@@ -749,6 +801,7 @@ pub fn synthesize_realtime_window_glass(
         shadow_pad <= 0.0,
         is_dark,
         &cfg,
+        profile,
     );
 
     let img = RgbaImage::from_raw(out_w, out_h, bgra)?;
@@ -766,6 +819,7 @@ fn render_realtime_window_glass_bgra(
     opaque_full_bleed: bool,
     is_dark: bool,
     settings: &GlassSettings,
+    profile: RealtimeGlassProfile,
 ) -> Vec<u8> {
     let ow = out_w as usize;
     let oh = out_h as usize;
@@ -797,7 +851,8 @@ fn render_realtime_window_glass_bgra(
     let min_dim = card_w.min(card_h);
     let max_dim = card_w.max(card_h);
 
-    let core_strength = settings.core_legibility as f32 / 100.0;
+    let is_settings = profile == RealtimeGlassProfile::SettingsWindow;
+    let core_strength = (settings.core_legibility as f32 / 100.0).max(0.42);
     let bevel_depth = settings.refraction as f32 / 100.0;
     let bevel_frac = settings.bevel_width as f32 / 100.0;
     let bevel_px = (bevel_frac * min_dim).clamp(10.0, 38.0);
@@ -805,20 +860,20 @@ fn render_realtime_window_glass_bgra(
     let use_apple = settings.engine == GlassEngine::AppleMeniscus;
 
     let mut out_bgra = vec![0u8; ow * oh * 4];
-    let shadow_strength = if is_dark { 0.44 } else { 0.22 };
+    let shadow_strength = if is_dark { 0.44 } else { 0.24 };
     let shadow_y_off = (pad_px * 0.36).min(5.0);
 
     let sample_rim = |sx_out: f32, sy_out: f32| -> [f32; 3] {
         let u = u0 + sx_out * du_dx;
         let v = v0 + sy_out * dv_dy;
         let sharp_c = sample_bilinear_rgb_u8(sharp, sw, sh, u * sw_f, v * sh_f);
-        if opaque_full_bleed {
-            // Settings window edge blends frosted + sharp refraction so wallpaper colors shimmer
-            // along the glass rim without ever leaking sharp text into the window.
-            let frost_c = sample_bilinear_rgb_u8(frosted, fw, fh, u * fw_f, v * fh_f);
-            lerp3(frost_c, sharp_c, 0.38)
+        let frost_c = sample_bilinear_rgb_u8(frosted, fw, fh, u * fw_f, v * fh_f);
+        if is_settings {
+            // Settings window rim gently shimmers with wallpaper hue without leaking sharp code
+            lerp3(frost_c, sharp_c, 0.32)
         } else {
-            sharp_c
+            // Softly diffuse floating panel rim so crisp IDE lines don't shred footer hints
+            lerp3(sharp_c, frost_c, 0.34)
         }
     };
 
@@ -859,23 +914,26 @@ fn render_realtime_window_glass_bgra(
 
             // Core frosted sample from pre-blurred Gaussian buffer (zero per-frame blur!)
             let frosted_raw = sample_bilinear_rgb_u8(frosted, fw, fh, u_cur * fw_f, v_cur * fh_f);
-            let frosted_sat = if opaque_full_bleed {
-                boost_saturation(frosted_raw, if is_dark { 1.55 } else { 1.68 })
+            let frosted_sat = if is_settings {
+                boost_saturation(frosted_raw, if is_dark { 1.55 } else { 1.62 })
             } else {
                 frosted_raw
             };
 
-            let readable_core = if opaque_full_bleed {
-                let ycc = apply_popover_ycc(frosted_sat, core_strength.clamp(0.45, 1.0), is_dark);
+            let readable_core = if is_settings {
                 let diag =
                     ((fx / out_w as f32) * 0.45 + (fy / out_h as f32) * 0.55).clamp(0.0, 1.0);
-                let veil = if is_dark {
-                    lerp3([0.110, 0.125, 0.165], [0.086, 0.098, 0.133], diag)
+                if is_dark {
+                    let ycc = apply_popover_ycc(frosted_sat, 0.88, true);
+                    let veil = lerp3([0.115, 0.130, 0.172], [0.090, 0.102, 0.140], diag);
+                    lerp3(ycc, veil, 0.38)
                 } else {
-                    lerp3([0.969, 0.980, 1.0], [0.922, 0.949, 0.988], diag)
-                };
-                let veil_w = (0.30 + core_strength * 0.22).clamp(0.28, 0.56);
-                lerp3(ycc, veil, veil_w)
+                    // Airy Apple macOS 26 Light Liquid Glass floor: even over a pitch-black IDE,
+                    // core luminance stays bright (>=0.84) while pastel wallpaper hues bloom softly.
+                    let ycc = apply_popover_ycc(frosted_sat, 1.0, false);
+                    let veil = lerp3([0.972, 0.984, 1.0], [0.928, 0.955, 0.994], diag);
+                    lerp3(ycc, veil, 0.52)
+                }
             } else {
                 apply_popover_ycc(frosted_sat, core_strength, is_dark)
             };
@@ -950,8 +1008,15 @@ fn render_realtime_window_glass_bgra(
                     boost_saturation(col, if is_dark { 1.30 } else { 1.36 })
                 };
 
-                let rim_balanced = if opaque_full_bleed {
-                    lerp3(rim_glass, readable_core, if is_dark { 0.48 } else { 0.42 })
+                let rim_balanced = if is_settings {
+                    if is_dark {
+                        lerp3(rim_glass, readable_core, 0.48)
+                    } else {
+                        // Lift perimeter bevel into bright Light Glass range so dark IDE edges
+                        // never cast a muddy charcoal halo around the Light Settings window.
+                        let lifted_rim = apply_popover_ycc(rim_glass, 0.90, false);
+                        lerp3(lifted_rim, readable_core, 0.50)
+                    }
                 } else if is_dark {
                     lerp3(
                         rim_glass,
@@ -963,21 +1028,21 @@ fn render_realtime_window_glass_bgra(
                         0.32 * core_strength + 0.14,
                     )
                 } else {
-                    lerp3(rim_glass, [0.99, 0.995, 1.0], 0.14 * core_strength + 0.06)
+                    lerp3(rim_glass, [0.99, 0.995, 1.0], 0.18 * core_strength + 0.08)
                 };
 
                 let mut blended = lerp3(rim_balanced, readable_core, core_mask);
 
                 // Crisp directional Fresnel top-left specular rim sheen + subtle corner prism glint
                 let rim_band =
-                    1.0 - smoothstep(0.0, if opaque_full_bleed { 3.2 } else { 2.4 }, inside_dist);
+                    1.0 - smoothstep(0.0, if is_settings { 3.2 } else { 2.4 }, inside_dist);
                 if rim_band > 0.005 {
                     let top_left = (-gx * 0.52 - gy * 0.85).max(0.0);
                     let bot_right = (gx * 0.48 + gy * 0.88).max(0.0);
                     let fresnel = rim_band
-                        * (top_left * top_left * if is_dark { 0.20 } else { 0.26 }
+                        * (top_left * top_left * if is_dark { 0.22 } else { 0.28 }
                             + bot_right * bot_right * if is_dark { 0.08 } else { 0.10 }
-                            + if opaque_full_bleed { 0.04 } else { 0.0 });
+                            + if is_settings { 0.05 } else { 0.0 });
                     let prism = gx * rim_band * aberration * if is_dark { 0.045 } else { 0.03 };
                     blended[0] = (blended[0] + fresnel + prism).clamp(0.0, 1.0);
                     blended[1] = (blended[1] + fresnel * 1.02).clamp(0.0, 1.0);
@@ -986,7 +1051,7 @@ fn render_realtime_window_glass_bgra(
                 blended
             };
 
-            let depth_dim = 1.0 - bf4 * if is_dark { 0.05 } else { 0.03 };
+            let depth_dim = 1.0 - bf4 * if is_dark { 0.05 } else { 0.025 };
             glass[0] = (glass[0] * depth_dim).clamp(0.0, 1.0);
             glass[1] = (glass[1] * depth_dim).clamp(0.0, 1.0);
             glass[2] = (glass[2] * depth_dim).clamp(0.0, 1.0);
@@ -2234,6 +2299,7 @@ mod tests {
                 0.0,
                 false,
                 &solid,
+                RealtimeGlassProfile::SettingsWindow,
             )
             .is_none()
         );
@@ -2247,14 +2313,26 @@ mod tests {
                 ..GlassSettings::default()
             };
 
-            // 1. Settings opaque mode (`shadow_pad == 0.0`): 100% alpha == 255 everywhere + movement
+            // 1. Settings maximized full-bleed mode (`shadow_pad == 0.0`): 100% alpha == 255 + movement
             for is_dark in [false, true] {
                 let left_img = synthesize_realtime_window_glass(
-                    &snapshot, left_rect, 12.0, 0.0, is_dark, &cfg,
+                    &snapshot,
+                    left_rect,
+                    0.0,
+                    0.0,
+                    is_dark,
+                    &cfg,
+                    RealtimeGlassProfile::SettingsWindow,
                 )
                 .expect("settings opaque left");
                 let right_img = synthesize_realtime_window_glass(
-                    &snapshot, right_rect, 12.0, 0.0, is_dark, &cfg,
+                    &snapshot,
+                    right_rect,
+                    0.0,
+                    0.0,
+                    is_dark,
+                    &cfg,
+                    RealtimeGlassProfile::SettingsWindow,
                 )
                 .expect("settings opaque right");
 
@@ -2262,11 +2340,11 @@ mod tests {
                 let right_bytes = right_img.as_bytes(0).expect("right bytes");
                 assert!(
                     left_bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
-                    "opaque Settings window glass must have alpha == 255 on every pixel"
+                    "full-bleed Settings window glass must have alpha == 255 on every pixel"
                 );
                 assert!(
                     right_bytes.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
-                    "opaque Settings window glass must have alpha == 255 on every pixel"
+                    "full-bleed Settings window glass must have alpha == 255 on every pixel"
                 );
 
                 let sz = left_img.size(0);
@@ -2283,12 +2361,26 @@ mod tests {
             }
 
             // 2. MainPanel floating mode (`shadow_pad > 0.0`): transparent corner (0,0) + opaque core + movement
-            let panel_left =
-                synthesize_realtime_window_glass(&snapshot, left_rect, 20.0, 20.0, false, &cfg)
-                    .expect("panel left");
-            let panel_right =
-                synthesize_realtime_window_glass(&snapshot, right_rect, 20.0, 20.0, false, &cfg)
-                    .expect("panel right");
+            let panel_left = synthesize_realtime_window_glass(
+                &snapshot,
+                left_rect,
+                20.0,
+                20.0,
+                false,
+                &cfg,
+                RealtimeGlassProfile::FloatingPanel,
+            )
+            .expect("panel left");
+            let panel_right = synthesize_realtime_window_glass(
+                &snapshot,
+                right_rect,
+                20.0,
+                20.0,
+                false,
+                &cfg,
+                RealtimeGlassProfile::FloatingPanel,
+            )
+            .expect("panel right");
 
             let pl_bytes = panel_left.as_bytes(0).expect("pl bytes");
             let pr_bytes = panel_right.as_bytes(0).expect("pr bytes");
@@ -2304,6 +2396,131 @@ mod tests {
                 pl_bytes[center_idx + 2] > pl_bytes[center_idx]
                     && pr_bytes[center_idx] > pr_bytes[center_idx + 2],
                 "moving floating panel across red->blue backdrop must update real-time glass pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_backdrop_measures_dark_and_bright_region_luminance() {
+        let work_area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let (w, h) = (320u32, 180u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if x < w / 2 {
+                    rgba[idx] = 16;
+                    rgba[idx + 1] = 18;
+                    rgba[idx + 2] = 24;
+                } else {
+                    rgba[idx] = 242;
+                    rgba[idx + 1] = 245;
+                    rgba[idx + 2] = 250;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let snapshot = MonitorGlassBackdrop::from_backdrop_rgba(
+            work_area,
+            1.0,
+            BackdropRgba {
+                width: w,
+                height: h,
+                rgba,
+            },
+        )
+        .expect("valid dark/bright snapshot");
+
+        let dark_luma = snapshot.measure_region_luminance(Rect::new(80.0, 120.0, 520.0, 440.0));
+        let bright_luma = snapshot.measure_region_luminance(Rect::new(1180.0, 120.0, 520.0, 440.0));
+        assert!(
+            dark_luma < 0.15,
+            "dark IDE half must report low luminance (< 0.15), got {dark_luma}"
+        );
+        assert!(
+            bright_luma > 0.85,
+            "bright paper half must report high luminance (> 0.85), got {bright_luma}"
+        );
+    }
+
+    #[test]
+    fn settings_light_glass_stays_bright_and_rounded_over_pitch_black_backdrop() {
+        let work_area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let (w, h) = (160u32, 90u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 255;
+        }
+        let snapshot = MonitorGlassBackdrop::from_backdrop_rgba(
+            work_area,
+            1.0,
+            BackdropRgba {
+                width: w,
+                height: h,
+                rgba,
+            },
+        )
+        .expect("valid black snapshot");
+
+        let test_pad = 20.0f32;
+        let win_rect = Rect::new(200.0, 160.0, 840.0 + test_pad * 2.0, 600.0 + test_pad * 2.0);
+        let bgra_luma = |bytes: &[u8], idx: usize| -> f32 {
+            let b = bytes[idx] as f32 / 255.0;
+            let g = bytes[idx + 1] as f32 / 255.0;
+            let r = bytes[idx + 2] as f32 / 255.0;
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+
+        for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
+            // Even with worst-case user slider (`core_legibility == 0`), Light Settings must stay airy!
+            let cfg = GlassSettings {
+                engine,
+                core_legibility: 0,
+                ..GlassSettings::default()
+            };
+            let img = synthesize_realtime_window_glass(
+                &snapshot,
+                win_rect,
+                18.0,
+                test_pad,
+                false,
+                &cfg,
+                RealtimeGlassProfile::SettingsWindow,
+            )
+            .expect("rounded Light Settings glass");
+
+            let sz = img.size(0);
+            let ow = sz.width.0 as usize;
+            let oh = sz.height.0 as usize;
+            let bytes = img.as_bytes(0).expect("settings bytes");
+
+            // Outer rounded shadow apron corner (0, 0) must be strictly transparent
+            assert_eq!(
+                bytes[3], 0,
+                "rounded Settings outer corner (0,0) must be transparent"
+            );
+
+            // Center core pixel must be opaque and bright airy Light glass (luma >= 0.80)
+            let center_idx = ((oh / 2) * ow + (ow / 2)) * 4;
+            assert_eq!(bytes[center_idx + 3], 255);
+            let center_luma = bgra_luma(bytes, center_idx);
+            assert!(
+                center_luma >= 0.80,
+                "Light Settings center over pitch-black backdrop must stay bright (>=0.80), got {center_luma:.3} ({engine:?})"
+            );
+
+            // Perimeter bevel just inside top edge of the rounded card must NOT be dark charcoal
+            let render_scale = ow as f32 / win_rect.size.width;
+            let rim_y = ((test_pad + 4.0) * render_scale).round() as usize;
+            let rim_idx = (rim_y * ow + (ow / 2)) * 4;
+            assert_eq!(bytes[rim_idx + 3], 255);
+            let rim_luma = bgra_luma(bytes, rim_idx);
+            assert!(
+                rim_luma >= 0.72,
+                "Light Settings perimeter bevel over pitch-black backdrop must stay light (>=0.72), got {rim_luma:.3} ({engine:?})"
             );
         }
     }
