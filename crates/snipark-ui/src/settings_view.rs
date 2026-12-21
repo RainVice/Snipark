@@ -20,7 +20,10 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, t, t_args};
 #[cfg(not(target_os = "macos"))]
 use snipark_platform::toggle_window_maximize;
-use snipark_platform::{capture_window_backdrop_downsampled, configure_settings_window};
+use snipark_platform::{
+    BackdropRgba, capture_own_window_region_rgba, capture_window_backdrop_downsampled,
+    configure_settings_window,
+};
 use snipark_storage::ClearRange;
 
 use crate::icons::{Icon, icon};
@@ -46,6 +49,7 @@ const SEG_TRACK_H: f32 = 34.0;
 const SEG_TRACK_PAD: f32 = 3.0;
 const SEG_ITEM_H: f32 = 28.0;
 const SEG_LENS_H: f32 = 36.0;
+const SEG_STRIP_PAD: f32 = 8.0;
 
 // Fixed Apple Liquid Glass toggle switch metrics
 const SWITCH_GLASS_W: f32 = 52.0;
@@ -167,6 +171,8 @@ type SegmentClickHandler = Rc<dyn Fn(&mut gpui::App) + 'static>;
 #[derive(Clone, Copy, Debug)]
 struct SegmentTrackGeometry {
     items_origin_x: f32,
+    items_origin_y: f32,
+    items_width: f32,
 }
 
 struct ActiveToggleDrag {
@@ -200,6 +206,7 @@ struct ActiveSliderDrag {
 
 struct ActiveSegmentDrag {
     control_id: &'static str,
+    drag_epoch: u64,
     items_origin_x: f32,
     rects: Vec<(f32, f32)>,
     initial_idx: usize,
@@ -209,7 +216,11 @@ struct ActiveSegmentDrag {
     start_x: f32,
     moved: bool,
     commits: Vec<SegmentClickHandler>,
-    lens_key: Option<(i32, bool, GlassSettings)>,
+    strip_capture_pending: bool,
+    strip: Option<BackdropRgba>,
+    strip_w: f32,
+    strip_h: f32,
+    lens_key: Option<(i32, i32, bool, bool, GlassSettings)>,
     lens_img: Option<Arc<RenderImage>>,
 }
 
@@ -223,6 +234,7 @@ enum ActiveControlDrag {
 struct SettingsDragController {
     active: Option<ActiveControlDrag>,
     pressed_btn: Option<&'static str>,
+    next_drag_epoch: u64,
     toggle_tracks: HashMap<&'static str, (f32, f32)>,
     slider_tracks: HashMap<&'static str, (f32, f32)>,
     segment_tracks: HashMap<&'static str, SegmentTrackGeometry>,
@@ -235,6 +247,7 @@ struct SettingsVisualStyle {
     theme: ThemeTokens,
     glass: GlassSettings,
     is_glass: bool,
+    capture_excluded: bool,
     segment_rects: SegmentRectStore,
     drag: Rc<RefCell<SettingsDragController>>,
 }
@@ -909,12 +922,18 @@ impl SettingsWindowView {
         changed
     }
 
-    fn visual_style(&self, theme: ThemeTokens, glass: GlassSettings) -> SettingsVisualStyle {
+    fn visual_style(
+        &self,
+        theme: ThemeTokens,
+        glass: GlassSettings,
+        capture_excluded: bool,
+    ) -> SettingsVisualStyle {
         let clamped = glass.clamped();
         SettingsVisualStyle {
             theme,
             glass: clamped,
             is_glass: clamped.engine != GlassEngine::Solid,
+            capture_excluded,
             segment_rects: self.segment_rects.clone(),
             drag: self.drag.clone(),
         }
@@ -3206,7 +3225,7 @@ impl Render for SettingsWindowView {
         } else {
             ThemeTokens::resolve(theme_mode, window.appearance())
         };
-        let style = self.visual_style(theme, glass);
+        let style = self.visual_style(theme, glass, capture_excluded);
         let content = self.render_tab_content(&style, locale, cx);
         let banner = self.status_banner.clone();
         let window_glass_img = self.window_glass_img.clone();
@@ -3874,10 +3893,10 @@ fn card_control_row(
 
 /// Apple macOS 26 / iOS 26 fixed-height press-drag-release Liquid Glass segmented control.
 /// Track is strictly locked to `34px` (`p(3px)`, single-row `28px` items, resting pill `top(0) h(28px)`).
-/// In Glass mode, pressing/dragging launches a zero-`BitBlt` **dual-layer optical magnifier** (`1.14×`
-/// razor-sharp clipped vector labels beneath a Fresnel meniscus shell with specular crescent, bottom
-/// caustic, chromatic edge dispersion, and soft shadow) with Q弹 `SPRING_GLASS_PRESS` swell/rebound —
-/// working identically under Windows real-time penetration, snapshot mode, macOS, and Linux.
+/// In Glass mode on Windows (both real-time penetration ON and OFF), pressing/dragging captures the
+/// pill-free track pixels once via `capture_own_window_region_rgba` and renders the real
+/// Snell's-law refraction droplet ON TOP of the text (edge bending + RGB dispersion + config-driven
+/// Apple convex `dome_mag`); macOS/Linux fall back to the behind-text translucent glass capsule.
 fn segmented_control(
     control_id: &'static str,
     style: &SettingsVisualStyle,
@@ -3886,18 +3905,40 @@ fn segmented_control(
     let theme = style.theme;
     let is_glass = style.is_glass;
     let glass = style.glass;
+    let capture_excluded = style.capture_excluded;
     let item_count = choices.len();
     let active_idx = choices.iter().position(|c| c.active);
 
-    let active_seg_drag: Option<(f32, f32, Option<Arc<RenderImage>>)> = {
+    struct SegDragRender {
+        center_x: f32,
+        pill_w: f32,
+        lens: Option<Arc<RenderImage>>,
+        has_strip: bool,
+    }
+    let (active_seg_drag, hide_rest_pill): (Option<SegDragRender>, bool) = {
         let mut ctrl = style.drag.borrow_mut();
         match ctrl.active.as_mut() {
             Some(ActiveControlDrag::Segment(seg)) if seg.control_id == control_id => {
+                let hide = is_glass && (seg.strip_capture_pending || seg.strip.is_some());
                 let lens_w = (seg.pill_w + 10.0).max(38.0);
-                let lens_img = if is_glass {
-                    let key = ((lens_w * 2.0).round() as i32, theme.is_dark, glass);
+                let has_strip = seg.strip.is_some();
+                let lens_img = if is_glass && !seg.strip_capture_pending {
+                    let strip_cx = seg.center_x + SEG_TRACK_PAD + SEG_STRIP_PAD;
+                    let strip_cy = SEG_STRIP_PAD + SEG_TRACK_H * 0.5;
+                    let key = (
+                        (strip_cx * 2.0).round() as i32,
+                        (lens_w * 2.0).round() as i32,
+                        has_strip,
+                        theme.is_dark,
+                        glass,
+                    );
                     if seg.lens_key != Some(key) {
                         seg.lens_img = synthesize_segmented_lens_droplet(
+                            seg.strip.as_ref(),
+                            seg.strip_w,
+                            seg.strip_h,
+                            strip_cx,
+                            strip_cy,
                             lens_w,
                             SEG_LENS_H,
                             theme.is_dark,
@@ -3910,9 +3951,17 @@ fn segmented_control(
                 } else {
                     None
                 };
-                Some((seg.center_x, seg.pill_w, lens_img))
+                (
+                    Some(SegDragRender {
+                        center_x: seg.center_x,
+                        pill_w: seg.pill_w,
+                        lens: lens_img,
+                        has_strip,
+                    }),
+                    hide,
+                )
             }
-            _ => None,
+            _ => (None, false),
         }
     };
     let is_dragging = active_seg_drag.is_some();
@@ -3938,7 +3987,7 @@ fn segmented_control(
 
     let measured_active = active_seg_drag
         .as_ref()
-        .map(|&(cx_pos, pw, _)| ((cx_pos - pw * 0.5).max(0.0), pw))
+        .map(|s| ((s.center_x - s.pill_w * 0.5).max(0.0), s.pill_w))
         .or_else(|| {
             measured_row
                 .as_ref()
@@ -3998,10 +4047,17 @@ fn segmented_control(
                 return;
             }
             let origin_x = bounds[0].origin.x.as_f32();
+            let origin_y = bounds[0].origin.y.as_f32();
+            let total_w = bounds
+                .last()
+                .map(|b| (b.origin.x.as_f32() + b.size.width.as_f32()) - origin_x)
+                .unwrap_or(0.0);
             drag_store_prepaint.borrow_mut().segment_tracks.insert(
                 control_id,
                 SegmentTrackGeometry {
                     items_origin_x: origin_x,
+                    items_origin_y: origin_y,
+                    items_width: total_w,
                 },
             );
             let next: Vec<(f32, f32)> = bounds
@@ -4041,12 +4097,12 @@ fn segmented_control(
                 .whitespace_nowrap()
                 .when(is_glass, |el| el.rounded_full())
                 .when(!is_glass, |el| el.rounded(px(6.0)))
-                .bg(if active && !has_slider && !(is_dragging && is_glass) {
+                .bg(if active && !has_slider && !hide_rest_pill {
                     rest_pill_bg
                 } else {
                     gpui::transparent_black()
                 })
-                .when(active && !has_slider && !(is_dragging && is_glass), |el| {
+                .when(active && !has_slider && !hide_rest_pill, |el| {
                     el.shadow(theme.control_lift_shadow())
                 })
                 .hover(|s| {
@@ -4073,13 +4129,25 @@ fn segmented_control(
                     {
                         let center_x = rx + rw * 0.5;
                         let mut ctrl = drag_c.borrow_mut();
+                        ctrl.next_drag_epoch = ctrl.next_drag_epoch.wrapping_add(1);
+                        let drag_epoch = ctrl.next_drag_epoch;
                         let geom = ctrl.segment_tracks.get(control_id).copied();
                         let items_origin_x = geom
                             .map(|g| g.items_origin_x)
                             .unwrap_or_else(|| ev.position.x.as_f32() - center_x);
+                        let items_origin_y = geom
+                            .map(|g| g.items_origin_y)
+                            .unwrap_or_else(|| ev.position.y.as_f32() - SEG_ITEM_H * 0.5);
+                        let items_width = geom
+                            .map(|g| g.items_width)
+                            .unwrap_or_else(|| rects.last().map(|(lx, lw)| lx + lw).unwrap_or(rw));
+                        let needs_capture = is_glass && cfg!(target_os = "windows");
+                        let strip_w = items_width + SEG_TRACK_PAD * 2.0 + SEG_STRIP_PAD * 2.0;
+                        let strip_h = SEG_TRACK_H + SEG_STRIP_PAD * 2.0;
 
                         ctrl.active = Some(ActiveControlDrag::Segment(ActiveSegmentDrag {
                             control_id,
+                            drag_epoch,
                             items_origin_x,
                             rects: rects.clone(),
                             initial_idx: idx,
@@ -4089,10 +4157,62 @@ fn segmented_control(
                             start_x: ev.position.x.as_f32(),
                             moved: false,
                             commits: commits_clone.clone(),
+                            strip_capture_pending: needs_capture,
+                            strip: None,
+                            strip_w,
+                            strip_h,
                             lens_key: None,
                             lens_img: None,
                         }));
                         drop(ctrl);
+
+                        if needs_capture {
+                            let drag_cap = drag_c.clone();
+                            let strip_win_x = items_origin_x - SEG_TRACK_PAD - SEG_STRIP_PAD;
+                            let strip_win_y = items_origin_y - SEG_TRACK_PAD - SEG_STRIP_PAD;
+                            // Wait 1 present cycle so Frame 1 hides the resting pill cleanly before
+                            // capture_own_window_region_rgba grabs the track pixels.
+                            window.on_next_frame(move |window, _| {
+                                let drag_cap2 = drag_cap.clone();
+                                window.on_next_frame(move |window, _| {
+                                    let still_active = {
+                                        let ctrl = drag_cap2.borrow();
+                                        matches!(
+                                            &ctrl.active,
+                                            Some(ActiveControlDrag::Segment(s))
+                                                if s.drag_epoch == drag_epoch
+                                        )
+                                    };
+                                    if !still_active {
+                                        return;
+                                    }
+                                    let strip_rect =
+                                        Rect::new(strip_win_x, strip_win_y, strip_w, strip_h);
+                                    let captured =
+                                        raw_window_handle::HasWindowHandle::window_handle(window)
+                                            .ok()
+                                            .and_then(|raw| {
+                                                capture_own_window_region_rgba(
+                                                    raw.as_raw(),
+                                                    0.0,
+                                                    window.scale_factor(),
+                                                    capture_excluded,
+                                                    Some(strip_rect),
+                                                )
+                                            });
+                                    if let Ok(mut ctrl) = drag_cap2.try_borrow_mut()
+                                        && let Some(ActiveControlDrag::Segment(s)) =
+                                            ctrl.active.as_mut()
+                                        && s.drag_epoch == drag_epoch
+                                    {
+                                        s.strip = captured;
+                                        s.strip_capture_pending = false;
+                                        s.lens_key = None;
+                                    }
+                                    window.refresh();
+                                });
+                            });
+                        }
                         window.refresh();
                     } else {
                         let cb = on_click.clone();
@@ -4107,9 +4227,18 @@ fn segmented_control(
     } else {
         SpringPlayback::Running
     };
-    let lens_overlay = active_seg_drag.and_then(|(cx_pos, pw, lens)| {
-        lens.map(|lens_arc| (cx_pos, (pw + 10.0).max(38.0), lens_arc))
+    let lens_overlay = active_seg_drag.and_then(|s| {
+        s.lens.map(|lens_arc| {
+            (
+                s.center_x,
+                (s.pill_w + 10.0).max(38.0),
+                lens_arc,
+                s.has_strip,
+            )
+        })
     });
+    let fallback_capsule = lens_overlay.as_ref().filter(|l| !l.3).cloned();
+    let top_snell_lens = lens_overlay.filter(|l| l.3);
 
     div()
         .relative()
@@ -4125,18 +4254,19 @@ fn segmented_control(
                 .h(px(SEG_ITEM_H))
                 .flex()
                 .items_center()
-                // Resting pearl capsule with smooth Q弹 press-swell handoff & elastic release
+                // Resting pearl capsule (hidden immediately during Windows strip capture & Snell drag)
                 .when_some(measured_active, |el, (target_x, target_w)| {
                     el.child(
                         div()
                             .absolute()
                             .top(px(0.0))
                             .h(px(SEG_ITEM_H))
+                            .opacity(if hide_rest_pill { 0.0 } else { 1.0 })
                             .child(
                                 div()
                                     .h(px(SEG_ITEM_H))
-                                    .child(
-                                        div()
+                                    .child({
+                                        let base_pill = div()
                                             .size_full()
                                             .when(is_glass, |p| p.rounded_full())
                                             .when(!is_glass, |p| p.rounded(px(6.0)))
@@ -4147,26 +4277,36 @@ fn segmented_control(
                                             } else {
                                                 rest_pill_rim
                                             })
-                                            .shadow(theme.control_lift_shadow())
-                                            .with_spring(
-                                                gpui::SharedString::from(format!(
-                                                    "seg-swell-{control_id}"
-                                                )),
-                                                SpringAnimation::new(press_spring).to(
-                                                    if is_dragging && is_glass { 1.0 } else { 0.0 },
-                                                ),
-                                                |el, p| {
-                                                    let dx = p * 3.0;
-                                                    let dy = p * 2.0;
-                                                    let op = (1.0 - p * 1.35).clamp(0.0, 1.0);
-                                                    el.mt(px(-dy))
-                                                        .mb(px(-dy))
-                                                        .ml(px(-dx))
-                                                        .mr(px(-dx))
-                                                        .opacity(op)
-                                                },
-                                            ),
-                                    )
+                                            .shadow(theme.control_lift_shadow());
+                                        if hide_rest_pill {
+                                            base_pill.into_any_element()
+                                        } else {
+                                            base_pill
+                                                .with_spring(
+                                                    gpui::SharedString::from(format!(
+                                                        "seg-swell-{control_id}"
+                                                    )),
+                                                    SpringAnimation::new(press_spring).to(
+                                                        if is_dragging && is_glass {
+                                                            1.0
+                                                        } else {
+                                                            0.0
+                                                        },
+                                                    ),
+                                                    |el, p| {
+                                                        let dx = p * 3.0;
+                                                        let dy = p * 2.0;
+                                                        let op = (1.0 - p * 1.35).clamp(0.0, 1.0);
+                                                        el.mt(px(-dy))
+                                                            .mb(px(-dy))
+                                                            .ml(px(-dx))
+                                                            .mr(px(-dx))
+                                                            .opacity(op)
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        }
+                                    })
                                     .with_spring(
                                         gpui::SharedString::from(format!("seg-w-{control_id}")),
                                         SpringAnimation::new(spring_cfg)
@@ -4184,8 +4324,8 @@ fn segmented_control(
                             ),
                     )
                 })
-                // Lifted Liquid Glass capsule rendered BEHIND the single 1.0x text row (no zoom/clip!)
-                .when_some(lens_overlay, |el, (cx_pos, lens_w, lens_arc)| {
+                // Fallback behind-text capsule (macOS/Linux without own-window capture)
+                .when_some(fallback_capsule, |el, (cx_pos, lens_w, lens_arc, _)| {
                     let left_px = cx_pos - lens_w * 0.5;
                     let top_px = (SEG_ITEM_H - SEG_LENS_H) * 0.5;
                     el.child(
@@ -4205,7 +4345,7 @@ fn segmented_control(
                                     .child(img(lens_arc).size_full().object_fit(ObjectFit::Fill)),
                             )
                             .with_spring(
-                                gpui::SharedString::from(format!("seg-lens-pop-{control_id}")),
+                                gpui::SharedString::from(format!("seg-capsule-pop-{control_id}")),
                                 SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
                                 move |el, p| {
                                     let swell_x = (1.0 - p) * -4.0;
@@ -4219,8 +4359,43 @@ fn segmented_control(
                             ),
                     )
                 })
-                // Single-layer razor-sharp 1.0x text labels ON TOP of the glass capsule
-                .child(items_row),
+                // Single-layer razor-sharp 1.0x text labels
+                .child(items_row)
+                // Real Snell's-law refraction droplet ON TOP of text (Windows penetration ON/OFF)
+                .when_some(top_snell_lens, |el, (cx_pos, lens_w, lens_arc, _)| {
+                    let left_px = cx_pos - lens_w * 0.5;
+                    let top_px = (SEG_ITEM_H - SEG_LENS_H) * 0.5;
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(left_px))
+                            .top(px(top_px))
+                            .w(px(lens_w))
+                            .h(px(SEG_LENS_H))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(-LENS_SHADOW_PAD))
+                                    .right(px(-LENS_SHADOW_PAD))
+                                    .top(px(-LENS_SHADOW_PAD))
+                                    .bottom(px(-LENS_SHADOW_PAD))
+                                    .child(img(lens_arc).size_full().object_fit(ObjectFit::Fill)),
+                            )
+                            .with_spring(
+                                gpui::SharedString::from(format!("seg-snell-pop-{control_id}")),
+                                SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
+                                move |el, p| {
+                                    let swell_x = (1.0 - p) * -2.5;
+                                    let swell_y = (1.0 - p) * -2.0;
+                                    el.left(px(left_px - swell_x))
+                                        .top(px(top_px - swell_y))
+                                        .w(px((lens_w + swell_x * 2.0).max(20.0)))
+                                        .h(px((SEG_LENS_H + swell_y * 2.0).max(20.0)))
+                                        .opacity((p * 2.2).clamp(0.0, 1.0))
+                                },
+                            ),
+                    )
+                }),
         )
         .into_any_element()
 }

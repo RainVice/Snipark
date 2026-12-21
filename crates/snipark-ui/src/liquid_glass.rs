@@ -1143,16 +1143,23 @@ fn render_realtime_window_glass_bgra(
     out_bgra
 }
 
-/// Synthesizes a sleek Apple iOS 26 / macOS 26 translucent Liquid Glass capsule pill rendered
-/// **behind** the single-layer `1.0×` text row in segmented controls and the MainPanel category
-/// strip (never zooms, clips, or duplicates text). Features a soft translucent crystal/smoked body,
-/// concave meniscus edge shading, hairline top-left Fresnel specular bevel, subtle bottom internal
-/// caustic bounce (tinted by `accent_rgb` when hovering a colored category), whisper-thin RGB
-/// chromatic end-cap glint, and floating ambient drop shadow.
-///
-/// Works identically under Windows `WDA_EXCLUDEFROMCAPTURE` real-time penetration, snapshot mode,
-/// macOS, and Linux with 0-frame press latency. Returns `None` when `settings.engine == Solid`.
+/// Synthesizes an Apple iOS 26 / macOS 26 Liquid Glass lens droplet for segmented controls and
+/// the MainPanel category strip:
+/// - When `strip_rgba` is `Some`: runs [`render_snell_lens_image`] directly over the captured
+///   real UI track pixels (`alpha == 255` inside the droplet, continuous Snell's-law edge bending,
+///   RGB chromatic dispersion, top-left Fresnel specular crescent, and bottom internal caustic).
+///   Center lens curvature (`dome_mag`) scales smoothly with `settings.refraction` (`0%` → `1.00×`
+///   flat glass, default `74%` → `~1.10×` Apple convex lens, `100%` → `~1.136×` matching `v0.1.2`).
+/// - When `strip_rgba` is `None` (macOS/Linux fallback): renders the sleek translucent behind-text
+///   capsule via [`render_liquid_glass_capsule_image`].
+/// - Returns `None` when `settings.engine == GlassEngine::Solid`.
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_segmented_lens_droplet(
+    strip_rgba: Option<&BackdropRgba>,
+    strip_w: f32,
+    strip_h: f32,
+    center_x: f32,
+    center_y: f32,
     lens_w: f32,
     lens_h: f32,
     is_dark: bool,
@@ -1164,8 +1171,40 @@ pub fn synthesize_segmented_lens_droplet(
     }
 
     let cfg = settings.clamped();
-    let refract_strength = 0.55 + (cfg.refraction as f32 / 100.0) * 0.55;
-    let dispersion_strength = 0.35 + (cfg.dispersion as f32 / 100.0) * 0.70;
+    let refract_frac = cfg.refraction as f32 / 100.0;
+    let refract_strength = 0.65 + refract_frac * 0.65;
+    let dispersion_strength = 0.50 + (cfg.dispersion as f32 / 100.0) * 0.90;
+    let dome_mag = (1.0 - refract_frac * 0.12).clamp(0.88, 1.0);
+
+    if let Some(strip) = strip_rgba {
+        let sw = strip.width as usize;
+        let sh = strip.height as usize;
+        if let Some(min_bytes) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4))
+            && sw >= 2
+            && sh >= 2
+            && strip.rgba.len() >= min_bytes
+            && strip_w.is_finite()
+            && strip_h.is_finite()
+            && strip_w > 1.0
+            && strip_h > 1.0
+        {
+            let scale_x = sw as f32 / strip_w;
+            let scale_y = sh as f32 / strip_h;
+            let data = strip.rgba.as_slice();
+            return render_snell_lens_image(
+                center_x,
+                center_y,
+                lens_w,
+                lens_h,
+                is_dark,
+                cfg.engine,
+                refract_strength,
+                dispersion_strength,
+                dome_mag,
+                |lx, ly| sample_bilinear_rgba_255(data, sw, sh, lx * scale_x, ly * scale_y),
+            );
+        }
+    }
 
     render_liquid_glass_capsule_image(
         lens_w,
@@ -1173,8 +1212,8 @@ pub fn synthesize_segmented_lens_droplet(
         is_dark,
         accent_rgb,
         cfg.engine,
-        refract_strength,
-        dispersion_strength,
+        0.55 + refract_frac * 0.55,
+        0.35 + (cfg.dispersion as f32 / 100.0) * 0.70,
     )
 }
 
@@ -1242,6 +1281,7 @@ pub fn synthesize_switch_lens_droplet(
         cfg.engine,
         refract_strength,
         dispersion_strength,
+        0.88,
         |lx, ly| {
             let sd_track = sd_round_box(lx - track_cx, ly - track_cy, track_cx, track_cy, track_r);
             let track_cov = smoothstep(0.55, -0.55, sd_track);
@@ -1344,6 +1384,7 @@ pub fn synthesize_slider_lens_droplet(
         cfg.engine,
         refract_strength,
         dispersion_strength,
+        0.88,
         |lx, ly| {
             let sd_bg = sd_round_box(
                 lx - track_w * 0.5,
@@ -1387,6 +1428,7 @@ fn render_snell_lens_image<F>(
     engine: GlassEngine,
     refract_strength: f32,
     dispersion_strength: f32,
+    dome_mag: f32,
     sample_rgb_255: F,
 ) -> Option<Arc<RenderImage>>
 where
@@ -1450,8 +1492,7 @@ where
 
             let inv_t = 1.0 - edge_t;
             let meniscus = inv_t * inv_t;
-            // ~1.136x subtle convex magnification in the crystal-clear droplet center
-            let dome_mag = 0.88f32;
+            let dome_mag = dome_mag.clamp(0.84, 1.0);
             // Strong Snell's-law rim bending pulling coordinates inward along curved glass walls
             let bend_logical = if use_apple {
                 let sphere = 1.0 - ((2.0 - edge_t) * edge_t).max(0.0).sqrt();
@@ -1746,6 +1787,43 @@ fn sample_bilinear_rgb_u8(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [
             + buf[i01 + 2] as f32 * w01
             + buf[i11 + 2] as f32 * w11)
             * INV_255,
+    ]
+}
+
+#[inline]
+fn sample_bilinear_rgba_255(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
+    let cx = (fx - 0.5).clamp(0.0, (w - 1) as f32);
+    let cy = (fy - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+    let inv_tx = 1.0 - tx;
+    let inv_ty = 1.0 - ty;
+    let w00 = inv_tx * inv_ty;
+    let w10 = tx * inv_ty;
+    let w01 = inv_tx * ty;
+    let w11 = tx * ty;
+
+    let i00 = (y0 * w + x0) * 4;
+    let i10 = (y0 * w + x1) * 4;
+    let i01 = (y1 * w + x0) * 4;
+    let i11 = (y1 * w + x1) * 4;
+    [
+        buf[i00] as f32 * w00
+            + buf[i10] as f32 * w10
+            + buf[i01] as f32 * w01
+            + buf[i11] as f32 * w11,
+        buf[i00 + 1] as f32 * w00
+            + buf[i10 + 1] as f32 * w10
+            + buf[i01 + 1] as f32 * w01
+            + buf[i11 + 1] as f32 * w11,
+        buf[i00 + 2] as f32 * w00
+            + buf[i10 + 2] as f32 * w10
+            + buf[i01 + 2] as f32 * w01
+            + buf[i11 + 2] as f32 * w11,
     ]
 }
 
@@ -2686,13 +2764,18 @@ mod tests {
             };
             for is_dark in [false, true] {
                 let capsule = synthesize_segmented_lens_droplet(
+                    None,
+                    120.0,
+                    48.0,
+                    60.0,
+                    24.0,
                     68.0,
                     34.0,
                     is_dark,
                     Some([225, 29, 72]),
                     &cfg,
                 )
-                .expect("Liquid Glass capsule");
+                .expect("Liquid Glass capsule fallback");
                 let sz = capsule.size(0);
                 let bytes = capsule.as_bytes(0).expect("capsule bytes");
                 assert_eq!(bytes[3], 0, "outer shadow corner must be transparent");
@@ -2727,11 +2810,105 @@ mod tests {
             }
         }
 
+        // Real Snell refraction over captured track pixels (Windows penetration ON/OFF)
+        let w = 160u32;
+        let h = 48u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if x < 58 {
+                    rgba[idx] = 220;
+                    rgba[idx + 1] = 40;
+                    rgba[idx + 2] = 60;
+                } else {
+                    rgba[idx] = 20;
+                    rgba[idx + 1] = 110;
+                    rgba[idx + 2] = 220;
+                }
+                rgba[idx + 3] = 255;
+            }
+        }
+        let strip = BackdropRgba {
+            width: w,
+            height: h,
+            rgba,
+        };
+        let high_cfg = GlassSettings {
+            engine: GlassEngine::LiquidGl,
+            refraction: 100,
+            dispersion: 80,
+            ..GlassSettings::default()
+        };
+        let flat_cfg = GlassSettings {
+            refraction: 0,
+            ..high_cfg
+        };
+        let snell_high = synthesize_segmented_lens_droplet(
+            Some(&strip),
+            160.0,
+            48.0,
+            80.0,
+            24.0,
+            68.0,
+            34.0,
+            true,
+            None,
+            &high_cfg,
+        )
+        .expect("real Snell lens");
+        let snell_flat = synthesize_segmented_lens_droplet(
+            Some(&strip),
+            160.0,
+            48.0,
+            80.0,
+            24.0,
+            68.0,
+            34.0,
+            true,
+            None,
+            &flat_cfg,
+        )
+        .expect("flat Snell lens");
+        let sz = snell_high.size(0);
+        let b_high = snell_high.as_bytes(0).expect("high bytes");
+        let b_flat = snell_flat.as_bytes(0).expect("flat bytes");
+        assert_eq!(b_high[3], 0, "outer shadow margin must stay transparent");
+        let mid_idx =
+            ((sz.height.0 as usize / 2) * sz.width.0 as usize + sz.width.0 as usize / 2) * 4;
+        assert_eq!(
+            b_high[mid_idx + 3],
+            255,
+            "Snell refracted droplet interior must be opaque over real pixels"
+        );
+        // Sample inside the left curved meniscus spanning the red/blue step at x=58 (lens spans 46..114)
+        let rim_x = (LENS_SHADOW_PAD * 2.0) as usize + 22;
+        let rim_idx = ((sz.height.0 as usize / 2) * sz.width.0 as usize + rim_x) * 4;
+        assert_ne!(
+            &b_high[rim_idx..rim_idx + 3],
+            &b_flat[rim_idx..rim_idx + 3],
+            "refraction setting must visibly modulate Snell rim bend / dome curvature"
+        );
+
         let solid = GlassSettings {
             engine: GlassEngine::Solid,
             ..GlassSettings::default()
         };
-        assert!(synthesize_segmented_lens_droplet(68.0, 34.0, false, None, &solid).is_none());
+        assert!(
+            synthesize_segmented_lens_droplet(
+                Some(&strip),
+                160.0,
+                48.0,
+                80.0,
+                24.0,
+                68.0,
+                34.0,
+                false,
+                None,
+                &solid,
+            )
+            .is_none()
+        );
     }
 
     #[test]

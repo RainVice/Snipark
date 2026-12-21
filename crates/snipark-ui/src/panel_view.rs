@@ -13,7 +13,8 @@ use gpui::{
 use snipark_application::TranslationViewState;
 use snipark_domain::{
     CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
-    Point, PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
+    Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceConfidence, SourceFilter,
+    SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
@@ -45,6 +46,7 @@ const CAT_TRACK_HEIGHT: f32 = 34.0;
 const CAT_TRACK_PAD: f32 = 3.0;
 const CAT_PILL_HEIGHT: f32 = 28.0;
 const CAT_LENS_HEIGHT: f32 = 36.0;
+const CAT_STRIP_CAPTURE_PAD: f32 = 8.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveOverlay {
@@ -66,16 +68,18 @@ enum OverlayKindTag {
 #[derive(Clone, Default)]
 struct CategoryTrackLayout {
     inner_origin_x: f32,
+    inner_origin_y: f32,
     total_w: f32,
     tab_rects: Vec<(f32, f32)>,
 }
 
 struct CategoryLensCache {
-    key: (i32, Option<[u8; 3]>, GlassSettings, bool),
+    key: (i32, i32, bool, Option<[u8; 3]>, GlassSettings, bool),
     image: Option<Arc<RenderImage>>,
 }
 
 struct ActiveCategoryDrag {
+    drag_id: u64,
     inner_origin_x: f32,
     total_w: f32,
     rects: Vec<(f32, f32)>,
@@ -86,6 +90,10 @@ struct ActiveCategoryDrag {
     pill_w: f32,
     start_x: f32,
     moved: bool,
+    strip_capture_pending: bool,
+    strip: Option<BackdropRgba>,
+    strip_w: f32,
+    strip_h: f32,
     cached_lens: Option<CategoryLensCache>,
 }
 
@@ -110,9 +118,10 @@ pub struct MainPanelView {
     live_surface_gen: u64,
     overlay_glass_cache: Option<OverlayGlassCache>,
     /// Measured window-local origin & `(left_offset, width)` for each category tab so the resting
-    /// capsule and lifted Liquid Glass drag pill align pixel-accurately over variable-width tabs.
+    /// capsule and Snell's-law Liquid Glass drag lens align pixel-accurately over variable-width tabs.
     cat_layout: Rc<RefCell<CategoryTrackLayout>>,
     cat_drag: Option<ActiveCategoryDrag>,
+    cat_drag_seq: u64,
     pressed_btn: Option<&'static str>,
     _live_glass_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -509,6 +518,7 @@ impl MainPanelView {
             overlay_glass_cache: None,
             cat_layout: Rc::new(RefCell::new(CategoryTrackLayout::default())),
             cat_drag: None,
+            cat_drag_seq: 0,
             pressed_btn: None,
             _live_glass_task: Some(live_glass_task),
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
@@ -547,6 +557,7 @@ impl MainPanelView {
                     GLASS_SHADOW_PAD,
                     win.scale_factor(),
                     capture_excluded,
+                    None,
                 )
             } else {
                 None
@@ -1353,36 +1364,58 @@ impl MainPanelView {
             .and_then(|(_, _, color_hex, _)| color_hex.as_deref())
             .map(|hex| hsla_to_rgb_u8(theme.parse_hex_or_accent(hex)));
 
-        // Synthesize translucent Liquid Glass capsule placed BEHIND 1.0x tab labels when dragging
-        let lens_overlay: Option<(Arc<RenderImage>, f32, f32)> =
+        let capture_excluded = self.workspace.read(cx).panel_capture_excluded;
+        let hide_rest_pill = !is_solid
+            && self
+                .cat_drag
+                .as_ref()
+                .is_some_and(|d| d.strip_capture_pending || d.strip.is_some());
+
+        // Synthesize real Snell's-law refraction droplet ON TOP of tabs when strip_rgba is
+        // captured (Windows penetration ON/OFF), or behind-text translucent capsule fallback.
+        let lens_overlay: Option<(Arc<RenderImage>, f32, f32, bool)> =
             if !is_solid && let Some(drag) = self.cat_drag.as_mut() {
-                let lens_w = (drag.pill_w + 10.0).max(38.0);
-                let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
-                let cache_key = (
-                    (lens_w * 2.0).round() as i32,
-                    hovered_accent,
-                    glass_settings,
-                    theme.is_dark,
-                );
-                let cached_img = if let Some(ref cache) = drag.cached_lens
-                    && cache.key == cache_key
-                {
-                    cache.image.clone()
+                if drag.strip_capture_pending {
+                    None
                 } else {
-                    let built = synthesize_segmented_lens_droplet(
-                        lens_w,
-                        CAT_LENS_HEIGHT,
-                        theme.is_dark,
+                    let lens_w = (drag.pill_w + 10.0).max(38.0);
+                    let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
+                    let has_strip = drag.strip.is_some();
+                    let strip_cx = pill_cx_inner + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
+                    let strip_cy = CAT_STRIP_CAPTURE_PAD + CAT_TRACK_HEIGHT * 0.5;
+                    let cache_key = (
+                        (strip_cx * 2.0).round() as i32,
+                        (lens_w * 2.0).round() as i32,
+                        has_strip,
                         hovered_accent,
-                        &glass_settings,
+                        glass_settings,
+                        theme.is_dark,
                     );
-                    drag.cached_lens = Some(CategoryLensCache {
-                        key: cache_key,
-                        image: built.clone(),
-                    });
-                    built
-                };
-                cached_img.map(|img_arc| (img_arc, pill_cx_inner, lens_w))
+                    let cached_img = if let Some(ref cache) = drag.cached_lens
+                        && cache.key == cache_key
+                    {
+                        cache.image.clone()
+                    } else {
+                        let built = synthesize_segmented_lens_droplet(
+                            drag.strip.as_ref(),
+                            drag.strip_w,
+                            drag.strip_h,
+                            strip_cx,
+                            strip_cy,
+                            lens_w,
+                            CAT_LENS_HEIGHT,
+                            theme.is_dark,
+                            hovered_accent,
+                            &glass_settings,
+                        );
+                        drag.cached_lens = Some(CategoryLensCache {
+                            key: cache_key,
+                            image: built.clone(),
+                        });
+                        built
+                    };
+                    cached_img.map(|img_arc| (img_arc, pill_cx_inner, lens_w, has_strip))
+                }
             } else {
                 None
             };
@@ -1452,7 +1485,7 @@ impl MainPanelView {
                     .justify_center()
                     .gap(px(5.0))
                     .rounded_full()
-                    .bg(if is_highlighted && !has_slider {
+                    .bg(if is_highlighted && !has_slider && !hide_rest_pill {
                         rest_pill_bg
                     } else {
                         gpui::transparent_black()
@@ -1477,13 +1510,21 @@ impl MainPanelView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let layout = this.cat_layout.borrow().clone();
                             if layout.tab_rects.len() == tab_count
                                 && let Some(&(pill_x, pill_w)) = layout.tab_rects.get(idx)
                             {
+                                this.cat_drag_seq = this.cat_drag_seq.wrapping_add(1);
+                                let drag_id = this.cat_drag_seq;
+                                let need_capture = !is_solid && cfg!(target_os = "windows");
+                                let strip_w = layout.total_w
+                                    + CAT_TRACK_PAD * 2.0
+                                    + CAT_STRIP_CAPTURE_PAD * 2.0;
+                                let strip_h = CAT_TRACK_HEIGHT + CAT_STRIP_CAPTURE_PAD * 2.0;
                                 this.cat_drag = Some(ActiveCategoryDrag {
+                                    drag_id,
                                     inner_origin_x: layout.inner_origin_x,
                                     total_w: layout.total_w,
                                     rects: layout.tab_rects,
@@ -1494,8 +1535,67 @@ impl MainPanelView {
                                     pill_w,
                                     start_x: ev.position.x.as_f32(),
                                     moved: false,
+                                    strip_capture_pending: need_capture,
+                                    strip: None,
+                                    strip_w,
+                                    strip_h,
                                     cached_lens: None,
                                 });
+                                if need_capture {
+                                    let weak_self = cx.entity().downgrade();
+                                    let track_origin_x = layout.inner_origin_x
+                                        - CAT_TRACK_PAD
+                                        - CAT_STRIP_CAPTURE_PAD;
+                                    let track_origin_y = layout.inner_origin_y
+                                        - CAT_TRACK_PAD
+                                        - CAT_STRIP_CAPTURE_PAD;
+                                    // Wait 1 full present cycle so Frame 1 shows the pill-free track
+                                    // cleanly before capture_own_window_region_rgba grabs the strip.
+                                    window.on_next_frame(move |window, _cx| {
+                                        window.on_next_frame(move |window, cx| {
+                                            let still_active = weak_self
+                                                .read_with(cx, |this, _| {
+                                                    this.cat_drag
+                                                        .as_ref()
+                                                        .is_some_and(|d| d.drag_id == drag_id)
+                                                })
+                                                .unwrap_or(false);
+                                            if !still_active {
+                                                return;
+                                            }
+                                            let capture_rect = Rect::new(
+                                                track_origin_x,
+                                                track_origin_y,
+                                                strip_w,
+                                                strip_h,
+                                            );
+                                            let captured =
+                                                raw_window_handle::HasWindowHandle::window_handle(
+                                                    window,
+                                                )
+                                                .ok()
+                                                .and_then(|raw| {
+                                                    capture_own_window_region_rgba(
+                                                        raw.as_raw(),
+                                                        0.0,
+                                                        window.scale_factor(),
+                                                        capture_excluded,
+                                                        Some(capture_rect),
+                                                    )
+                                                });
+                                            let _ = weak_self.update(cx, |this, cx| {
+                                                if let Some(drag) = this.cat_drag.as_mut()
+                                                    && drag.drag_id == drag_id
+                                                {
+                                                    drag.strip = captured;
+                                                    drag.strip_capture_pending = false;
+                                                    drag.cached_lens = None;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
                                 cx.notify();
                             } else {
                                 let ws_c = this.workspace.clone();
@@ -1529,6 +1629,7 @@ impl MainPanelView {
                     return;
                 }
                 let origin_x = bounds[0].origin.x.as_f32();
+                let origin_y = bounds[0].origin.y.as_f32();
                 let next_rects: Vec<(f32, f32)> = bounds
                     .iter()
                     .map(|b| (b.origin.x.as_f32() - origin_x, b.size.width.as_f32()))
@@ -1546,12 +1647,14 @@ impl MainPanelView {
                             .zip(next_rects.iter())
                             .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5);
                     let o_chg = (prev.inner_origin_x - origin_x).abs() > 0.5
+                        || (prev.inner_origin_y - origin_y).abs() > 0.5
                         || (prev.total_w - total_w).abs() > 0.5;
                     (r_chg, o_chg)
                 };
                 if rects_changed || origin_changed {
                     let mut store = layout_store.borrow_mut();
                     store.inner_origin_x = origin_x;
+                    store.inner_origin_y = origin_y;
                     store.total_w = total_w;
                     store.tab_rects = next_rects;
                     if rects_changed {
@@ -1562,6 +1665,9 @@ impl MainPanelView {
             .children(tab_elements);
 
         let track_pad = if is_solid { 2.0 } else { CAT_TRACK_PAD };
+        let fallback_capsule = lens_overlay.as_ref().filter(|l| !l.3).cloned();
+        let top_snell_lens = lens_overlay.filter(|l| l.3);
+
         let track = div()
             .relative()
             .flex_shrink_0()
@@ -1578,34 +1684,41 @@ impl MainPanelView {
                     .h(px(CAT_PILL_HEIGHT))
                     .flex()
                     .items_center()
-                    // Resting capsule with Q弹 press-swell fade-out & elastic release rebound
+                    // Resting capsule (hidden immediately during Windows strip capture & Snell drag)
                     .when_some(measured_active, |el, (target_x, target_w)| {
-                        let inner_pill = div()
+                        let base_pill = div()
                             .size_full()
                             .rounded_full()
                             .bg(rest_pill_bg)
                             .border_1()
                             .border_color(rest_pill_rim)
-                            .shadow(theme.control_lift_shadow())
-                            .with_spring(
-                                "cat-rest-swell",
-                                SpringAnimation::new(press_spring)
-                                    .to(if is_dragging && !is_solid { 1.0 } else { 0.0 }),
-                                |el, p| {
-                                    let dx = p * 4.0;
-                                    let dy = p * 2.5;
-                                    el.mt(px(-dy))
-                                        .mb(px(-dy))
-                                        .ml(px(-dx))
-                                        .mr(px(-dx))
-                                        .opacity((1.0 - p * 1.45).clamp(0.0, 1.0))
-                                },
-                            );
+                            .shadow(theme.control_lift_shadow());
+                        let inner_pill = if hide_rest_pill {
+                            base_pill.into_any_element()
+                        } else {
+                            base_pill
+                                .with_spring(
+                                    "cat-rest-swell",
+                                    SpringAnimation::new(press_spring)
+                                        .to(if is_dragging && !is_solid { 1.0 } else { 0.0 }),
+                                    |el, p| {
+                                        let dx = p * 4.0;
+                                        let dy = p * 2.5;
+                                        el.mt(px(-dy))
+                                            .mb(px(-dy))
+                                            .ml(px(-dx))
+                                            .mr(px(-dx))
+                                            .opacity((1.0 - p * 1.45).clamp(0.0, 1.0))
+                                    },
+                                )
+                                .into_any_element()
+                        };
                         el.child(
                             div()
                                 .absolute()
                                 .top(px(0.0))
                                 .h(px(CAT_PILL_HEIGHT))
+                                .opacity(if hide_rest_pill { 0.0 } else { 1.0 })
                                 .child(
                                     div().h(px(CAT_PILL_HEIGHT)).with_spring(
                                         "cat-slider-w",
@@ -1632,8 +1745,8 @@ impl MainPanelView {
                                 ),
                         )
                     })
-                    // Lifted Liquid Glass capsule rendered BEHIND the single 1.0x tab row (no zoom/clip!)
-                    .when_some(lens_overlay, |el, (lens_img, cx_pos, lens_w)| {
+                    // Fallback behind-text capsule (macOS/Linux without own-window capture)
+                    .when_some(fallback_capsule, |el, (lens_img, cx_pos, lens_w, _)| {
                         let left_px = cx_pos - lens_w * 0.5;
                         let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
                         el.child(
@@ -1655,7 +1768,7 @@ impl MainPanelView {
                                         ),
                                 )
                                 .with_spring(
-                                    "cat-lens-pop",
+                                    "cat-capsule-pop",
                                     SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
                                     move |el, p| {
                                         let swell_x = (1.0 - p) * -4.0;
@@ -1669,7 +1782,44 @@ impl MainPanelView {
                                 ),
                         )
                     })
-                    .child(tabs_row),
+                    .child(tabs_row)
+                    // Real Snell's-law refraction droplet ON TOP of tabs (Windows penetration ON/OFF)
+                    .when_some(top_snell_lens, |el, (lens_img, cx_pos, lens_w, _)| {
+                        let left_px = cx_pos - lens_w * 0.5;
+                        let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(left_px))
+                                .top(px(top_px))
+                                .w(px(lens_w))
+                                .h(px(CAT_LENS_HEIGHT))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-LENS_SHADOW_PAD))
+                                        .right(px(-LENS_SHADOW_PAD))
+                                        .top(px(-LENS_SHADOW_PAD))
+                                        .bottom(px(-LENS_SHADOW_PAD))
+                                        .child(
+                                            img(lens_img).size_full().object_fit(ObjectFit::Fill),
+                                        ),
+                                )
+                                .with_spring(
+                                    "cat-snell-pop",
+                                    SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
+                                    move |el, p| {
+                                        let swell_x = (1.0 - p) * -2.5;
+                                        let swell_y = (1.0 - p) * -2.0;
+                                        el.left(px(left_px - swell_x))
+                                            .top(px(top_px - swell_y))
+                                            .w(px((lens_w + swell_x * 2.0).max(20.0)))
+                                            .h(px((CAT_LENS_HEIGHT + swell_y * 2.0).max(20.0)))
+                                            .opacity((p * 2.2).clamp(0.0, 1.0))
+                                    },
+                                ),
+                        )
+                    }),
             );
 
         div()

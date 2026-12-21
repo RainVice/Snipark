@@ -159,20 +159,25 @@ pub fn capture_window_backdrop_downsampled(
     }
 }
 
-/// Captures the **actual rendered pixels of Snipark's own window** inset by `shadow_pad_logical`
-/// (in logical DIPs) so in-panel popovers (Source dropdown, Context menu, Category assign, Edit
-/// modal) blur and refract the real UI rows directly beneath them — never the desktop behind the
-/// window and never a fake proxy surface.
+/// Captures the **actual rendered pixels of Snipark's own window** so in-panel popovers and
+/// segmented/category Liquid Glass lenses refract the real UI underneath — never the desktop
+/// behind the window and never a fake proxy surface.
+///
+/// - When `local_subrect` is `None`: captures the full window interior inset by `shadow_pad_logical`
+///   (used by MainPanel popovers).
+/// - When `local_subrect` is `Some(rect)`: captures that exact window-local logical sub-rectangle
+///   relative to the HWND top-left (used by segmented controls and category strip Snell lenses).
 ///
 /// On Windows when `capture_excluded` is `true` (`WDA_EXCLUDEFROMCAPTURE`), briefly restores
 /// `WDA_NONE` for a single compositor frame (`DwmFlush`, guarded by a process-wide mutex + `Drop`
 /// guard so the background 20 FPS penetration loop never races and exclusion is always restored).
-/// Returns `None` on macOS/Linux (which keep a translucent frosted popover fallback).
+/// Returns `None` on macOS/Linux.
 pub fn capture_own_window_region_rgba(
     raw: RawWindowHandle,
     shadow_pad_logical: f32,
     scale_factor: f32,
     capture_excluded: bool,
+    local_subrect: Option<snipark_domain::Rect>,
 ) -> Option<BackdropRgba> {
     #[cfg(target_os = "windows")]
     {
@@ -181,11 +186,18 @@ pub fn capture_own_window_region_rgba(
             shadow_pad_logical,
             scale_factor,
             capture_excluded,
+            local_subrect,
         )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (raw, shadow_pad_logical, scale_factor, capture_excluded);
+        let _ = (
+            raw,
+            shadow_pad_logical,
+            scale_factor,
+            capture_excluded,
+            local_subrect,
+        );
         None
     }
 }

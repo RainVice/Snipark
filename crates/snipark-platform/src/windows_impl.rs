@@ -638,6 +638,7 @@ pub fn capture_own_window_region_rgba(
     shadow_pad_logical: f32,
     scale_factor: f32,
     capture_excluded: bool,
+    local_subrect: Option<Rect>,
 ) -> Option<BackdropRgba> {
     let RawWindowHandle::Win32(handle) = raw else {
         return None;
@@ -648,7 +649,6 @@ pub fn capture_own_window_region_rgba(
     } else {
         1.0
     };
-    let pad_px = (shadow_pad_logical.max(0.0) * scale).round() as i32;
 
     let _gate = CAPTURE_GATE.lock().ok()?;
     let mut rc = RECT::default();
@@ -662,11 +662,23 @@ pub fn capture_own_window_region_rgba(
     if !valid {
         return None;
     }
-    let inner_x = rc.left + pad_px;
-    let inner_y = rc.top + pad_px;
-    let inner_w = (rc.right - rc.left) - pad_px * 2;
-    let inner_h = (rc.bottom - rc.top) - pad_px * 2;
-    if inner_w < 16 || inner_h < 16 {
+
+    let (cap_x, cap_y, cap_w, cap_h) = if let Some(sub) = local_subrect {
+        let sx = rc.left + (sub.origin.x * scale).round() as i32;
+        let sy = rc.top + (sub.origin.y * scale).round() as i32;
+        let sw = (sub.size.width * scale).round() as i32;
+        let sh = (sub.size.height * scale).round() as i32;
+        (sx, sy, sw, sh)
+    } else {
+        let pad_px = (shadow_pad_logical.max(0.0) * scale).round() as i32;
+        (
+            rc.left + pad_px,
+            rc.top + pad_px,
+            (rc.right - rc.left) - pad_px * 2,
+            (rc.bottom - rc.top) - pad_px * 2,
+        )
+    };
+    if cap_w < 8 || cap_h < 8 {
         return None;
     }
 
@@ -708,10 +720,10 @@ pub fn capture_own_window_region_rgba(
     };
 
     capture_physical_rect_downsampled_rgba(
-        inner_x,
-        inner_y,
-        inner_w.clamp(16, 2560),
-        inner_h.clamp(16, 2560),
+        cap_x,
+        cap_y,
+        cap_w.clamp(8, 2560),
+        cap_h.clamp(8, 2560),
         960.0,
         1.0,
     )
