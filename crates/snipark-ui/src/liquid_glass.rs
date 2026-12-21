@@ -14,13 +14,16 @@ pub const GLASS_SHADOW_PAD: f32 = 20.0;
 #[cfg(not(target_os = "windows"))]
 pub const GLASS_SHADOW_PAD: f32 = 0.0;
 
-/// Crisp, underdamped Q弹 spring presets tuned for responsive Apple Liquid Glass feel
-/// (~155–195ms settle with a punchy ~7–9% elastic bounce, zero sluggish tail).
-pub const SPRING_PANEL_ENTER: SpringConfig = SpringConfig::new(980.0, 39.0, 1.0);
-pub const SPRING_BUBBLE_ENTER: SpringConfig = SpringConfig::new(1050.0, 40.0, 1.0);
-pub const SPRING_POPOVER_ENTER: SpringConfig = SpringConfig::new(1120.0, 42.0, 1.0);
-pub const SPRING_SLIDE_CAPSULE: SpringConfig = SpringConfig::new(720.0, 34.0, 1.0);
-pub const SPRING_TOGGLE_THUMB: SpringConfig = SpringConfig::new(780.0, 33.0, 1.0);
+/// Bouncy, underdamped Q弹 spring presets tuned for responsive Apple Liquid Glass feel
+/// (~180–240ms settle with crisp elastic overshoot, zero sluggish tail).
+pub const SPRING_PANEL_ENTER: SpringConfig = SpringConfig::new(880.0, 32.0, 1.0);
+pub const SPRING_BUBBLE_ENTER: SpringConfig = SpringConfig::new(920.0, 33.0, 1.0);
+pub const SPRING_POPOVER_ENTER: SpringConfig = SpringConfig::new(980.0, 34.0, 1.0);
+pub const SPRING_SLIDE_CAPSULE: SpringConfig = SpringConfig::new(620.0, 23.0, 1.0);
+pub const SPRING_TOGGLE_THUMB: SpringConfig = SpringConfig::new(660.0, 22.0, 1.0);
+/// Tactile jelly press/release spring (`ζ ≈ 0.40`) driving button press squash, droplet swell,
+/// and elastic rebound on release across all Liquid Glass controls.
+pub const SPRING_GLASS_PRESS: SpringConfig = SpringConfig::new(760.0, 22.0, 1.0);
 /// Crisper, subtly damped spring used when `GlassEngine::Solid` is selected.
 pub const SPRING_SOLID_SNAP: SpringConfig = SpringConfig::new(1150.0, 56.0, 1.0);
 
@@ -1140,23 +1143,14 @@ fn render_realtime_window_glass_bgra(
     out_bgra
 }
 
-/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex magnifying & edge-bending
-/// Liquid Glass lens droplet rendered ON TOP of a segmented control track while dragging.
+/// Synthesizes a crystal-clear Apple iOS 26 / macOS 26 Fresnel meniscus Liquid Glass lens shell
+/// rendered ON TOP of the `1.14×` magnified vector label layer inside segmented controls and the
+/// main panel category strip. Zero `BitBlt` self-capture required, so it works identically under
+/// Windows `WDA_EXCLUDEFROMCAPTURE` real-time penetration, snapshot compatibility mode, macOS, and
+/// Linux with 0-frame press latency.
 ///
-/// - When `strip_rgba` is `Some`: refracts the real captured text/track pixels directly (`1.13×`
-///   center magnification, strong rim bending `bendAmt = (1-t)^1.55 * 9.5`, RGB chromatic rim
-///   split, crisp top-left Fresnel specular crescent + bottom internal caustic) with `alpha == 255`
-///   inside the droplet and soft elevated shadow in [`LENS_SHADOW_PAD`].
-/// - When `strip_rgba` is `None` (macOS/Linux without screen capture): renders a crystal-clear
-///   translucent Fresnel lens overlay so underlying GPUI text remains razor sharp.
-/// - Returns `None` when `settings.engine == GlassEngine::Solid`.
-#[allow(clippy::too_many_arguments)]
+/// Returns `None` when `settings.engine == GlassEngine::Solid`.
 pub fn synthesize_segmented_lens_droplet(
-    strip_rgba: Option<&BackdropRgba>,
-    strip_w: f32,
-    strip_h: f32,
-    center_x: f32,
-    center_y: f32,
     lens_w: f32,
     lens_h: f32,
     is_dark: bool,
@@ -1169,35 +1163,6 @@ pub fn synthesize_segmented_lens_droplet(
     let cfg = settings.clamped();
     let refract_strength = 0.65 + (cfg.refraction as f32 / 100.0) * 0.65;
     let dispersion_strength = 0.50 + (cfg.dispersion as f32 / 100.0) * 0.90;
-
-    if let Some(strip) = strip_rgba {
-        let sw = strip.width as usize;
-        let sh = strip.height as usize;
-        if let Some(min_bytes) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4))
-            && sw >= 2
-            && sh >= 2
-            && strip.rgba.len() >= min_bytes
-            && strip_w.is_finite()
-            && strip_h.is_finite()
-            && strip_w > 1.0
-            && strip_h > 1.0
-        {
-            let scale_x = sw as f32 / strip_w;
-            let scale_y = sh as f32 / strip_h;
-            let data = strip.rgba.as_slice();
-            return render_snell_lens_image(
-                center_x,
-                center_y,
-                lens_w,
-                lens_h,
-                is_dark,
-                cfg.engine,
-                refract_strength,
-                dispersion_strength,
-                |lx, ly| sample_bilinear_rgba_255(data, sw, sh, lx * scale_x, ly * scale_y),
-            );
-        }
-    }
 
     render_translucent_fresnel_lens_image(
         lens_w,
@@ -1626,19 +1591,22 @@ fn render_translucent_fresnel_lens_image(
                 0.0
             };
 
-            // Crystal-clear center (~0.09 alpha), crisp Fresnel rim highlight
-            let core_a = if is_dark { 0.08 } else { 0.10 };
-            let rim_a = meniscus * (0.20 + 0.12 * refract_strength)
-                + rim_narrow * if is_dark { 0.36 } else { 0.48 }
-                + top_spec * (meniscus * 0.42 + rim_narrow * 0.46)
-                + bot_caustic * (meniscus * 0.24 + rim_narrow * 0.26);
+            // Crystal-clear optical dome core (~0.05 alpha) so magnified vector text stays razor
+            // sharp, framed by a lush curved Fresnel meniscus, specular crescent, bottom internal
+            // caustic, and RGB chromatic prism rim dispersion.
+            let core_a = if is_dark { 0.05 } else { 0.06 };
+            let rim_a = meniscus * (0.28 + 0.16 * refract_strength)
+                + rim_narrow * if is_dark { 0.48 } else { 0.62 }
+                + top_spec * (meniscus * 0.54 + rim_narrow * 0.56)
+                + bot_caustic * (meniscus * 0.34 + rim_narrow * 0.38);
 
             let side_prism =
-                nx * meniscus * dispersion_strength * if is_dark { 0.14 } else { 0.08 };
-            let rr = (0.96 + side_prism).clamp(0.0, 1.0);
-            let gg = 0.98f32;
-            let bb = (1.0 - side_prism).clamp(0.0, 1.0);
-            let alpha = (core_a + rim_a).clamp(0.0, 0.92) * aa;
+                nx * meniscus * dispersion_strength * if is_dark { 0.22 } else { 0.14 };
+            let top_tint = top_spec * 0.06;
+            let rr = (0.94 + side_prism + top_tint).clamp(0.0, 1.0);
+            let gg = (0.97 + top_tint * 0.7).clamp(0.0, 1.0);
+            let bb = (1.0 - side_prism * 0.85).clamp(0.0, 1.0);
+            let alpha = (core_a + rim_a).clamp(0.0, 0.94) * aa;
 
             out_bgra[idx] = (bb * 255.0).round() as u8;
             out_bgra[idx + 1] = (gg * 255.0).round() as u8;
@@ -1728,41 +1696,255 @@ fn sample_bilinear_rgb_u8(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [
     ]
 }
 
-#[inline]
-fn sample_bilinear_rgba_255(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [f32; 3] {
-    let cx = (fx - 0.5).clamp(0.0, (w - 1) as f32);
-    let cy = (fy - 0.5).clamp(0.0, (h - 1) as f32);
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let tx = cx - x0 as f32;
-    let ty = cy - y0 as f32;
-    let inv_tx = 1.0 - tx;
-    let inv_ty = 1.0 - ty;
-    let w00 = inv_tx * inv_ty;
-    let w10 = tx * inv_ty;
-    let w01 = inv_tx * ty;
-    let w11 = tx * ty;
+/// Visual descriptor for a single visible clipboard row used by [`synthesize_panel_proxy_surface`]
+/// so dropdowns, context menus, and modals refract the exact live row layout and icon tile colors
+/// directly underneath them without any `BitBlt` self-capture or `WDA_EXCLUDEFROMCAPTURE` conflicts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProxyRowSpec {
+    pub tile_rgb: [u8; 3],
+    pub selected: bool,
+    pub title_ratio: f32,
+    pub meta_ratio: f32,
+    pub is_code: bool,
+}
 
-    let i00 = (y0 * w + x0) * 4;
-    let i10 = (y0 * w + x1) * 4;
-    let i01 = (y1 * w + x0) * 4;
-    let i11 = (y1 * w + x1) * 4;
-    [
-        buf[i00] as f32 * w00
-            + buf[i10] as f32 * w10
-            + buf[i01] as f32 * w01
-            + buf[i11] as f32 * w11,
-        buf[i00 + 1] as f32 * w00
-            + buf[i10 + 1] as f32 * w10
-            + buf[i01 + 1] as f32 * w01
-            + buf[i11 + 1] as f32 * w11,
-        buf[i00 + 2] as f32 * w00
-            + buf[i10 + 2] as f32 * w10
-            + buf[i01 + 2] as f32 * w01
-            + buf[i11 + 2] as f32 * w11,
-    ]
+#[inline]
+fn fill_round_rect_rgba(
+    rgba: &mut [u8],
+    size: (usize, usize),
+    rect: [f32; 4],
+    radius: f32,
+    color_rgb: [u8; 3],
+    alpha: f32,
+) {
+    let (w, h) = size;
+    let [x0, y0, rw, rh] = rect;
+    let min_x = x0.floor().max(0.0) as usize;
+    let min_y = y0.floor().max(0.0) as usize;
+    let max_x = (x0 + rw).ceil().min(w as f32).max(0.0) as usize;
+    let max_y = (y0 + rh).ceil().min(h as f32).max(0.0) as usize;
+    let hx = rw * 0.5;
+    let hy = rh * 0.5;
+    let cx = x0 + hx;
+    let cy = y0 + hy;
+    let r = radius.min(hx).min(hy).max(0.0);
+    let cr = color_rgb[0] as f32;
+    let cg = color_rgb[1] as f32;
+    let cb = color_rgb[2] as f32;
+
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5 - cy;
+        let row = y * w;
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5 - cx;
+            let sd = sd_round_box(px, py, hx, hy, r);
+            if sd >= 1.0 {
+                continue;
+            }
+            let cov = ((1.0 - sd) * 0.5).clamp(0.0, 1.0) * alpha;
+            if cov <= 0.002 {
+                continue;
+            }
+            let idx = (row + x) * 4;
+            let inv = 1.0 - cov;
+            rgba[idx] = (rgba[idx] as f32 * inv + cr * cov)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + cg * cov)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + cb * cov)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+/// Synthesizes a 1:1 panel-coordinate proxy surface matching the visible MainPanel card
+/// (top search pill, category track, selected row + cobalt rail, colorful app icon tiles, and
+/// summary bars) so popovers optically refract the real UI content underneath on every OS and
+/// under Windows `WDA_EXCLUDEFROMCAPTURE` real-time penetration mode.
+pub fn synthesize_panel_proxy_surface(
+    panel_w: f32,
+    panel_h: f32,
+    list_top_y: f32,
+    row_height: f32,
+    rows: &[ProxyRowSpec],
+    is_dark: bool,
+    accent_rgb: [u8; 3],
+) -> BackdropRgba {
+    let w = panel_w.round().clamp(120.0, 640.0) as usize;
+    let h = panel_h.round().clamp(120.0, 560.0) as usize;
+    let sz = (w, h);
+    let mut rgba = vec![0u8; w * h * 4];
+
+    // Luminous tinted panel base matching Light / Dark Liquid Glass
+    for y in 0..h {
+        let v = y as f32 / h.max(1) as f32;
+        for x in 0..w {
+            let u = x as f32 / w.max(1) as f32;
+            let c = if is_dark {
+                lerp3([24.0, 30.0, 44.0], [16.0, 20.0, 32.0], u * 0.35 + v * 0.65)
+            } else {
+                lerp3(
+                    [246.0, 249.0, 255.0],
+                    [232.0, 238.0, 248.0],
+                    u * 0.35 + v * 0.65,
+                )
+            };
+            let idx = (y * w + x) * 4;
+            rgba[idx] = c[0].round() as u8;
+            rgba[idx + 1] = c[1].round() as u8;
+            rgba[idx + 2] = c[2].round() as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    let wf = w as f32;
+    let well_rgb = if is_dark {
+        [52, 60, 78]
+    } else {
+        [214, 222, 235]
+    };
+    let btn_rgb = if is_dark {
+        [72, 84, 106]
+    } else {
+        [255, 255, 255]
+    };
+    let title_rgb = if is_dark {
+        [226, 232, 240]
+    } else {
+        [45, 55, 72]
+    };
+    let meta_rgb = if is_dark {
+        [148, 163, 184]
+    } else {
+        [100, 116, 139]
+    };
+    let sel_rgb = if is_dark {
+        [48, 62, 86]
+    } else {
+        [218, 229, 248]
+    };
+
+    // Top bar search pill + action circles (approx y = 16..48)
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [12.0, 16.0, (wf - 196.0).max(80.0), 32.0],
+        16.0,
+        well_rgb,
+        0.52,
+    );
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [(wf - 178.0).max(96.0), 16.0, 92.0, 32.0],
+        16.0,
+        btn_rgb,
+        0.80,
+    );
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [(wf - 80.0).max(194.0), 16.0, 32.0, 32.0],
+        16.0,
+        btn_rgb,
+        0.80,
+    );
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [(wf - 44.0).max(230.0), 16.0, 32.0, 32.0],
+        16.0,
+        btn_rgb,
+        0.80,
+    );
+
+    // Category track pill bar (approx y = 57..91)
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [12.0, 57.0, (wf - 24.0).max(120.0), 34.0],
+        17.0,
+        well_rgb,
+        0.48,
+    );
+    fill_round_rect_rgba(
+        &mut rgba,
+        sz,
+        [15.0, 60.0, 52.0, 28.0],
+        14.0,
+        if is_dark {
+            [102, 118, 146]
+        } else {
+            [255, 255, 255]
+        },
+        0.92,
+    );
+
+    // Visible clipboard rows (aligned to exact panel coordinates)
+    let rh = row_height.max(24.0);
+    let text_max_w = (wf - 92.0).max(60.0);
+    for (i, row) in rows.iter().enumerate() {
+        let ry = list_top_y + i as f32 * rh;
+        if ry >= h as f32 {
+            break;
+        }
+        if row.selected {
+            fill_round_rect_rgba(
+                &mut rgba,
+                sz,
+                [8.0, ry + 2.0, (wf - 16.0).max(60.0), rh - 4.0],
+                8.0,
+                sel_rgb,
+                0.88,
+            );
+            fill_round_rect_rgba(
+                &mut rgba,
+                sz,
+                [10.5, ry + 11.0, 3.0, rh - 22.0],
+                1.5,
+                accent_rgb,
+                0.96,
+            );
+        }
+        // Vibrant 26x26 solid app icon tile (creates vivid optical refraction bends under menus!)
+        fill_round_rect_rgba(
+            &mut rgba,
+            sz,
+            [19.0, ry + (rh - 26.0) * 0.5, 26.0, 26.0],
+            7.0,
+            row.tile_rgb,
+            0.96,
+        );
+        let tw = (row.title_ratio.clamp(0.18, 0.92) * text_max_w).max(24.0);
+        let mw = (row.meta_ratio.clamp(0.14, 0.60) * text_max_w).max(18.0);
+        let title_col = if row.is_code { accent_rgb } else { title_rgb };
+        fill_round_rect_rgba(
+            &mut rgba,
+            sz,
+            [55.0, ry + 11.0, tw, 8.5],
+            4.0,
+            title_col,
+            if is_dark { 0.72 } else { 0.60 },
+        );
+        fill_round_rect_rgba(
+            &mut rgba,
+            sz,
+            [55.0, ry + 26.0, mw, 5.5],
+            2.75,
+            meta_rgb,
+            0.46,
+        );
+    }
+
+    BackdropRgba {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+    }
 }
 
 /// Synthesizes a borderless Liquid Glass backdrop for in-panel popover menus
@@ -1770,12 +1952,11 @@ fn sample_bilinear_rgba_255(buf: &[u8], w: usize, h: usize, fx: f32, fy: f32) ->
 /// Panel surface directly underneath the menu** (clipboard rows, icons, and text — NOT the desktop
 /// wallpaper behind the panel).
 ///
-/// - When `panel_surface` is provided (captured live from the visible `panel_w × panel_h` panel
-///   card right before opening the overlay): crops `[overlay_x - pad .. overlay_x + overlay_w + pad]`
-///   directly in 1:1 panel coordinates and runs `synthesize_liquid_glass_image` so underlying rows
-///   and colorful app badges optically bend along the curved meniscus rim while staying crisp.
-/// - When `panel_surface` is `None` (macOS/Linux without screen capture): renders a sculptural
-///   tonal crystal surface through the same optical engine.
+/// - When `panel_surface` is provided (from [`synthesize_panel_proxy_surface`] in 1:1 panel
+///   coordinates): crops `[overlay_x - pad .. overlay_x + overlay_w + pad]` and runs
+///   `synthesize_liquid_glass_image` so underlying rows and colorful app badges optically bend
+///   along the curved meniscus rim while staying crisp on every OS and penetration mode.
+/// - When `panel_surface` is `None`: renders a sculptural tonal frosted surface fallback.
 ///
 /// Returns `None` when `GlassEngine::Solid` is selected.
 #[allow(clippy::too_many_arguments)]
@@ -2697,111 +2878,74 @@ mod tests {
     }
 
     #[test]
-    fn segmented_lens_droplet_refracts_strip_and_translucent_fallback() {
-        // Build a 240x68 (2x of 120x34) strip with a vivid emerald center band around x = 60
-        let sw = 240u32;
-        let sh = 68u32;
-        let mut rgba = vec![0u8; (sw * sh * 4) as usize];
-        for y in 0..sh {
-            for x in 0..sw {
-                let idx = ((y * sw + x) as usize) * 4;
-                if (90..150).contains(&x) && (14..54).contains(&y) {
-                    rgba[idx] = 20;
-                    rgba[idx + 1] = 225;
-                    rgba[idx + 2] = 65;
-                } else {
-                    rgba[idx] = 30;
-                    rgba[idx + 1] = 34;
-                    rgba[idx + 2] = 48;
-                }
-                rgba[idx + 3] = 255;
-            }
-        }
-        let strip = BackdropRgba {
-            width: sw,
-            height: sh,
-            rgba,
-        };
-
+    fn segmented_lens_droplet_produces_crystal_center_and_specular_rim() {
         for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
             let cfg = GlassSettings {
                 engine,
                 ..GlassSettings::default()
             };
-            // Captured strip mode: opaque refracted pixels inside droplet
-            let refracted = synthesize_segmented_lens_droplet(
-                Some(&strip),
-                120.0,
-                34.0,
-                60.0,
-                17.0,
-                68.0,
-                34.0,
-                false,
-                &cfg,
-            )
-            .expect("refracted segmented lens");
-            let sz = refracted.size(0);
-            let bytes = refracted.as_bytes(0).expect("lens bytes");
-            assert_eq!(
-                bytes[3], 0,
-                "outer shadow margin corner (0,0) must be transparent"
-            );
-            let c_idx =
-                ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
-            assert_eq!(
-                bytes[c_idx + 3],
-                255,
-                "captured strip lens interior must be alpha == 255"
-            );
-            let g = bytes[c_idx + 1];
-            let r = bytes[c_idx + 2];
-            assert!(
-                g > r.saturating_add(50),
-                "segmented lens center should refract emerald strip pixels (g={g}, r={r})"
-            );
-
-            // Fallback mode (`strip_rgba = None`, macOS/Linux): crystal-clear center + specular rim
-            let fallback = synthesize_segmented_lens_droplet(
-                None, 120.0, 34.0, 60.0, 17.0, 68.0, 34.0, true, &cfg,
-            )
-            .expect("fallback Fresnel lens");
-            let f_sz = fallback.size(0);
-            let f_bytes = fallback.as_bytes(0).expect("fallback bytes");
-            assert_eq!(f_bytes[3], 0);
-            let fc_x = f_sz.width.0 as usize / 2;
-            let fc_y = f_sz.height.0 as usize / 2;
-            let center_a = f_bytes[(fc_y * f_sz.width.0 as usize + fc_x) * 4 + 3];
-            assert!(
-                center_a <= 65,
-                "fallback Fresnel lens center must stay crystal-clear, got alpha={center_a}"
-            );
-            // Top rim inside droplet (LENS_SHADOW_PAD * 2px + 2px from top) should be brighter than center
-            let top_rim_y = (LENS_SHADOW_PAD * 2.0) as usize + 2;
-            let rim_a = f_bytes[(top_rim_y * f_sz.width.0 as usize + fc_x) * 4 + 3];
-            assert!(
-                rim_a > center_a.saturating_add(30),
-                "top Fresnel specular rim (a={rim_a}) must clearly outshine crystal center (a={center_a})"
-            );
+            for is_dark in [false, true] {
+                let lens = synthesize_segmented_lens_droplet(68.0, 34.0, is_dark, &cfg)
+                    .expect("Fresnel meniscus lens shell");
+                let sz = lens.size(0);
+                let bytes = lens.as_bytes(0).expect("lens bytes");
+                assert_eq!(bytes[3], 0, "outer shadow corner must be transparent");
+                let cx = sz.width.0 as usize / 2;
+                let cy = sz.height.0 as usize / 2;
+                let center_a = bytes[(cy * sz.width.0 as usize + cx) * 4 + 3];
+                assert!(
+                    center_a <= 36,
+                    "center must stay crystal-clear for 1.14x magnified vector text (a={center_a})"
+                );
+                let top_rim_y = (LENS_SHADOW_PAD * 2.0) as usize + 2;
+                let rim_a = bytes[(top_rim_y * sz.width.0 as usize + cx) * 4 + 3];
+                assert!(
+                    rim_a > center_a.saturating_add(70),
+                    "top Fresnel specular rim (a={rim_a}) must clearly outshine core (a={center_a})"
+                );
+            }
         }
 
         let solid = GlassSettings {
             engine: GlassEngine::Solid,
             ..GlassSettings::default()
         };
+        assert!(synthesize_segmented_lens_droplet(68.0, 34.0, false, &solid).is_none());
+    }
+
+    #[test]
+    fn panel_proxy_surface_encodes_rows_and_icon_tiles_for_popover_refraction() {
+        let rows = [
+            ProxyRowSpec {
+                tile_rgb: [225, 29, 72], // vivid crimson app tile
+                selected: true,
+                title_ratio: 0.70,
+                meta_ratio: 0.35,
+                is_code: false,
+            },
+            ProxyRowSpec {
+                tile_rgb: [13, 148, 136], // vivid teal image tile
+                selected: false,
+                title_ratio: 0.55,
+                meta_ratio: 0.28,
+                is_code: true,
+            },
+        ];
+        let proxy =
+            synthesize_panel_proxy_surface(480.0, 440.0, 100.0, 44.0, &rows, false, [37, 99, 235]);
+        assert_eq!(proxy.width, 480);
+        assert_eq!(proxy.height, 440);
+        // Check crimson icon tile center at row 0: x=32, y=100 + 22 = 122
+        let tile0_idx = (122usize * 480 + 32) * 4;
         assert!(
-            synthesize_segmented_lens_droplet(
-                Some(&strip),
-                120.0,
-                34.0,
-                60.0,
-                17.0,
-                68.0,
-                34.0,
-                false,
-                &solid,
-            )
-            .is_none()
+            proxy.rgba[tile0_idx] > proxy.rgba[tile0_idx + 1].saturating_add(80),
+            "row 0 tile should preserve vivid crimson tint for menu refraction"
+        );
+        // Check teal icon tile center at row 1: x=32, y=144 + 22 = 166
+        let tile1_idx = (166usize * 480 + 32) * 4;
+        assert!(
+            proxy.rgba[tile1_idx + 1] > proxy.rgba[tile1_idx].saturating_add(60),
+            "row 1 tile should preserve vivid teal tint for menu refraction"
         );
     }
 

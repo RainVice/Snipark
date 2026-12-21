@@ -13,20 +13,18 @@ use gpui::{
 use snipark_application::TranslationViewState;
 use snipark_domain::{
     CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
-    Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceConfidence, SourceFilter,
-    SystemCategory,
+    Point, PreviewDisplayMode, ResolvedLocale, SourceConfidence, SourceFilter, SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
-use snipark_platform::{
-    BackdropRgba, capture_screen_region_rgba, capture_window_backdrop_downsampled,
-};
+use snipark_platform::capture_window_backdrop_downsampled;
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile,
-    SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
-    backdrop_fingerprint, measure_average_luminance, synthesize_live_window_glass,
-    synthesize_popover_glass_image, synthesize_segmented_lens_droplet,
+    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, ProxyRowSpec, RealtimeGlassProfile,
+    SPRING_GLASS_PRESS, SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE,
+    SPRING_SOLID_SNAP, backdrop_fingerprint, measure_average_luminance,
+    synthesize_live_window_glass, synthesize_panel_proxy_surface, synthesize_popover_glass_image,
+    synthesize_segmented_lens_droplet,
 };
 use crate::preview_view::{
     content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
@@ -44,8 +42,8 @@ use crate::workspace::{
 const CAT_TRACK_HEIGHT: f32 = 34.0;
 const CAT_TRACK_PAD: f32 = 3.0;
 const CAT_PILL_HEIGHT: f32 = 28.0;
-const CAT_LENS_HEIGHT: f32 = 34.0;
-const CAT_STRIP_CAPTURE_PAD: f32 = 12.0;
+const CAT_LENS_HEIGHT: f32 = 36.0;
+const CAT_LENS_MAG: f32 = 1.14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveOverlay {
@@ -67,22 +65,18 @@ enum OverlayKindTag {
 #[derive(Clone, Default)]
 struct CategoryTrackLayout {
     inner_origin_x: f32,
-    inner_origin_y: f32,
     total_w: f32,
     tab_rects: Vec<(f32, f32)>,
 }
 
 struct CategoryLensCache {
-    key: (i32, i32, GlassSettings, bool),
+    key: (i32, GlassSettings, bool),
     image: Option<Arc<RenderImage>>,
 }
 
 struct ActiveCategoryDrag {
-    drag_id: u64,
     inner_origin_x: f32,
     total_w: f32,
-    strip_w: f32,
-    strip_h: f32,
     rects: Vec<(f32, f32)>,
     filters: Vec<CategoryFilter>,
     initial_idx: usize,
@@ -91,13 +85,11 @@ struct ActiveCategoryDrag {
     pill_w: f32,
     start_x: f32,
     moved: bool,
-    strip_capture_pending: bool,
-    strip: Option<BackdropRgba>,
     cached_lens: Option<CategoryLensCache>,
 }
 
 struct OverlayGlassCache {
-    key: (OverlayKindTag, u32, GlassSettings, bool),
+    key: (OverlayKindTag, u32, usize, usize, GlassSettings, bool),
     image: Option<Arc<RenderImage>>,
 }
 
@@ -110,15 +102,12 @@ pub struct MainPanelView {
     edit_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     overlay: ActiveOverlay,
-    /// Live snapshot of the visible MainPanel card captured right before opening any overlay so
-    /// dropdowns and context menus refract the actual clipboard rows directly underneath them.
-    live_panel_surface: Option<BackdropRgba>,
     overlay_glass_cache: Option<OverlayGlassCache>,
     /// Measured window-local origin & `(left_offset, width)` for each category tab so the resting
-    /// capsule and Snell's-law drag lens align pixel-accurately over variable-width tabs.
+    /// capsule and dual-layer optical drag lens align pixel-accurately over variable-width tabs.
     cat_layout: Rc<RefCell<CategoryTrackLayout>>,
     cat_drag: Option<ActiveCategoryDrag>,
-    cat_drag_seq: u64,
+    pressed_btn: Option<&'static str>,
     _live_glass_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -509,11 +498,10 @@ impl MainPanelView {
             edit_input,
             list_scroll: UniformListScrollHandle::new(),
             overlay: ActiveOverlay::None,
-            live_panel_surface: None,
             overlay_glass_cache: None,
             cat_layout: Rc::new(RefCell::new(CategoryTrackLayout::default())),
             cat_drag: None,
-            cat_drag_seq: 0,
+            pressed_btn: None,
             _live_glass_task: Some(live_glass_task),
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
         }
@@ -522,31 +510,11 @@ impl MainPanelView {
     fn set_overlay(&mut self, next: ActiveOverlay, cx: &mut Context<Self>) {
         if matches!(next, ActiveOverlay::None) {
             self.overlay = ActiveOverlay::None;
-            self.live_panel_surface = None;
             self.overlay_glass_cache = None;
             cx.notify();
             return;
         }
         self.cat_drag = None;
-        // Capture the live composited MainPanel card BEFORE the overlay renders when Snipark is
-        // visible to capture APIs. Under WDA_EXCLUDEFROMCAPTURE, skip BitBlt so desktop wallpaper
-        // never leaks into popovers and let translucent frosted popover glass show live rows.
-        if matches!(self.overlay, ActiveOverlay::None) {
-            let (panel_rect, scale, is_glass, capture_excluded) = {
-                let ws = self.workspace.read(cx);
-                (
-                    ws.panel_bounds,
-                    ws.target_scale,
-                    ws.settings.glass.engine != GlassEngine::Solid,
-                    ws.panel_capture_excluded,
-                )
-            };
-            self.live_panel_surface = if is_glass && !capture_excluded {
-                capture_screen_region_rgba(panel_rect, scale)
-            } else {
-                None
-            };
-        }
         self.overlay = next;
         self.overlay_glass_cache = None;
         cx.notify();
@@ -601,6 +569,9 @@ impl MainPanelView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pressed_btn.take().is_some() {
+            cx.notify();
+        }
         self.finish_category_drag(cx);
     }
 
@@ -638,17 +609,74 @@ impl MainPanelView {
         is_dark: bool,
         cx: &Context<Self>,
     ) -> Option<Arc<RenderImage>> {
-        let key = (tag, overlay_h.round().max(1.0) as u32, *glass, is_dark);
+        if glass.engine == GlassEngine::Solid {
+            self.overlay_glass_cache = None;
+            return None;
+        }
+        let top_idx = self
+            .list_scroll
+            .0
+            .borrow()
+            .base_handle
+            .logical_scroll_top()
+            .0;
+        let ws = self.workspace.read(cx);
+        let key = (
+            tag,
+            overlay_h.round().max(1.0) as u32,
+            top_idx,
+            ws.selected_index,
+            *glass,
+            is_dark,
+        );
         if let Some(cache) = &self.overlay_glass_cache
             && cache.key == key
         {
             return cache.image.clone();
         }
-        let ws = self.workspace.read(cx);
+        let theme = if is_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
+        let panel_w = ws.panel_bounds.size.width.max(320.0);
+        let panel_h = ws.panel_bounds.size.height.max(320.0);
+        let rows: Vec<ProxyRowSpec> = ws
+            .entries
+            .iter()
+            .enumerate()
+            .skip(top_idx)
+            .take(12)
+            .map(|(ix, entry)| {
+                let app_key = entry
+                    .matched_occurrence(&ws.source_filter)
+                    .and_then(|o| o.app.as_ref().map(|a| a.app_key.as_str()))
+                    .unwrap_or("unknown");
+                let (tile_hsla, _) = theme.app_tile_style(app_key, entry.kind);
+                let title_ratio = (entry.summary.chars().count() as f32 / 42.0).clamp(0.24, 0.88);
+                let meta_ratio = (0.20 + (ix % 4) as f32 * 0.08).clamp(0.20, 0.50);
+                ProxyRowSpec {
+                    tile_rgb: hsla_to_rgb_u8(tile_hsla),
+                    selected: ix == ws.selected_index,
+                    title_ratio,
+                    meta_ratio,
+                    is_code: entry.kind == ContentKind::Code,
+                }
+            })
+            .collect();
+        let proxy = synthesize_panel_proxy_surface(
+            panel_w,
+            panel_h,
+            100.0,
+            DEFAULT_ROW_HEIGHT,
+            &rows,
+            is_dark,
+            hsla_to_rgb_u8(theme.accent),
+        );
         let image = synthesize_popover_glass_image(
-            self.live_panel_surface.as_ref(),
-            ws.panel_bounds.size.width,
-            ws.panel_bounds.size.height,
+            Some(&proxy),
+            panel_w,
+            panel_h,
             overlay_x,
             overlay_y,
             overlay_w,
@@ -1038,7 +1066,7 @@ impl MainPanelView {
                         )
                     }),
             )
-            // Crisp native vector glass source filter button
+            // Crisp native vector glass source filter button with Q弹 press bounce
             .child({
                 let fg_color = if has_source_filter {
                     theme.text_on_accent
@@ -1055,43 +1083,26 @@ impl MainPanelView {
                 } else {
                     theme.text_tertiary
                 };
+                let press_spring = if is_solid {
+                    SPRING_SOLID_SNAP
+                } else {
+                    SPRING_GLASS_PRESS
+                };
+                let src_pressed = self.pressed_btn == Some("source-filter-btn");
                 div()
                     .id("source-filter-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
                     .max_w(px(116.0))
                     .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(5.0))
-                    .border_1()
-                    .border_color(if has_source_filter {
-                        theme.accent
-                    } else {
-                        btn_rim
-                    })
-                    .bg(if has_source_filter {
-                        theme.accent
-                    } else {
-                        btn_bg
-                    })
-                    .hover(move |s| {
-                        if has_source_filter {
-                            s.opacity(0.92)
-                        } else {
-                            s.bg(btn_hover)
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(fg_color)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
+                            this.pressed_btn = Some("source-filter-btn");
                             let next = if matches!(this.overlay, ActiveOverlay::SourceDropdown) {
                                 ActiveOverlay::None
                             } else {
@@ -1102,90 +1113,186 @@ impl MainPanelView {
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
+                            .h(px(32.0))
+                            .max_w(px(116.0))
+                            .px(px(10.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(Icon::Filter, 12.0, icon_color)),
-                    )
-                    .child(div().min_w_0().truncate().child(source_label))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::ChevronDown, 11.0, chevron_color)),
+                            .gap(px(5.0))
+                            .border_1()
+                            .border_color(if has_source_filter {
+                                theme.accent
+                            } else {
+                                btn_rim
+                            })
+                            .bg(if has_source_filter {
+                                theme.accent
+                            } else {
+                                btn_bg
+                            })
+                            .hover(move |s| {
+                                if has_source_filter {
+                                    s.opacity(0.92)
+                                } else {
+                                    s.bg(btn_hover)
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(fg_color)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(Icon::Filter, 12.0, icon_color)),
+                            )
+                            .child(div().min_w_0().truncate().child(source_label))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(Icon::ChevronDown, 11.0, chevron_color)),
+                            )
+                            .with_spring(
+                                "source-btn-press",
+                                SpringAnimation::new(press_spring).to(if src_pressed {
+                                    1.0
+                                } else {
+                                    0.0
+                                }),
+                                |el, p| {
+                                    el.h(px((32.0 - p * 3.5).max(26.0)))
+                                        .px(px((10.0 - p * 1.8).max(6.5)))
+                                },
+                            ),
                     )
             })
-            // Strictly centered circular Pin button
-            .child(
+            // Strictly centered circular Pin button with Q弹 press bounce
+            .child({
+                let press_spring = if is_solid {
+                    SPRING_SOLID_SNAP
+                } else {
+                    SPRING_GLASS_PRESS
+                };
+                let pin_pressed = self.pressed_btn == Some("pin-window-btn");
                 div()
                     .id("pin-window-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
-                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border_1()
-                    .border_color(if pinned_win { theme.accent } else { btn_rim })
-                    .bg(if pinned_win { theme.accent } else { btn_bg })
-                    .hover(move |s| {
-                        if pinned_win {
-                            s.opacity(0.90)
-                        } else {
-                            s.bg(btn_hover)
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        ws_pin.update(cx, |ws, cx| {
-                            let mut next = ws.settings.clone();
-                            next.pinned_window = !next.pinned_window;
-                            ws.apply_settings(next, false, cx);
-                        });
-                    })
-                    .child(div().flex().items_center().justify_center().child(icon(
-                        if pinned_win {
-                            Icon::PinFilled
-                        } else {
-                            Icon::Pin
-                        },
-                        14.0,
-                        if pinned_win {
-                            theme.text_on_accent
-                        } else {
-                            theme.text_secondary
-                        },
-                    ))),
-            )
-            // Strictly centered circular Settings button
-            .child(
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pressed_btn = Some("pin-window-btn");
+                            ws_pin.update(cx, |ws, cx| {
+                                let mut next = ws.settings.clone();
+                                next.pinned_window = !next.pinned_window;
+                                ws.apply_settings(next, false, cx);
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if pinned_win { theme.accent } else { btn_rim })
+                            .bg(if pinned_win { theme.accent } else { btn_bg })
+                            .hover(move |s| {
+                                if pinned_win {
+                                    s.opacity(0.90)
+                                } else {
+                                    s.bg(btn_hover)
+                                }
+                            })
+                            .child(div().flex().items_center().justify_center().child(icon(
+                                if pinned_win {
+                                    Icon::PinFilled
+                                } else {
+                                    Icon::Pin
+                                },
+                                14.0,
+                                if pinned_win {
+                                    theme.text_on_accent
+                                } else {
+                                    theme.text_secondary
+                                },
+                            )))
+                            .with_spring(
+                                "pin-btn-press",
+                                SpringAnimation::new(press_spring).to(if pin_pressed {
+                                    1.0
+                                } else {
+                                    0.0
+                                }),
+                                |el, p| el.size(px((32.0 - p * 3.8).max(24.0))),
+                            ),
+                    )
+            })
+            // Strictly centered circular Settings button with Q弹 press bounce
+            .child({
+                let press_spring = if is_solid {
+                    SPRING_SOLID_SNAP
+                } else {
+                    SPRING_GLASS_PRESS
+                };
+                let cfg_pressed = self.pressed_btn == Some("open-settings-btn");
                 div()
                     .id("open-settings-btn")
                     .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
-                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border_1()
-                    .border_color(btn_rim)
-                    .bg(btn_bg)
-                    .hover(move |s| s.bg(btn_hover))
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        open_settings_window(ws_cfg.clone(), cx);
-                    })
-                    .child(div().flex().items_center().justify_center().child(icon(
-                        Icon::Settings,
-                        14.0,
-                        theme.text_secondary,
-                    ))),
-            )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pressed_btn = Some("open-settings-btn");
+                            cx.notify();
+                            open_settings_window(ws_cfg.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(btn_rim)
+                            .bg(btn_bg)
+                            .hover(move |s| s.bg(btn_hover))
+                            .child(div().flex().items_center().justify_center().child(icon(
+                                Icon::Settings,
+                                14.0,
+                                theme.text_secondary,
+                            )))
+                            .with_spring(
+                                "settings-btn-press",
+                                SpringAnimation::new(press_spring).to(if cfg_pressed {
+                                    1.0
+                                } else {
+                                    0.0
+                                }),
+                                |el, p| el.size(px((32.0 - p * 3.8).max(24.0))),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 
@@ -1250,59 +1357,60 @@ impl MainPanelView {
             .map(|d| d.hover_idx)
             .unwrap_or(active_idx);
 
-        // Synthesize Snell's-law magnifying & edge-bending lens droplet when dragging in Glass mode
-        let lens_overlay: Option<(Arc<RenderImage>, f32, f32)> = if !is_solid
-            && let Some(drag) = self.cat_drag.as_mut()
-            && !drag.strip_capture_pending
-        {
-            let lens_w = (drag.pill_w + 8.0).max(34.0);
-            let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
-            let center_x = pill_cx_inner + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
-            let center_y = CAT_PILL_HEIGHT * 0.5 + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
-            let cache_key = (
-                (center_x * 2.0).round() as i32,
-                (lens_w * 2.0).round() as i32,
-                glass_settings,
-                theme.is_dark,
-            );
-            let cached_img = if let Some(ref cache) = drag.cached_lens
-                && cache.key == cache_key
-            {
-                cache.image.clone()
-            } else {
-                let built = synthesize_segmented_lens_droplet(
-                    drag.strip.as_ref(),
-                    drag.strip_w,
-                    drag.strip_h,
-                    center_x,
-                    center_y,
-                    lens_w,
-                    CAT_LENS_HEIGHT,
-                    theme.is_dark,
-                    &glass_settings,
-                );
-                drag.cached_lens = Some(CategoryLensCache {
-                    key: cache_key,
-                    image: built.clone(),
-                });
-                built
-            };
-            cached_img.map(|img_arc| (img_arc, pill_cx_inner - lens_w * 0.5, lens_w))
-        } else {
-            None
-        };
+        let tab_metas: Vec<(String, Option<gpui::Hsla>)> = tabs
+            .iter()
+            .map(|(_, label, color_hex, _)| {
+                let dot = color_hex
+                    .as_deref()
+                    .map(|hex| theme.parse_hex_or_accent(hex));
+                (label.clone(), dot)
+            })
+            .collect();
 
+        // Synthesize zero-BitBlt Fresnel meniscus lens shell when dragging in Glass mode
+        let lens_overlay: Option<(Arc<RenderImage>, f32, f32)> =
+            if !is_solid && let Some(drag) = self.cat_drag.as_mut() {
+                let lens_w = (drag.pill_w + 12.0).max(38.0);
+                let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
+                let cache_key = ((lens_w * 2.0).round() as i32, glass_settings, theme.is_dark);
+                let cached_img = if let Some(ref cache) = drag.cached_lens
+                    && cache.key == cache_key
+                {
+                    cache.image.clone()
+                } else {
+                    let built = synthesize_segmented_lens_droplet(
+                        lens_w,
+                        CAT_LENS_HEIGHT,
+                        theme.is_dark,
+                        &glass_settings,
+                    );
+                    drag.cached_lens = Some(CategoryLensCache {
+                        key: cache_key,
+                        image: built.clone(),
+                    });
+                    built
+                };
+                cached_img.map(|img_arc| (img_arc, pill_cx_inner, lens_w))
+            } else {
+                None
+            };
+
+        let measured_rects = {
+            let layout = self.cat_layout.borrow();
+            if layout.tab_rects.len() == tab_count {
+                Some(layout.tab_rects.clone())
+            } else {
+                None
+            }
+        };
         let measured_active: Option<(f32, f32)> = self
             .cat_drag
             .as_ref()
             .map(|d| (d.pill_x, d.pill_w))
             .or_else(|| {
-                let layout = self.cat_layout.borrow();
-                if layout.tab_rects.len() == tab_count {
-                    layout.tab_rects.get(active_idx).copied()
-                } else {
-                    None
-                }
+                measured_rects
+                    .as_ref()
+                    .and_then(|rects| rects.get(active_idx).copied())
             });
 
         let has_slider = measured_active.is_some();
@@ -1310,6 +1418,11 @@ impl MainPanelView {
             SPRING_SOLID_SNAP
         } else {
             SPRING_SLIDE_CAPSULE
+        };
+        let press_spring = if is_solid {
+            SPRING_SOLID_SNAP
+        } else {
+            SPRING_GLASS_PRESS
         };
         let playback = if is_dragging {
             SpringPlayback::Completed
@@ -1326,6 +1439,11 @@ impl MainPanelView {
             theme.divider
         } else {
             theme.glass_btn_rim
+        };
+        let lens_bed_bg = if theme.is_dark {
+            gpui::rgba(0x1D2535F0)
+        } else {
+            gpui::rgba(0xF1F5FCF2)
         };
 
         let mut tab_elements = Vec::with_capacity(tab_count);
@@ -1372,27 +1490,15 @@ impl MainPanelView {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             let layout = this.cat_layout.borrow().clone();
                             if layout.tab_rects.len() == tab_count
                                 && let Some(&(pill_x, pill_w)) = layout.tab_rects.get(idx)
                             {
-                                this.cat_drag_seq = this.cat_drag_seq.wrapping_add(1);
-                                let drag_id = this.cat_drag_seq;
-                                let strip_w =
-                                    layout.total_w + (CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD) * 2.0;
-                                let strip_h = CAT_TRACK_HEIGHT + CAT_STRIP_CAPTURE_PAD * 2.0;
-                                let capture_excluded =
-                                    this.workspace.read(cx).panel_capture_excluded;
-                                let need_capture =
-                                    !is_solid && cfg!(target_os = "windows") && !capture_excluded;
                                 this.cat_drag = Some(ActiveCategoryDrag {
-                                    drag_id,
                                     inner_origin_x: layout.inner_origin_x,
                                     total_w: layout.total_w,
-                                    strip_w,
-                                    strip_h,
                                     rects: layout.tab_rects,
                                     filters: filters_for_tab.clone(),
                                     initial_idx: idx,
@@ -1401,54 +1507,8 @@ impl MainPanelView {
                                     pill_w,
                                     start_x: ev.position.x.as_f32(),
                                     moved: false,
-                                    strip_capture_pending: need_capture,
-                                    strip: None,
                                     cached_lens: None,
                                 });
-                                if need_capture {
-                                    let weak_self = cx.entity().downgrade();
-                                    let track_origin_x = layout.inner_origin_x - CAT_TRACK_PAD;
-                                    let track_origin_y = layout.inner_origin_y - CAT_TRACK_PAD;
-                                    // Wait 1 full present cycle (`on_next_frame` runs before
-                                    // `window.draw()/present()`), so Frame 1 presents the
-                                    // pill-free track cleanly before BitBlt captures the strip.
-                                    window.on_next_frame(move |window, _cx| {
-                                        window.on_next_frame(move |window, cx| {
-                                            let still_active = weak_self
-                                                .read_with(cx, |this, _| {
-                                                    this.cat_drag
-                                                        .as_ref()
-                                                        .is_some_and(|d| d.drag_id == drag_id)
-                                                })
-                                                .unwrap_or(false);
-                                            if !still_active {
-                                                return;
-                                            }
-                                            let win_origin = window.bounds().origin;
-                                            let scale = window.scale_factor();
-                                            let capture_rect = Rect::new(
-                                                win_origin.x.as_f32() + track_origin_x
-                                                    - CAT_STRIP_CAPTURE_PAD,
-                                                win_origin.y.as_f32() + track_origin_y
-                                                    - CAT_STRIP_CAPTURE_PAD,
-                                                strip_w,
-                                                strip_h,
-                                            );
-                                            let captured =
-                                                capture_screen_region_rgba(capture_rect, scale);
-                                            let _ = weak_self.update(cx, |this, cx| {
-                                                if let Some(drag) = this.cat_drag.as_mut()
-                                                    && drag.drag_id == drag_id
-                                                {
-                                                    drag.strip = captured;
-                                                    drag.strip_capture_pending = false;
-                                                    drag.cached_lens = None;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        });
-                                    });
-                                }
                                 cx.notify();
                             } else {
                                 let ws_c = this.workspace.clone();
@@ -1482,7 +1542,6 @@ impl MainPanelView {
                     return;
                 }
                 let origin_x = bounds[0].origin.x.as_f32();
-                let origin_y = bounds[0].origin.y.as_f32();
                 let next_rects: Vec<(f32, f32)> = bounds
                     .iter()
                     .map(|b| (b.origin.x.as_f32() - origin_x, b.size.width.as_f32()))
@@ -1500,14 +1559,12 @@ impl MainPanelView {
                             .zip(next_rects.iter())
                             .any(|(a, b)| (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5);
                     let o_chg = (prev.inner_origin_x - origin_x).abs() > 0.5
-                        || (prev.inner_origin_y - origin_y).abs() > 0.5
                         || (prev.total_w - total_w).abs() > 0.5;
                     (r_chg, o_chg)
                 };
                 if rects_changed || origin_changed {
                     let mut store = layout_store.borrow_mut();
                     store.inner_origin_x = origin_x;
-                    store.inner_origin_y = origin_y;
                     store.total_w = total_w;
                     store.tab_rects = next_rects;
                     if rects_changed {
@@ -1517,7 +1574,6 @@ impl MainPanelView {
             })
             .children(tab_elements);
 
-        let hide_rest_pill = is_dragging && !is_solid;
         let track_pad = if is_solid { 2.0 } else { CAT_TRACK_PAD };
         let track = div()
             .relative()
@@ -1535,7 +1591,7 @@ impl MainPanelView {
                     .h(px(CAT_PILL_HEIGHT))
                     .flex()
                     .items_center()
-                    // Fixed-height resting pill (strictly top(0) h(28px), ZERO vertical wobble)
+                    // Resting capsule with Q弹 press-swell fade-out & elastic release rebound
                     .when_some(measured_active, |el, (target_x, target_w)| {
                         let inner_pill = div()
                             .size_full()
@@ -1543,13 +1599,26 @@ impl MainPanelView {
                             .bg(rest_pill_bg)
                             .border_1()
                             .border_color(rest_pill_rim)
-                            .shadow(theme.control_lift_shadow());
+                            .shadow(theme.control_lift_shadow())
+                            .with_spring(
+                                "cat-rest-swell",
+                                SpringAnimation::new(press_spring)
+                                    .to(if is_dragging && !is_solid { 1.0 } else { 0.0 }),
+                                |el, p| {
+                                    let dx = p * 4.0;
+                                    let dy = p * 2.5;
+                                    el.mt(px(-dy))
+                                        .mb(px(-dy))
+                                        .ml(px(-dx))
+                                        .mr(px(-dx))
+                                        .opacity((1.0 - p * 1.45).clamp(0.0, 1.0))
+                                },
+                            );
                         el.child(
                             div()
                                 .absolute()
                                 .top(px(0.0))
                                 .h(px(CAT_PILL_HEIGHT))
-                                .when(hide_rest_pill, |el| el.opacity(0.0))
                                 .child(
                                     div().h(px(CAT_PILL_HEIGHT)).with_spring(
                                         "cat-slider-w",
@@ -1569,7 +1638,7 @@ impl MainPanelView {
                                         let stretch = if is_solid || is_dragging {
                                             0.0
                                         } else {
-                                            ((x - target_x).abs() * 0.12).min(6.0)
+                                            ((x - target_x).abs() * 0.14).min(7.0)
                                         };
                                         el.left(px((x - stretch * 0.5).max(0.0))).pr(px(stretch))
                                     },
@@ -1577,18 +1646,107 @@ impl MainPanelView {
                         )
                     })
                     .child(tabs_row)
-                    // Real Snell's-law optical lens droplet painted LAST (ON TOP of tab labels!)
-                    .when_some(lens_overlay, |el, (lens_img, lens_left, lens_w)| {
+                    // Dual-layer 1.14x optical magnifier + Fresnel glass meniscus shell ON TOP of labels!
+                    .when_some(lens_overlay, |el, (lens_img, cx_pos, lens_w)| {
+                        let magnified_tabs: Vec<AnyElement> = measured_rects
+                            .as_ref()
+                            .map(|rects| {
+                                rects
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, &(rx, rw))| {
+                                        let (lbl, dot) = tab_metas.get(idx)?;
+                                        let item_cx = rx + rw * 0.5;
+                                        let mag_cx =
+                                            lens_w * 0.5 + (item_cx - cx_pos) * CAT_LENS_MAG;
+                                        let mag_w = rw * CAT_LENS_MAG;
+                                        if mag_cx + mag_w * 0.5 < -2.0
+                                            || mag_cx - mag_w * 0.5 > lens_w + 2.0
+                                        {
+                                            return None;
+                                        }
+                                        let is_hi = idx == highlighted_idx;
+                                        Some(
+                                            div()
+                                                .absolute()
+                                                .left(px(mag_cx - mag_w * 0.5))
+                                                .top(px(0.0))
+                                                .w(px(mag_w))
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0 * CAT_LENS_MAG))
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0 * CAT_LENS_MAG))
+                                                .font_weight(if is_hi {
+                                                    gpui::FontWeight::BOLD
+                                                } else {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                })
+                                                .text_color(if is_hi {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_tertiary
+                                                })
+                                                .when_some(*dot, |d, c| {
+                                                    d.child(
+                                                        div()
+                                                            .size(px(6.0 * CAT_LENS_MAG))
+                                                            .rounded_full()
+                                                            .bg(c),
+                                                    )
+                                                })
+                                                .child(lbl.clone())
+                                                .into_any_element(),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let left_px = cx_pos - lens_w * 0.5;
+                        let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
                         el.child(
                             div()
                                 .absolute()
-                                .left(px(lens_left - LENS_SHADOW_PAD))
-                                .top(px(
-                                    (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5 - LENS_SHADOW_PAD
-                                ))
-                                .w(px(lens_w + LENS_SHADOW_PAD * 2.0))
-                                .h(px(CAT_LENS_HEIGHT + LENS_SHADOW_PAD * 2.0))
-                                .child(img(lens_img).size_full().object_fit(ObjectFit::Fill)),
+                                .left(px(left_px))
+                                .top(px(top_px))
+                                .w(px(lens_w))
+                                .h(px(CAT_LENS_HEIGHT))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(lens_bed_bg)
+                                        .children(magnified_tabs),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-LENS_SHADOW_PAD))
+                                        .right(px(-LENS_SHADOW_PAD))
+                                        .top(px(-LENS_SHADOW_PAD))
+                                        .bottom(px(-LENS_SHADOW_PAD))
+                                        .child(
+                                            img(lens_img).size_full().object_fit(ObjectFit::Fill),
+                                        ),
+                                )
+                                .with_spring(
+                                    "cat-lens-pop",
+                                    SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
+                                    move |el, p| {
+                                        let swell_x = (1.0 - p) * -5.0;
+                                        let swell_y = (1.0 - p) * -4.0;
+                                        el.left(px(left_px - swell_x))
+                                            .top(px(top_px - swell_y))
+                                            .w(px((lens_w + swell_x * 2.0).max(20.0)))
+                                            .h(px((CAT_LENS_HEIGHT + swell_y * 2.0).max(20.0)))
+                                            .opacity((p * 1.8).clamp(0.0, 1.0))
+                                    },
+                                ),
                         )
                     }),
             );
@@ -1797,7 +1955,6 @@ impl MainPanelView {
         let overlay = self.overlay.clone();
         match overlay {
             ActiveOverlay::None => {
-                self.live_panel_surface = None;
                 self.overlay_glass_cache = None;
                 None
             }
@@ -3029,6 +3186,15 @@ impl Render for MainPanelView {
     }
 }
 
+fn hsla_to_rgb_u8(color: gpui::Hsla) -> [u8; 3] {
+    let rgb = color.to_rgb();
+    [
+        (rgb.r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb.g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb.b * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
 fn resolve_category_drag_position(
     rel_x: f32,
     total_w: f32,
@@ -3413,7 +3579,10 @@ mod tests {
 
     #[test]
     fn category_track_dimensions_preserve_fixed_vertical_center() {
-        assert!((CAT_TRACK_HEIGHT - (CAT_PILL_HEIGHT + CAT_TRACK_PAD * 2.0)).abs() < 0.01);
-        assert!((CAT_LENS_HEIGHT - CAT_TRACK_HEIGHT).abs() < 0.01);
+        const {
+            assert!((CAT_TRACK_HEIGHT - (CAT_PILL_HEIGHT + CAT_TRACK_PAD * 2.0)).abs() < 0.01);
+            assert!(CAT_LENS_HEIGHT >= CAT_TRACK_HEIGHT);
+            assert!((CAT_LENS_HEIGHT - CAT_TRACK_HEIGHT) <= 4.0);
+        }
     }
 }
