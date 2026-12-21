@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollStrategy,
-    SpringAnimation, SpringPlayback, Subscription, UniformListScrollHandle, Window,
+    SpringAnimation, SpringPlayback, Subscription, Task, UniformListScrollHandle, Window,
     WindowControlArea, div, ease_out_quint, img, prelude::*, px, sampled_easing, uniform_list,
 };
 
@@ -17,22 +17,28 @@ use snipark_domain::{
     SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
-use snipark_platform::{BackdropRgba, capture_screen_region_rgba};
+use snipark_platform::{
+    BackdropRgba, capture_screen_region_rgba, capture_window_backdrop_downsampled,
+};
 
 use crate::icons::{Icon, icon};
 use crate::liquid_glass::{
-    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, SPRING_PANEL_ENTER,
-    SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP, synthesize_popover_glass_image,
-    synthesize_segmented_lens_droplet,
+    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile,
+    SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
+    backdrop_fingerprint, measure_average_luminance, synthesize_live_window_glass,
+    synthesize_popover_glass_image, synthesize_segmented_lens_droplet,
 };
 use crate::preview_view::{
     content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
 };
 use crate::text_input::TextInput;
-use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens};
+use crate::theme::{
+    DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens,
+};
 use crate::workspace::{
     DismissPanel, WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
-    open_settings_window, schedule_dual_window_blur_check, spawn_idle_memory_trim,
+    open_settings_window, resolve_adaptive_panel_dark, schedule_dual_window_blur_check,
+    spawn_idle_memory_trim,
 };
 
 const CAT_TRACK_HEIGHT: f32 = 34.0;
@@ -113,6 +119,7 @@ pub struct MainPanelView {
     cat_layout: Rc<RefCell<CategoryTrackLayout>>,
     cat_drag: Option<ActiveCategoryDrag>,
     cat_drag_seq: u64,
+    _live_glass_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -281,6 +288,217 @@ impl MainPanelView {
             true
         });
 
+        // 20 FPS background real-time penetration loop for MainPanel + PreviewBubble when
+        // WDA_EXCLUDEFROMCAPTURE is active. Static frames skip synthesis via backdrop_fingerprint
+        // and the task drops automatically when MainPanel closes (0% idle CPU).
+        let ws_live = workspace.clone();
+        let live_glass_task = cx.spawn_in(window, async move |_, cx| {
+            let mut last_panel_key: Option<(u64, i32, i32, GlassSettings, bool)> = None;
+            let mut last_bubble_key: Option<(u64, i32, i32, GlassSettings, bool)> = None;
+            loop {
+                let Ok(params) = cx.update(|window, app| {
+                    let ws = ws_live.read(app);
+                    let glass = ws.settings.glass.clamped();
+                    if ws.panel_window.is_none()
+                        || !ws.panel_capture_excluded
+                        || glass.engine == GlassEngine::Solid
+                        || ws.opening_panel
+                        || ws.panel_dragging
+                    {
+                        return None;
+                    }
+                    let panel_tok = ws.panel_native_token?;
+                    let panel_w = ws.panel_bounds.size.width + GLASS_SHADOW_PAD * 2.0;
+                    let panel_h = ws.panel_bounds.size.height + GLASS_SHADOW_PAD * 2.0;
+                    let preview = if ws.preview_capture_excluded
+                        && ws.preview_window.is_some()
+                        && !ws.opening_preview
+                    {
+                        ws.preview_native_token
+                            .zip(ws.bubble_bounds)
+                            .map(|(tok, bb)| {
+                                (
+                                    tok,
+                                    bb.size.width + GLASS_SHADOW_PAD * 2.0,
+                                    bb.size.height + GLASS_SHADOW_PAD * 2.0,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    let os_dark = ThemeTokens::is_dark_mode(ws.settings.theme, window.appearance());
+                    Some((
+                        panel_tok,
+                        panel_w,
+                        panel_h,
+                        preview,
+                        glass,
+                        ws.settings.theme,
+                        os_dark,
+                        ws.resolved_dark,
+                    ))
+                }) else {
+                    break;
+                };
+
+                let Some((
+                    panel_tok,
+                    panel_w,
+                    panel_h,
+                    preview,
+                    glass,
+                    theme_mode,
+                    os_dark,
+                    prev_dark,
+                )) = params
+                else {
+                    last_panel_key = None;
+                    last_bubble_key = None;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    continue;
+                };
+
+                let prev_panel_key = last_panel_key;
+                let prev_bubble_key = last_bubble_key;
+                let frame = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut next_dark = prev_dark;
+                        let mut panel_out = None;
+                        let mut new_panel_key = prev_panel_key;
+                        if let Some(panel_raw) = capture_window_backdrop_downsampled(panel_tok, 320)
+                        {
+                            let fp = backdrop_fingerprint(&panel_raw);
+                            let luma = measure_average_luminance(&panel_raw);
+                            next_dark = resolve_adaptive_panel_dark(
+                                theme_mode,
+                                Some(luma),
+                                os_dark,
+                                Some(prev_dark),
+                            );
+                            let pkey = (
+                                fp,
+                                panel_w.round() as i32,
+                                panel_h.round() as i32,
+                                glass,
+                                next_dark,
+                            );
+                            if prev_panel_key != Some(pkey)
+                                && let Some(img) = synthesize_live_window_glass(
+                                    panel_raw,
+                                    panel_w,
+                                    panel_h,
+                                    RADIUS_PANEL,
+                                    GLASS_SHADOW_PAD,
+                                    next_dark,
+                                    &glass,
+                                    RealtimeGlassProfile::FloatingPanel,
+                                )
+                            {
+                                panel_out = Some(img);
+                                new_panel_key = Some(pkey);
+                            }
+                        }
+
+                        let mut bubble_out = None;
+                        let mut new_bubble_key = prev_bubble_key;
+                        if let Some((b_tok, b_w, b_h)) = preview {
+                            if let Some(bubble_raw) =
+                                capture_window_backdrop_downsampled(b_tok, 320)
+                            {
+                                let bfp = backdrop_fingerprint(&bubble_raw);
+                                let bkey = (
+                                    bfp,
+                                    b_w.round() as i32,
+                                    b_h.round() as i32,
+                                    glass,
+                                    next_dark,
+                                );
+                                if prev_bubble_key != Some(bkey)
+                                    && let Some(img) = synthesize_live_window_glass(
+                                        bubble_raw,
+                                        b_w,
+                                        b_h,
+                                        RADIUS_BUBBLE,
+                                        GLASS_SHADOW_PAD,
+                                        next_dark,
+                                        &glass,
+                                        RealtimeGlassProfile::FloatingPanel,
+                                    )
+                                {
+                                    bubble_out = Some(img);
+                                    new_bubble_key = Some(bkey);
+                                }
+                            }
+                        } else {
+                            new_bubble_key = None;
+                        }
+
+                        (
+                            next_dark,
+                            panel_out,
+                            new_panel_key,
+                            bubble_out,
+                            new_bubble_key,
+                        )
+                    })
+                    .await;
+
+                let (next_dark, panel_img, new_panel_key, bubble_img, new_bubble_key) = frame;
+                last_panel_key = new_panel_key;
+                last_bubble_key = new_bubble_key;
+
+                let updated = cx.update(|_, app| {
+                    let should_apply = {
+                        let ws = ws_live.read(app);
+                        ws.panel_window.is_some()
+                            && ws.panel_capture_excluded
+                            && !ws.panel_dragging
+                            && !ws.opening_panel
+                            && ws.settings.glass.engine != GlassEngine::Solid
+                    };
+                    if !should_apply {
+                        return;
+                    }
+                    if panel_img.is_some()
+                        || bubble_img.is_some()
+                        || next_dark != ws_live.read(app).resolved_dark
+                    {
+                        ws_live.update(app, |ws, cx| {
+                            let mut changed = false;
+                            if ws.resolved_dark != next_dark {
+                                ws.resolved_dark = next_dark;
+                                changed = true;
+                            }
+                            if let Some(img) = panel_img {
+                                ws.panel_glass_image = Some(img);
+                                changed = true;
+                            }
+                            if let Some(img) = bubble_img
+                                && ws.preview_window.is_some()
+                                && ws.preview_capture_excluded
+                            {
+                                ws.bubble_glass_image = Some(img);
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        });
+
         window.focus(&focus_handle, cx);
 
         Self {
@@ -296,6 +514,7 @@ impl MainPanelView {
             cat_layout: Rc::new(RefCell::new(CategoryTrackLayout::default())),
             cat_drag: None,
             cat_drag_seq: 0,
+            _live_glass_task: Some(live_glass_task),
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
         }
     }
@@ -309,18 +528,20 @@ impl MainPanelView {
             return;
         }
         self.cat_drag = None;
-        // Capture the live composited MainPanel card BEFORE the overlay renders so dropdowns and
-        // context menus optically refract the actual clipboard rows/icons directly underneath them.
+        // Capture the live composited MainPanel card BEFORE the overlay renders when Snipark is
+        // visible to capture APIs. Under WDA_EXCLUDEFROMCAPTURE, skip BitBlt so desktop wallpaper
+        // never leaks into popovers and let translucent frosted popover glass show live rows.
         if matches!(self.overlay, ActiveOverlay::None) {
-            let (panel_rect, scale, is_glass) = {
+            let (panel_rect, scale, is_glass, capture_excluded) = {
                 let ws = self.workspace.read(cx);
                 (
                     ws.panel_bounds,
                     ws.target_scale,
                     ws.settings.glass.engine != GlassEngine::Solid,
+                    ws.panel_capture_excluded,
                 )
             };
-            self.live_panel_surface = if is_glass {
+            self.live_panel_surface = if is_glass && !capture_excluded {
                 capture_screen_region_rgba(panel_rect, scale)
             } else {
                 None
@@ -1162,7 +1383,10 @@ impl MainPanelView {
                                 let strip_w =
                                     layout.total_w + (CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD) * 2.0;
                                 let strip_h = CAT_TRACK_HEIGHT + CAT_STRIP_CAPTURE_PAD * 2.0;
-                                let need_capture = !is_solid && cfg!(target_os = "windows");
+                                let capture_excluded =
+                                    this.workspace.read(cx).panel_capture_excluded;
+                                let need_capture =
+                                    !is_solid && cfg!(target_os = "windows") && !capture_excluded;
                                 this.cat_drag = Some(ActiveCategoryDrag {
                                     drag_id,
                                     inner_origin_x: layout.inner_origin_x,

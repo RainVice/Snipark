@@ -182,6 +182,8 @@ pub enum TextKey {
     SettingGlassBevelWidth,
     SettingGlassCoreLegibility,
     SettingGlassDispersion,
+    SettingGlassAllowCapture,
+    SettingGlassAllowCaptureHint,
     SettingGlassResetDefaults,
     SettingGlassPreviewTitle,
     SettingGlassPreviewBackdropVivid,
@@ -405,6 +407,8 @@ impl TextKey {
         Self::SettingGlassBevelWidth,
         Self::SettingGlassCoreLegibility,
         Self::SettingGlassDispersion,
+        Self::SettingGlassAllowCapture,
+        Self::SettingGlassAllowCaptureHint,
         Self::SettingGlassResetDefaults,
         Self::SettingGlassPreviewTitle,
         Self::SettingGlassPreviewBackdropVivid,
@@ -643,6 +647,10 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingGlassBevelWidth => "曲面折射宽度",
         TextKey::SettingGlassCoreLegibility => "内芯可读柔焦",
         TextKey::SettingGlassDispersion => "边缘色散棱镜",
+        TextKey::SettingGlassAllowCapture => "允许截屏/录屏捕获（关闭实时穿透）",
+        TextKey::SettingGlassAllowCaptureHint => {
+            "默认实时穿透以 20 FPS 动态刷新毛玻璃且对录屏隐身；开启后 PixPin/OBS 可正常录屏，毛玻璃改为开窗快照"
+        }
         TextKey::SettingGlassResetDefaults => "恢复液态玻璃默认参数",
         TextKey::SettingGlassPreviewTitle => "实时效果预览",
         TextKey::SettingGlassPreviewBackdropVivid => "炫彩壁纸",
@@ -875,6 +883,10 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingGlassBevelWidth => "Bevel Width",
         TextKey::SettingGlassCoreLegibility => "Core Soft Focus",
         TextKey::SettingGlassDispersion => "Edge Dispersion",
+        TextKey::SettingGlassAllowCapture => "Allow Screen Capture (Disable Live Penetration)",
+        TextKey::SettingGlassAllowCaptureHint => {
+            "Live penetration refreshes frosted glass at 20 FPS while hiding from recorders; enable for PixPin/OBS recording using snapshot glass"
+        }
         TextKey::SettingGlassResetDefaults => "Reset Glass Defaults",
         TextKey::SettingGlassPreviewTitle => "Live Optical Preview",
         TextKey::SettingGlassPreviewBackdropVivid => "Vivid",

@@ -205,6 +205,11 @@ pub struct GlassSettings {
     pub core_legibility: u8,
     /// Edge RGB chromatic dispersion intensity (`0..=100`, default `65`).
     pub dispersion: u8,
+    /// Windows screenshot/recording compatibility mode (`false` = default real-time 20 FPS
+    /// penetration via `WDA_EXCLUDEFROMCAPTURE`; `true` = `WDA_NONE` snapshot mode so PixPin/OBS
+    /// can capture Snipark windows cleanly).
+    #[serde(default)]
+    pub allow_screen_capture: bool,
 }
 
 impl Default for GlassSettings {
@@ -215,6 +220,7 @@ impl Default for GlassSettings {
             bevel_width: 22,
             core_legibility: 76,
             dispersion: 65,
+            allow_screen_capture: false,
         }
     }
 }

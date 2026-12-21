@@ -4993,7 +4993,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-application"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "image",
@@ -5009,7 +5009,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-desktop"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -5024,7 +5024,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-domain"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "hex",
@@ -5038,7 +5038,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-i18n"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "snipark-domain",
  "sys-locale",
@@ -5046,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-platform"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "directories",
@@ -5068,7 +5068,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-storage"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "hex",
@@ -5086,7 +5086,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-translation"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -5100,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-ui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "gpui",

@@ -106,11 +106,11 @@ impl ThemeTokens {
             glass_btn_bg: rgba(0xFFFFFF8C).into(),
             glass_btn_rim: rgba(0x0F172A17).into(),
             glass_btn_hover_bg: rgba(0xFFFFFFBA).into(),
-            // Luminous macOS 26 Tahoe frosted translucent surfaces over real-time Liquid Glass
+            // Luminous macOS 26 Tahoe translucent frosted glass layers over real-time Liquid Glass
             settings_glass_bg: rgba(0xF4F8FDBC).into(),
-            settings_glass_sidebar_bg: rgba(0xFFFFFF99).into(),
-            settings_glass_card_bg: rgba(0xFFFFFFB3).into(),
-            settings_glass_rim: rgba(0xFFFFFFC2).into(),
+            settings_glass_sidebar_bg: rgba(0xFFFFFF5E).into(),
+            settings_glass_card_bg: rgba(0xFFFFFF72).into(),
+            settings_glass_rim: rgba(0xFFFFFFDB).into(),
             elevated_bg: rgba(0xFFFFFFFA).into(),
             sidebar_bg: rgba(0xEEF2F7F8).into(),
             card_bg: rgba(0xFFFFFFFA).into(),
@@ -157,9 +157,9 @@ impl ThemeTokens {
             glass_btn_hover_bg: rgba(0xFFFFFF2E).into(),
             // Smoked obsidian macOS 26 Tahoe translucent surfaces over real-time Liquid Glass
             settings_glass_bg: rgba(0x181C26C2).into(),
-            settings_glass_sidebar_bg: rgba(0xFFFFFF10).into(),
-            settings_glass_card_bg: rgba(0xFFFFFF14).into(),
-            settings_glass_rim: rgba(0xFFFFFF1A).into(),
+            settings_glass_sidebar_bg: rgba(0xFFFFFF12).into(),
+            settings_glass_card_bg: rgba(0xFFFFFF18).into(),
+            settings_glass_rim: rgba(0xFFFFFF26).into(),
             elevated_bg: rgba(0x1D2230FA).into(),
             sidebar_bg: rgba(0x10141EF8).into(),
             card_bg: rgba(0x1E2331FA).into(),

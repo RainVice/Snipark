@@ -54,6 +54,41 @@ pub fn measure_average_luminance(backdrop: &BackdropRgba) -> f32 {
     if count == 0 { 0.5 } else { sum / count as f32 }
 }
 
+/// Fast quantized FNV-1a fingerprint over a `16×16` sample grid of `backdrop` (`<5µs`).
+/// Quantizes each RGB channel by `>> 2` so minor video/dither noise is ignored while any visible
+/// window switch, scroll, video frame, or drag movement invalidates immediately.
+pub fn backdrop_fingerprint(backdrop: &BackdropRgba) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    hash ^= backdrop.width as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= backdrop.height as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    if backdrop.width == 0 || backdrop.height == 0 || backdrop.rgba.len() < 4 {
+        return hash;
+    }
+    let cols = 16u32.min(backdrop.width);
+    let rows = 16u32.min(backdrop.height);
+    for ry in 0..rows {
+        let y = (((ry as f32 + 0.5) / rows as f32) * backdrop.height as f32) as u32;
+        let y = y.min(backdrop.height - 1);
+        for rx in 0..cols {
+            let x = (((rx as f32 + 0.5) / cols as f32) * backdrop.width as f32) as u32;
+            let x = x.min(backdrop.width - 1);
+            let idx = ((y * backdrop.width + x) as usize) * 4;
+            if idx + 2 < backdrop.rgba.len() {
+                let q = (((backdrop.rgba[idx] >> 2) as u64) << 12)
+                    | (((backdrop.rgba[idx + 1] >> 2) as u64) << 6)
+                    | ((backdrop.rgba[idx + 2] >> 2) as u64);
+                hash ^= q;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    hash
+}
+
 /// Synthesizes a borderless Liquid Glass optical texture (BGRA8 `gpui::RenderImage`) from the
 /// live desktop pixels captured behind a floating panel or preview bubble.
 ///
@@ -125,7 +160,7 @@ pub(crate) fn render_glass_bgra_pixels(
     let src_rgb = resample_rgba_to_rgb_f32(backdrop, ow, oh);
 
     // 2. Build silky wide-radius Popover `BlurFill` buffer on 1/4-resolution grid (~0.25ms)
-    let core_strength = settings.core_legibility as f32 / 100.0;
+    let core_strength = (settings.core_legibility as f32 / 100.0).max(0.42);
     let blur_w = (ow / 4).max(4);
     let blur_h = (oh / 4).max(4);
     let mut low_rgb = downsample_rgb(&src_rgb, ow, oh, blur_w, blur_h);
@@ -667,7 +702,7 @@ impl MonitorGlassBackdrop {
         let frosted_h = (sharp_h / 2).max(4);
         let mut frosted_f32 =
             downsample_rgb_u8_to_f32(&sharp_rgb, sharp_w, sharp_h, frosted_w, frosted_h);
-        let blur_radius = ((frosted_w.max(frosted_h) as f32 * 0.016).round() as usize).clamp(3, 8);
+        let blur_radius = ((frosted_w.max(frosted_h) as f32 * 0.011).round() as usize).clamp(2, 5);
         separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
         separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
         separable_box_blur_rgb(&mut frosted_f32, frosted_w, frosted_h, blur_radius);
@@ -745,18 +780,47 @@ pub enum RealtimeGlassProfile {
     /// Floating clipboard panel & bubble: respects user `core_legibility` with a safe legibility
     /// floor and gently diffused bevel refraction so underlying code lines never shred footer hints.
     FloatingPanel,
-    /// Preferences window: enforces a bright, airy Apple macOS 26 Light Glass floor (`luma >= 0.84`
-    /// even over a pitch-black IDE) and a sleek smoked obsidian Dark Glass profile, decoupled from
-    /// floating-panel legibility slider extremes.
+    /// Preferences window: genuine high-translucency frosted glass with sleek decoupled edge bevels
+    /// that let live blurred colors and window silhouettes shine clearly through in both adaptive
+    /// Light and Dark modes.
     SettingsWindow,
 }
 
 /// Captures `work_area` on Windows via `snipark_platform::capture_monitor_backdrop_rgba` and
-/// pre-computes its heavy frosted Gaussian backdrop once for zero-lag real-time window dragging.
+/// pre-computes its frosted Gaussian backdrop once for snapshot/compatibility mode dragging.
 /// Returns `None` on non-Windows platforms.
 pub fn build_monitor_glass_backdrop(work_area: Rect, scale: f32) -> Option<MonitorGlassBackdrop> {
     let raw = snipark_platform::capture_monitor_backdrop_rgba(work_area, scale)?;
     MonitorGlassBackdrop::from_backdrop_rgba(work_area, scale, raw)
+}
+
+/// Synthesizes a live real-time Liquid Glass texture directly from a single-window penetration
+/// capture (`BackdropRgba` covering the exact window rect, e.g. from `WDA_EXCLUDEFROMCAPTURE`
+/// live 20 FPS polling) using the same unified optical shader as [`synthesize_realtime_window_glass`].
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_live_window_glass(
+    raw: BackdropRgba,
+    logical_w: f32,
+    logical_h: f32,
+    radius: f32,
+    shadow_pad: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+    profile: RealtimeGlassProfile,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid
+        || !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 4.0
+        || logical_h <= 4.0
+    {
+        return None;
+    }
+    let rect = Rect::new(0.0, 0.0, logical_w, logical_h);
+    let snapshot = MonitorGlassBackdrop::from_backdrop_rgba(rect, 1.0, raw)?;
+    synthesize_realtime_window_glass(
+        &snapshot, rect, radius, shadow_pad, is_dark, settings, profile,
+    )
 }
 
 /// Synthesizes a real-time Liquid Glass window surface (`<1.2ms` CPU, zero per-frame box blur)
@@ -855,7 +919,13 @@ fn render_realtime_window_glass_bgra(
     let core_strength = (settings.core_legibility as f32 / 100.0).max(0.42);
     let bevel_depth = settings.refraction as f32 / 100.0;
     let bevel_frac = settings.bevel_width as f32 / 100.0;
-    let bevel_px = (bevel_frac * min_dim).clamp(10.0, 38.0);
+    // Decouple Settings bevel from MainPanel's wide bevel slider so Settings keeps a refined,
+    // delicate optical glass rim instead of tinting the entire 52px header bar.
+    let bevel_px = if is_settings {
+        (0.042 * min_dim).clamp(7.0, 13.0)
+    } else {
+        (bevel_frac * min_dim).clamp(10.0, 38.0)
+    };
     let aberration = settings.dispersion as f32 / 100.0;
     let use_apple = settings.engine == GlassEngine::AppleMeniscus;
 
@@ -869,8 +939,8 @@ fn render_realtime_window_glass_bgra(
         let sharp_c = sample_bilinear_rgb_u8(sharp, sw, sh, u * sw_f, v * sh_f);
         let frost_c = sample_bilinear_rgb_u8(frosted, fw, fh, u * fw_f, v * fh_f);
         if is_settings {
-            // Settings window rim gently shimmers with wallpaper hue without leaking sharp code
-            lerp3(frost_c, sharp_c, 0.32)
+            // Subtle refractive shimmer along Settings rim with clear wallpaper color flow
+            lerp3(frost_c, sharp_c, 0.42)
         } else {
             // Softly diffuse floating panel rim so crisp IDE lines don't shred footer hints
             lerp3(sharp_c, frost_c, 0.34)
@@ -912,10 +982,10 @@ fn render_realtime_window_glass_bgra(
             let bf2 = bevel_factor * bevel_factor;
             let bf4 = bf2 * bf2;
 
-            // Core frosted sample from pre-blurred Gaussian buffer (zero per-frame blur!)
+            // Core frosted sample from pre-blurred Gaussian buffer
             let frosted_raw = sample_bilinear_rgb_u8(frosted, fw, fh, u_cur * fw_f, v_cur * fh_f);
             let frosted_sat = if is_settings {
-                boost_saturation(frosted_raw, if is_dark { 1.55 } else { 1.62 })
+                boost_saturation(frosted_raw, if is_dark { 1.48 } else { 1.42 })
             } else {
                 frosted_raw
             };
@@ -924,15 +994,16 @@ fn render_realtime_window_glass_bgra(
                 let diag =
                     ((fx / out_w as f32) * 0.45 + (fy / out_h as f32) * 0.55).clamp(0.0, 1.0);
                 if is_dark {
-                    let ycc = apply_popover_ycc(frosted_sat, 0.88, true);
-                    let veil = lerp3([0.115, 0.130, 0.172], [0.090, 0.102, 0.140], diag);
-                    lerp3(ycc, veil, 0.38)
+                    // Smoked obsidian frosted glass: preserves luminous moving shapes & syntax glow
+                    let ycc = apply_popover_ycc(frosted_sat, 0.52, true);
+                    let veil = lerp3([0.095, 0.110, 0.150], [0.070, 0.082, 0.118], diag);
+                    lerp3(ycc, veil, 0.24)
                 } else {
-                    // Airy Apple macOS 26 Light Liquid Glass floor: even over a pitch-black IDE,
-                    // core luminance stays bright (>=0.84) while pastel wallpaper hues bloom softly.
-                    let ycc = apply_popover_ycc(frosted_sat, 1.0, false);
-                    let veil = lerp3([0.972, 0.984, 1.0], [0.928, 0.955, 0.994], diag);
-                    lerp3(ycc, veil, 0.52)
+                    // High-translucency frosted Light glass: lets live blurred window silhouettes
+                    // and vivid wallpaper hues bloom clearly while keeping dark text razor sharp.
+                    let ycc = apply_popover_ycc(frosted_sat, 0.50, false);
+                    let veil = lerp3([0.975, 0.985, 1.0], [0.945, 0.968, 0.996], diag);
+                    lerp3(ycc, veil, 0.24)
                 }
             } else {
                 apply_popover_ycc(frosted_sat, core_strength, is_dark)
@@ -1010,12 +1081,10 @@ fn render_realtime_window_glass_bgra(
 
                 let rim_balanced = if is_settings {
                     if is_dark {
-                        lerp3(rim_glass, readable_core, 0.48)
+                        lerp3(rim_glass, readable_core, 0.36)
                     } else {
-                        // Lift perimeter bevel into bright Light Glass range so dark IDE edges
-                        // never cast a muddy charcoal halo around the Light Settings window.
-                        let lifted_rim = apply_popover_ycc(rim_glass, 0.90, false);
-                        lerp3(lifted_rim, readable_core, 0.50)
+                        let lifted_rim = apply_popover_ycc(rim_glass, 0.38, false);
+                        lerp3(lifted_rim, readable_core, 0.30)
                     }
                 } else if is_dark {
                     lerp3(
@@ -1736,6 +1805,7 @@ pub fn synthesize_popover_glass_image(
     menu_settings.refraction = menu_settings.refraction.saturating_add(12).min(100);
     menu_settings.core_legibility = menu_settings.core_legibility.clamp(48, 84);
 
+    let has_live_surface = panel_surface.is_some_and(|s| s.width > 0 && s.height > 0);
     let crop = if let Some(surface) = panel_surface
         && surface.width > 0
         && surface.height > 0
@@ -1763,7 +1833,7 @@ pub fn synthesize_popover_glass_image(
         }
         cropped
     } else {
-        // Sculptural tonal fallback backdrop for macOS/Linux (zero screen-recording prompt)
+        // Sculptural tonal fallback backdrop for macOS/Linux and Windows WDA_EXCLUDEFROMCAPTURE
         let cw = total_w.round().clamp(32.0, 360.0) as u32;
         let ch = total_h.round().clamp(32.0, 360.0) as u32;
         let mut rgba = vec![0u8; (cw * ch * 4) as usize];
@@ -1790,15 +1860,42 @@ pub fn synthesize_popover_glass_image(
         }
     };
 
-    synthesize_liquid_glass_image(
+    if has_live_surface {
+        return synthesize_liquid_glass_image(
+            &crop,
+            total_w,
+            total_h,
+            radius,
+            pad,
+            is_dark,
+            &menu_settings,
+        );
+    }
+
+    // Translucent frosted fallback so live GPUI clipboard rows directly beneath the dropdown/menu
+    // remain softly visible without ever leaking the desktop behind MainPanel.
+    let max_logical = total_w.max(total_h);
+    let render_scale = (MAX_GLASS_RENDER_DIM as f32 / max_logical).clamp(0.5, 1.0);
+    let out_w = ((total_w * render_scale).round() as u32).max(8);
+    let out_h = ((total_h * render_scale).round() as u32).max(8);
+    let mut bgra = render_glass_bgra_pixels(
         &crop,
-        total_w,
-        total_h,
-        radius,
-        pad,
+        out_w,
+        out_h,
+        radius * render_scale,
+        pad * render_scale,
         is_dark,
         &menu_settings,
-    )
+    );
+    let interior_alpha = if is_dark { 0.86f32 } else { 0.84f32 };
+    for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
+        // Only soften opaque interior card pixels (`a >= 200`); keep outer drop shadow untouched.
+        if px[3] >= 200 {
+            px[3] = ((px[3] as f32) * interior_alpha).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let img = RgbaImage::from_raw(out_w, out_h, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![Frame::new(img)])))
 }
 
 /// Diagnostic wallpaper presets for the live optical Liquid Glass preview inside Settings.
@@ -2444,15 +2541,26 @@ mod tests {
     }
 
     #[test]
-    fn settings_light_glass_stays_bright_and_rounded_over_pitch_black_backdrop() {
+    fn settings_glass_preserves_visible_frosted_contrast_and_rounded_corners() {
         let work_area = Rect::new(0.0, 0.0, 1920.0, 1080.0);
         let (w, h) = (160u32, 90u32);
+        // Left half: bright white window; right half: dark cobalt window — verifies genuine
+        // frosted translucency rather than opaque flat whitewash!
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-            px[3] = 255;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if x < w / 2 {
+                    rgba[idx] = 250;
+                    rgba[idx + 1] = 250;
+                    rgba[idx + 2] = 252;
+                } else {
+                    rgba[idx] = 22;
+                    rgba[idx + 1] = 36;
+                    rgba[idx + 2] = 68;
+                }
+                rgba[idx + 3] = 255;
+            }
         }
         let snapshot = MonitorGlassBackdrop::from_backdrop_rgba(
             work_area,
@@ -2463,10 +2571,16 @@ mod tests {
                 rgba,
             },
         )
-        .expect("valid black snapshot");
+        .expect("valid split snapshot");
 
         let test_pad = 20.0f32;
-        let win_rect = Rect::new(200.0, 160.0, 840.0 + test_pad * 2.0, 600.0 + test_pad * 2.0);
+        // Center Settings across the bright/dark boundary (`x = 960`)
+        let win_rect = Rect::new(
+            960.0 - 440.0,
+            160.0,
+            840.0 + test_pad * 2.0,
+            600.0 + test_pad * 2.0,
+        );
         let bgra_luma = |bytes: &[u8], idx: usize| -> f32 {
             let b = bytes[idx] as f32 / 255.0;
             let g = bytes[idx + 1] as f32 / 255.0;
@@ -2475,13 +2589,13 @@ mod tests {
         };
 
         for engine in [GlassEngine::LiquidGl, GlassEngine::AppleMeniscus] {
-            // Even with worst-case user slider (`core_legibility == 0`), Light Settings must stay airy!
             let cfg = GlassSettings {
                 engine,
-                core_legibility: 0,
+                bevel_width: 42, // Wide panel bevel must NOT swallow Light Settings header
                 ..GlassSettings::default()
             };
-            let img = synthesize_realtime_window_glass(
+            // 1. Light Settings mode: unmistakable frosted contrast across white vs dark-blue halves
+            let light_img = synthesize_realtime_window_glass(
                 &snapshot,
                 win_rect,
                 18.0,
@@ -2492,37 +2606,94 @@ mod tests {
             )
             .expect("rounded Light Settings glass");
 
-            let sz = img.size(0);
+            let sz = light_img.size(0);
             let ow = sz.width.0 as usize;
             let oh = sz.height.0 as usize;
-            let bytes = img.as_bytes(0).expect("settings bytes");
+            let bytes = light_img.as_bytes(0).expect("light settings bytes");
 
-            // Outer rounded shadow apron corner (0, 0) must be strictly transparent
             assert_eq!(
                 bytes[3], 0,
                 "rounded Settings outer corner (0,0) must be transparent"
             );
-
-            // Center core pixel must be opaque and bright airy Light glass (luma >= 0.80)
-            let center_idx = ((oh / 2) * ow + (ow / 2)) * 4;
-            assert_eq!(bytes[center_idx + 3], 255);
-            let center_luma = bgra_luma(bytes, center_idx);
+            let left_idx = ((oh / 2) * ow + (ow / 4)) * 4;
+            let right_idx = ((oh / 2) * ow + (ow * 3 / 4)) * 4;
+            assert_eq!(bytes[left_idx + 3], 255);
+            assert_eq!(bytes[right_idx + 3], 255);
+            let left_luma = bgra_luma(bytes, left_idx);
+            let right_luma = bgra_luma(bytes, right_idx);
             assert!(
-                center_luma >= 0.80,
-                "Light Settings center over pitch-black backdrop must stay bright (>=0.80), got {center_luma:.3} ({engine:?})"
+                left_luma - right_luma >= 0.25,
+                "Light Settings frosted glass must preserve strong visible contrast (>=0.25), got left={left_luma:.3} right={right_luma:.3} ({engine:?})"
+            );
+            // Right half (over dark cobalt) still stays readable for dark ink (`>= 0.45`)
+            assert!(
+                right_luma >= 0.45,
+                "Light Settings over dark blue must remain readable (>=0.45), got {right_luma:.3}"
             );
 
-            // Perimeter bevel just inside top edge of the rounded card must NOT be dark charcoal
-            let render_scale = ow as f32 / win_rect.size.width;
-            let rim_y = ((test_pad + 4.0) * render_scale).round() as usize;
-            let rim_idx = (rim_y * ow + (ow / 2)) * 4;
-            assert_eq!(bytes[rim_idx + 3], 255);
-            let rim_luma = bgra_luma(bytes, rim_idx);
+            // 2. Dark Settings mode (auto-engaged over dark IDE): dark obsidian over right half
+            //    with clearly brighter frosted glow over left half
+            let dark_img = synthesize_realtime_window_glass(
+                &snapshot,
+                win_rect,
+                18.0,
+                test_pad,
+                true,
+                &cfg,
+                RealtimeGlassProfile::SettingsWindow,
+            )
+            .expect("rounded Dark Settings glass");
+            let d_bytes = dark_img.as_bytes(0).expect("dark settings bytes");
+            let d_left = bgra_luma(d_bytes, left_idx);
+            let d_right = bgra_luma(d_bytes, right_idx);
             assert!(
-                rim_luma >= 0.72,
-                "Light Settings perimeter bevel over pitch-black backdrop must stay light (>=0.72), got {rim_luma:.3} ({engine:?})"
+                d_right < 0.25 && d_left - d_right >= 0.18,
+                "Dark Settings must stay smoked obsidian over dark half (<0.25) with visible frosted contrast (>=0.18), got left={d_left:.3} right={d_right:.3}"
             );
         }
+    }
+
+    #[test]
+    fn live_window_glass_and_backdrop_fingerprint_detect_changes() {
+        let mut a = BackdropRgba {
+            width: 160,
+            height: 120,
+            rgba: vec![30; 160 * 120 * 4],
+        };
+        for px in a.rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut b = a.clone();
+        assert_eq!(backdrop_fingerprint(&a), backdrop_fingerprint(&b));
+
+        // Subtle 1-LSB noise is absorbed by quantization; visible content change flips fingerprint
+        b.rgba[0] = 31;
+        assert_eq!(backdrop_fingerprint(&a), backdrop_fingerprint(&b));
+        for px in b.rgba.as_chunks_mut::<4>().0 {
+            px[0] = 220;
+            px[1] = 230;
+            px[2] = 245;
+        }
+        assert_ne!(backdrop_fingerprint(&a), backdrop_fingerprint(&b));
+
+        let cfg = GlassSettings::default();
+        let img = synthesize_live_window_glass(
+            b,
+            880.0,
+            640.0,
+            18.0,
+            20.0,
+            false,
+            &cfg,
+            RealtimeGlassProfile::SettingsWindow,
+        )
+        .expect("live window glass");
+        let sz = img.size(0);
+        let bytes = img.as_bytes(0).expect("live bytes");
+        assert_eq!(bytes[3], 0);
+        let center_idx =
+            ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
+        assert_eq!(bytes[center_idx + 3], 255);
     }
 
     #[test]

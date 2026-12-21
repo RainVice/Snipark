@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Entity, FocusHandle, Focusable, Hsla,
     KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage,
-    SpringAnimation, SpringPlayback, Subscription, Window, WindowControlArea, div, ease_out_quint,
-    img, prelude::*, px, rgb, rgba,
+    SpringAnimation, SpringPlayback, Subscription, Task, Window, WindowControlArea, div,
+    ease_out_quint, img, prelude::*, px, rgb, rgba,
 };
 
 use snipark_domain::{
@@ -20,7 +20,10 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, t, t_args};
 #[cfg(not(target_os = "macos"))]
 use snipark_platform::toggle_window_maximize;
-use snipark_platform::{BackdropRgba, capture_screen_region_rgba};
+use snipark_platform::{
+    BackdropRgba, capture_screen_region_rgba, capture_window_backdrop_downsampled,
+    configure_settings_window,
+};
 use snipark_storage::ClearRange;
 
 use crate::icons::{Icon, icon};
@@ -29,14 +32,17 @@ use crate::liquid_glass::{
     PREVIEW_BUBBLE_LEFT, PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT,
     PREVIEW_PANEL_TOP, PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W,
     PreviewBackdropPreset, RealtimeGlassProfile, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
-    SPRING_TOGGLE_THUMB, synthesize_realtime_window_glass, synthesize_segmented_lens_droplet,
-    synthesize_settings_glass_preview, synthesize_slider_lens_droplet,
-    synthesize_switch_lens_droplet,
+    SPRING_TOGGLE_THUMB, backdrop_fingerprint, measure_average_luminance,
+    synthesize_live_window_glass, synthesize_realtime_window_glass,
+    synthesize_segmented_lens_droplet, synthesize_settings_glass_preview,
+    synthesize_slider_lens_droplet, synthesize_switch_lens_droplet,
 };
 use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
 use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
-use crate::workspace::{DismissPanel, WorkspaceModel, schedule_idle_memory_trim};
+use crate::workspace::{
+    DismissPanel, WorkspaceModel, resolve_adaptive_panel_dark, schedule_idle_memory_trim,
+};
 
 // Fixed single-row segmented control metrics (zero Y-axis or height wobble during drag)
 const SEG_TRACK_H: f32 = 34.0;
@@ -240,6 +246,7 @@ struct SettingsVisualStyle {
     theme: ThemeTokens,
     glass: GlassSettings,
     is_glass: bool,
+    capture_excluded: bool,
     segment_rects: SegmentRectStore,
     drag: Rc<RefCell<SettingsDragController>>,
 }
@@ -303,10 +310,11 @@ fn compute_segment_drag_geometry(
 }
 
 /// Tabbed Preferences Window (`840 × 600`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).
-/// Renders real-time frosted/refracted Liquid Glass from `MonitorGlassBackdrop` on Windows (and
-/// native `NSGlassEffectView` on macOS) with macOS 26 Tahoe sidebar hierarchy and Snell's-law
-/// optical refraction droplets while dragging switches, sliders, and segmented controls.
-/// Reverts cleanly to crisp opaque Solid surfaces when `GlassEngine::Solid` is selected.
+/// Renders real-time frosted/refracted Liquid Glass (20 FPS live DWM penetration via
+/// `WDA_EXCLUDEFROMCAPTURE` or snapshot compatibility mode on Windows; native `NSGlassEffectView`
+/// on macOS) with adaptive light/dark contrast over underlying windows, macOS 26 Tahoe sidebar
+/// hierarchy, and Snell's-law optical refraction droplets while dragging switches, sliders, and
+/// segmented controls. Reverts cleanly to crisp opaque Solid surfaces when `GlassEngine::Solid`.
 pub struct SettingsWindowView {
     workspace: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
@@ -337,9 +345,13 @@ pub struct SettingsWindowView {
         LiveGlassPreviewFrame,
     )>,
 
-    // Real-time frosted+refracted Settings window backdrop synthesized from MonitorGlassBackdrop
+    // Real-time frosted+refracted Settings window backdrop + adaptive light/dark contrast
     window_glass_img: Option<Arc<RenderImage>>,
+    resolved_dark: bool,
     last_glass_key: Option<(i32, i32, i32, i32, GlassSettings, bool, bool)>,
+    last_live_hash: Option<(u64, i32, i32, GlassSettings, bool, bool)>,
+    live_capture_in_flight: bool,
+    _live_task: Option<Task<()>>,
 
     // Measured control geometry + interactive Snell's-law drag controller
     segment_rects: SegmentRectStore,
@@ -356,11 +368,42 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let (settings, locale) = {
+        let wb = window.bounds();
+        let init_rect = Rect::new(
+            wb.origin.x.as_f32(),
+            wb.origin.y.as_f32(),
+            wb.size.width.as_f32(),
+            wb.size.height.as_f32(),
+        );
+        let (settings, locale, initial_luma, initial_excluded) = {
             let ws = workspace.read(cx);
-            (ws.settings.clone(), ws.locale)
+            let luma = ws
+                .settings_monitor_backdrop
+                .as_ref()
+                .map(|m| m.measure_region_luminance(init_rect));
+            (
+                ws.settings.clone(),
+                ws.locale,
+                luma,
+                ws.settings_capture_excluded,
+            )
         };
-        let tm = settings.theme;
+        let is_glass = settings.glass.engine != GlassEngine::Solid;
+        let os_dark = ThemeTokens::is_dark_mode(settings.theme, window.appearance());
+        let resolved_dark = if is_glass {
+            resolve_adaptive_panel_dark(settings.theme, initial_luma, os_dark, None)
+        } else {
+            os_dark
+        };
+        let tm = if is_glass && (initial_luma.is_some() || initial_excluded) {
+            if resolved_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        } else {
+            settings.theme
+        };
 
         let new_cat_input =
             cx.new(|cx| TextInput::new(t(locale, TextKey::CatNamePlaceholder), false, tm, cx));
@@ -384,32 +427,61 @@ impl SettingsWindowView {
         });
         let api_key_input = cx.new(|cx| TextInput::new("sk-...", true, tm, cx));
 
-        let nc = new_cat_input.clone();
-        let bl = blacklist_input.clone();
-        let ep = endpoint_input.clone();
-        let md = model_input.clone();
-        let ak = api_key_input.clone();
-        let ws_obs = cx.observe(&workspace, move |_, ws_ent, cx| {
-            let (loc, theme_mode) = {
+        let ws_obs = cx.observe(&workspace, move |this, ws_ent, cx| {
+            let (loc, theme_mode, is_glass, has_adaptive) = {
                 let ws = ws_ent.read(cx);
-                (ws.locale, ws.settings.theme)
+                let is_glass = ws.settings.glass.engine != GlassEngine::Solid;
+                let has_adaptive = is_glass
+                    && (this.window_glass_img.is_some()
+                        || ws.settings_capture_excluded
+                        || ws.settings_monitor_backdrop.is_some());
+                (ws.locale, ws.settings.theme, is_glass, has_adaptive)
             };
-            nc.update(cx, |i, cx| {
+            match theme_mode {
+                ThemeMode::Light => this.resolved_dark = false,
+                ThemeMode::Dark => this.resolved_dark = true,
+                ThemeMode::System => {}
+            }
+            if is_glass {
+                this.last_live_hash = None;
+            }
+            let effective_tm = if has_adaptive {
+                if this.resolved_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            } else {
+                theme_mode
+            };
+            this.new_cat_input.update(cx, |i, cx| {
                 i.set_placeholder(t(loc, TextKey::CatNamePlaceholder), cx);
-                i.set_theme_mode(theme_mode, cx);
+                i.set_theme_mode(effective_tm, cx);
             });
-            bl.update(cx, |i, cx| {
+            this.blacklist_input.update(cx, |i, cx| {
                 i.set_placeholder(t(loc, TextKey::SettingBlacklistPlaceholder), cx);
-                i.set_theme_mode(theme_mode, cx);
+                i.set_theme_mode(effective_tm, cx);
             });
-            ep.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
-            md.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
-            ak.update(cx, |i, cx| i.set_theme_mode(theme_mode, cx));
+            this.endpoint_input
+                .update(cx, |i, cx| i.set_theme_mode(effective_tm, cx));
+            this.model_input
+                .update(cx, |i, cx| i.set_theme_mode(effective_tm, cx));
+            this.api_key_input
+                .update(cx, |i, cx| i.set_theme_mode(effective_tm, cx));
             cx.notify();
         });
 
         let bounds_obs = cx.observe_window_bounds(window, |this, window, cx| {
-            if this.refresh_window_glass(window, cx) {
+            let (is_glass, capture_excluded) = {
+                let ws = this.workspace.read(cx);
+                (
+                    ws.settings.glass.engine != GlassEngine::Solid,
+                    ws.settings_capture_excluded,
+                )
+            };
+            if is_glass && capture_excluded {
+                this.trigger_live_capture_once(window, cx);
+            } else if this.refresh_window_glass(window, cx) {
                 cx.notify();
             }
         });
@@ -418,10 +490,171 @@ impl SettingsWindowView {
         window.on_window_should_close(cx, move |_, cx| {
             ws_close.update(cx, |ws, _| {
                 ws.settings_window = None;
+                ws.settings_native_token = None;
+                ws.settings_capture_excluded = false;
                 ws.settings_monitor_backdrop = None;
             });
             schedule_idle_memory_trim(ws_close.clone(), cx);
             true
+        });
+
+        // 20 FPS background real-time penetration loop when WDA_EXCLUDEFROMCAPTURE is active.
+        // Static frames short-circuit via quantized backdrop_fingerprint with near-0% CPU overhead,
+        // and the task drops immediately when Settings closes (0% idle CPU).
+        let live_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let Ok(step) = cx.update(|window, app| {
+                    let view_ent = this.upgrade()?;
+                    Some(view_ent.update(app, |this, cx| {
+                        let (token, excluded, glass, theme_mode) = {
+                            let ws = this.workspace.read(cx);
+                            (
+                                ws.settings_native_token,
+                                ws.settings_capture_excluded,
+                                ws.settings.glass.clamped(),
+                                ws.settings.theme,
+                            )
+                        };
+                        if !excluded
+                            || glass.engine == GlassEngine::Solid
+                            || this.live_capture_in_flight
+                        {
+                            return None;
+                        }
+                        let token = token?;
+                        this.live_capture_in_flight = true;
+                        let wb = window.bounds();
+                        let is_maximized = window.is_maximized();
+                        let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+                        Some((
+                            token,
+                            wb.size.width.as_f32(),
+                            wb.size.height.as_f32(),
+                            is_maximized,
+                            glass,
+                            theme_mode,
+                            os_dark,
+                            this.resolved_dark,
+                            this.last_live_hash,
+                        ))
+                    }))
+                }) else {
+                    break;
+                };
+                let Some(params_opt) = step else {
+                    break;
+                };
+                let Some((
+                    token,
+                    win_w,
+                    win_h,
+                    is_maximized,
+                    glass,
+                    theme_mode,
+                    os_dark,
+                    prev_dark,
+                    last_hash,
+                )) = params_opt
+                else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    continue;
+                };
+
+                let rounded_apron = cfg!(target_os = "windows") && !is_maximized;
+                let shadow_pad = if rounded_apron { GLASS_SHADOW_PAD } else { 0.0 };
+                let radius = if rounded_apron { 18.0 } else { 0.0 };
+                let synthesized = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let raw = capture_window_backdrop_downsampled(token, 320)?;
+                        let fp = backdrop_fingerprint(&raw);
+                        let luma = measure_average_luminance(&raw);
+                        let next_dark = resolve_adaptive_panel_dark(
+                            theme_mode,
+                            Some(luma),
+                            os_dark,
+                            Some(prev_dark),
+                        );
+                        let key = (
+                            fp,
+                            win_w.round() as i32,
+                            win_h.round() as i32,
+                            glass,
+                            next_dark,
+                            is_maximized,
+                        );
+                        if last_hash == Some(key) {
+                            return None;
+                        }
+                        let img = synthesize_live_window_glass(
+                            raw,
+                            win_w,
+                            win_h,
+                            radius,
+                            shadow_pad,
+                            next_dark,
+                            &glass,
+                            RealtimeGlassProfile::SettingsWindow,
+                        )?;
+                        Some((img, next_dark, key))
+                    })
+                    .await;
+
+                let applied = cx.update(|window, app| {
+                    let Some(view_ent) = this.upgrade() else {
+                        return false;
+                    };
+                    view_ent.update(app, |this, cx| {
+                        this.live_capture_in_flight = false;
+                        if let Some((img, next_dark, key)) = synthesized {
+                            let (still_live, allow_capture) = {
+                                let ws = this.workspace.read(cx);
+                                (
+                                    ws.settings.glass.engine != GlassEngine::Solid
+                                        && ws.settings_capture_excluded,
+                                    ws.settings.glass.allow_screen_capture,
+                                )
+                            };
+                            if still_live {
+                                this.window_glass_img = Some(img);
+                                this.last_live_hash = Some(key);
+                                if next_dark != this.resolved_dark {
+                                    this.resolved_dark = next_dark;
+                                    this.sync_input_themes(
+                                        if next_dark {
+                                            ThemeMode::Dark
+                                        } else {
+                                            ThemeMode::Light
+                                        },
+                                        cx,
+                                    );
+                                    if let Ok(raw) =
+                                        raw_window_handle::HasWindowHandle::window_handle(window)
+                                    {
+                                        let _ = configure_settings_window(
+                                            raw.as_raw(),
+                                            true,
+                                            next_dark,
+                                            allow_capture,
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        }
+                    });
+                    true
+                });
+                if !matches!(applied, Ok(true)) {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
         });
 
         window.focus(&focus_handle, cx);
@@ -443,7 +676,11 @@ impl SettingsWindowView {
             preview_preset: PreviewBackdropPreset::Vivid,
             preview_cache: None,
             window_glass_img: None,
+            resolved_dark,
             last_glass_key: None,
+            last_live_hash: None,
+            live_capture_in_flight: false,
+            _live_task: Some(live_task),
             segment_rects: Rc::new(RefCell::new(HashMap::new())),
             nav_rects: Rc::new(RefCell::new(Vec::new())),
             drag: Rc::new(RefCell::new(SettingsDragController::default())),
@@ -453,18 +690,167 @@ impl SettingsWindowView {
         view
     }
 
-    fn refresh_window_glass(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let (theme_mode, glass) = {
+    fn sync_input_themes(&self, effective: ThemeMode, cx: &mut Context<Self>) {
+        self.new_cat_input
+            .update(cx, |i, cx| i.set_theme_mode(effective, cx));
+        self.blacklist_input
+            .update(cx, |i, cx| i.set_theme_mode(effective, cx));
+        self.endpoint_input
+            .update(cx, |i, cx| i.set_theme_mode(effective, cx));
+        self.model_input
+            .update(cx, |i, cx| i.set_theme_mode(effective, cx));
+        self.api_key_input
+            .update(cx, |i, cx| i.set_theme_mode(effective, cx));
+    }
+
+    fn trigger_live_capture_once(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.live_capture_in_flight {
+            return;
+        }
+        let (token, excluded, glass, theme_mode) = {
             let ws = self.workspace.read(cx);
-            (ws.settings.theme, ws.settings.glass.clamped())
+            (
+                ws.settings_native_token,
+                ws.settings_capture_excluded,
+                ws.settings.glass.clamped(),
+                ws.settings.theme,
+            )
         };
+        if !excluded || glass.engine == GlassEngine::Solid {
+            return;
+        }
+        let Some(token) = token else {
+            return;
+        };
+        self.live_capture_in_flight = true;
+        let wb = window.bounds();
+        let win_w = wb.size.width.as_f32();
+        let win_h = wb.size.height.as_f32();
+        let is_maximized = window.is_maximized();
+        let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+        let prev_dark = self.resolved_dark;
+        let rounded_apron = cfg!(target_os = "windows") && !is_maximized;
+        let shadow_pad = if rounded_apron { GLASS_SHADOW_PAD } else { 0.0 };
+        let radius = if rounded_apron { 18.0 } else { 0.0 };
+
+        cx.spawn_in(window, async move |this, cx| {
+            let synthesized = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = capture_window_backdrop_downsampled(token, 320)?;
+                    let fp = backdrop_fingerprint(&raw);
+                    let luma = measure_average_luminance(&raw);
+                    let next_dark = resolve_adaptive_panel_dark(
+                        theme_mode,
+                        Some(luma),
+                        os_dark,
+                        Some(prev_dark),
+                    );
+                    let key = (
+                        fp,
+                        win_w.round() as i32,
+                        win_h.round() as i32,
+                        glass,
+                        next_dark,
+                        is_maximized,
+                    );
+                    let img = synthesize_live_window_glass(
+                        raw,
+                        win_w,
+                        win_h,
+                        radius,
+                        shadow_pad,
+                        next_dark,
+                        &glass,
+                        RealtimeGlassProfile::SettingsWindow,
+                    )?;
+                    Some((img, next_dark, key))
+                })
+                .await;
+
+            let _ = cx.update(|window, app| {
+                let Some(view_ent) = this.upgrade() else {
+                    return;
+                };
+                view_ent.update(app, |this, cx| {
+                    this.live_capture_in_flight = false;
+                    if let Some((img, next_dark, key)) = synthesized {
+                        let (still_live, allow_capture) = {
+                            let ws = this.workspace.read(cx);
+                            (
+                                ws.settings.glass.engine != GlassEngine::Solid
+                                    && ws.settings_capture_excluded,
+                                ws.settings.glass.allow_screen_capture,
+                            )
+                        };
+                        if still_live {
+                            this.window_glass_img = Some(img);
+                            this.last_live_hash = Some(key);
+                            if next_dark != this.resolved_dark {
+                                this.resolved_dark = next_dark;
+                                this.sync_input_themes(
+                                    if next_dark {
+                                        ThemeMode::Dark
+                                    } else {
+                                        ThemeMode::Light
+                                    },
+                                    cx,
+                                );
+                                if let Ok(raw) =
+                                    raw_window_handle::HasWindowHandle::window_handle(window)
+                                {
+                                    let _ = configure_settings_window(
+                                        raw.as_raw(),
+                                        true,
+                                        next_dark,
+                                        allow_capture,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_window_glass(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let (theme_mode, glass, capture_excluded) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.settings.theme,
+                ws.settings.glass.clamped(),
+                ws.settings_capture_excluded,
+            )
+        };
+        let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
         if glass.engine == GlassEngine::Solid {
-            let had = self.window_glass_img.is_some() || self.last_glass_key.is_some();
+            let had = self.window_glass_img.is_some()
+                || self.last_glass_key.is_some()
+                || self.last_live_hash.is_some();
             self.window_glass_img = None;
             self.last_glass_key = None;
+            self.last_live_hash = None;
+            if self.resolved_dark != os_dark {
+                self.resolved_dark = os_dark;
+                self.sync_input_themes(theme_mode, cx);
+                return true;
+            }
             return had;
         }
-        let is_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+        if capture_excluded {
+            // Live penetration loop owns refreshes; use monitor snapshot only as Frame-1 seed
+            // before the first async capture lands, or kick an immediate refresh if invalidated.
+            if self.last_live_hash.is_none() && self.window_glass_img.is_some() {
+                self.trigger_live_capture_once(window, cx);
+                return false;
+            }
+            if self.window_glass_img.is_some() {
+                return false;
+            }
+        }
         let is_maximized = window.is_maximized();
         let rounded_apron = cfg!(target_os = "windows") && !is_maximized;
         let shadow_pad = if rounded_apron { GLASS_SHADOW_PAD } else { 0.0 };
@@ -476,17 +862,42 @@ impl SettingsWindowView {
             wb.size.width.as_f32(),
             wb.size.height.as_f32(),
         );
+        let snap_luma = {
+            let ws = self.workspace.read(cx);
+            ws.settings_monitor_backdrop
+                .as_ref()
+                .map(|mon_bg| mon_bg.measure_region_luminance(win_rect))
+        };
+        let prev_dark = self
+            .window_glass_img
+            .is_some()
+            .then_some(self.resolved_dark);
+        let next_dark = resolve_adaptive_panel_dark(theme_mode, snap_luma, os_dark, prev_dark);
+        let dark_flipped = next_dark != self.resolved_dark;
+        if dark_flipped {
+            self.resolved_dark = next_dark;
+            if snap_luma.is_some() {
+                self.sync_input_themes(
+                    if next_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    cx,
+                );
+            }
+        }
         let key = (
             win_rect.origin.x.round() as i32,
             win_rect.origin.y.round() as i32,
             win_rect.size.width.round() as i32,
             win_rect.size.height.round() as i32,
             glass,
-            is_dark,
+            next_dark,
             is_maximized,
         );
         if self.last_glass_key == Some(key) && self.window_glass_img.is_some() {
-            return false;
+            return dark_flipped;
         }
         let next_img = {
             let ws = self.workspace.read(cx);
@@ -496,24 +907,32 @@ impl SettingsWindowView {
                     win_rect,
                     radius,
                     shadow_pad,
-                    is_dark,
+                    next_dark,
                     &glass,
                     RealtimeGlassProfile::SettingsWindow,
                 )
             })
         };
-        let changed = self.window_glass_img.is_some() != next_img.is_some() || next_img.is_some();
+        let changed = dark_flipped
+            || self.window_glass_img.is_some() != next_img.is_some()
+            || next_img.is_some();
         self.window_glass_img = next_img;
         self.last_glass_key = self.window_glass_img.is_some().then_some(key);
         changed
     }
 
-    fn visual_style(&self, theme: ThemeTokens, glass: GlassSettings) -> SettingsVisualStyle {
+    fn visual_style(
+        &self,
+        theme: ThemeTokens,
+        glass: GlassSettings,
+        capture_excluded: bool,
+    ) -> SettingsVisualStyle {
         let clamped = glass.clamped();
         SettingsVisualStyle {
             theme,
             glass: clamped,
             is_glass: clamped.engine != GlassEngine::Solid,
+            capture_excluded,
             segment_rects: self.segment_rects.clone(),
             drag: self.drag.clone(),
         }
@@ -654,6 +1073,8 @@ impl SettingsWindowView {
         }
         self.workspace.update(cx, |ws, _| {
             ws.settings_window = None;
+            ws.settings_native_token = None;
+            ws.settings_capture_excluded = false;
             ws.settings_monitor_backdrop = None;
         });
         schedule_idle_memory_trim(self.workspace.clone(), cx);
@@ -669,6 +1090,8 @@ impl SettingsWindowView {
             if ks.key == "escape" {
                 self.workspace.update(cx, |ws, _| {
                     ws.settings_window = None;
+                    ws.settings_native_token = None;
+                    ws.settings_capture_excluded = false;
                     ws.settings_monitor_backdrop = None;
                 });
                 schedule_idle_memory_trim(self.workspace.clone(), cx);
@@ -766,14 +1189,32 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = style.theme;
-        let cache_key = (*glass, theme.is_dark, self.preview_preset);
+        let is_solid = glass.engine == GlassEngine::Solid;
+        let theme_mode = self.workspace.read(cx).settings.theme;
+        let preview_dark = if is_solid {
+            theme.is_dark
+        } else {
+            match theme_mode {
+                ThemeMode::Dark => true,
+                ThemeMode::Light => false,
+                ThemeMode::System => match self.preview_preset {
+                    PreviewBackdropPreset::BrightDoc => false,
+                    PreviewBackdropPreset::Vivid | PreviewBackdropPreset::DarkCode => true,
+                },
+            }
+        };
+        let preview_theme = if preview_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
+        let cache_key = (*glass, preview_dark, self.preview_preset);
         let cache_hit = self
             .preview_cache
             .as_ref()
             .is_some_and(|(k, _)| *k == cache_key);
         if !cache_hit {
-            let frame =
-                synthesize_settings_glass_preview(self.preview_preset, theme.is_dark, glass);
+            let frame = synthesize_settings_glass_preview(self.preview_preset, preview_dark, glass);
             self.preview_cache = Some((cache_key, frame));
         }
 
@@ -784,7 +1225,6 @@ impl SettingsWindowView {
         let backdrop_img = frame.backdrop_image.clone();
         let panel_glass_img = frame.panel_glass_image.clone();
         let bubble_glass_img = frame.bubble_glass_image.clone();
-        let is_solid = glass.engine == GlassEngine::Solid;
         let current_preset = self.preview_preset;
 
         let preset_pills = div()
@@ -851,14 +1291,14 @@ impl SettingsWindowView {
             );
 
         let surface_bg = if is_solid {
-            theme.solid_panel_bg
+            preview_theme.solid_panel_bg
         } else {
             gpui::transparent_black()
         };
         let (text_tile_bg, text_tile_fg) =
-            theme.app_tile_style("snipark", snipark_domain::ContentKind::Text);
+            preview_theme.app_tile_style("snipark", snipark_domain::ContentKind::Text);
         let (code_tile_bg, code_tile_fg) =
-            theme.app_tile_style("code", snipark_domain::ContentKind::Code);
+            preview_theme.app_tile_style("code", snipark_domain::ContentKind::Code);
 
         let mini_panel = div()
             .absolute()
@@ -880,17 +1320,17 @@ impl SettingsWindowView {
                     .h(px(24.0))
                     .px(px(8.0))
                     .rounded(px(8.0))
-                    .bg(theme.input_bg)
+                    .bg(preview_theme.input_bg)
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(icon(Icon::Search, 11.5, theme.text_tertiary))
+                    .child(icon(Icon::Search, 11.5, preview_theme.text_tertiary))
                     .child(
                         div()
                             .h(px(6.0))
                             .w(px(84.0))
                             .rounded_full()
-                            .bg(theme.text_muted.opacity(0.45)),
+                            .bg(preview_theme.text_muted.opacity(0.45)),
                     ),
             )
             // Selected row with solid anti-swallow icon tile & 3px Cobalt rail
@@ -902,7 +1342,7 @@ impl SettingsWindowView {
                     .pl(px(9.0))
                     .pr(px(8.0))
                     .rounded(px(8.0))
-                    .bg(theme.row_selected_bg)
+                    .bg(preview_theme.row_selected_bg)
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -914,7 +1354,7 @@ impl SettingsWindowView {
                             .bottom(px(9.0))
                             .w(px(3.0))
                             .rounded_full()
-                            .bg(theme.accent),
+                            .bg(preview_theme.accent),
                     )
                     .child(
                         div()
@@ -939,14 +1379,14 @@ impl SettingsWindowView {
                                     .truncate()
                                     .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
+                                    .text_color(preview_theme.text_primary)
                                     .child(t(locale, TextKey::SettingGlassPreviewSampleTitle)),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(10.0))
-                                    .text_color(theme.text_tertiary)
+                                    .text_color(preview_theme.text_tertiary)
                                     .child(t(locale, TextKey::SettingGlassPreviewSampleMeta)),
                             ),
                     ),
@@ -979,7 +1419,7 @@ impl SettingsWindowView {
                             .truncate()
                             .font_family("monospace")
                             .text_size(px(10.5))
-                            .text_color(theme.text_secondary)
+                            .text_color(preview_theme.text_secondary)
                             .child("synthesize_liquid_glass()"),
                     ),
             );
@@ -1004,7 +1444,7 @@ impl SettingsWindowView {
                     .text_size(px(11.0))
                     .line_height(px(15.5))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
+                    .text_color(preview_theme.text_primary)
                     .child(t(locale, TextKey::SettingGlassPreviewSampleBubble)),
             )
             .child(
@@ -1017,11 +1457,11 @@ impl SettingsWindowView {
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(theme.accent_soft)
+                            .bg(preview_theme.accent_soft)
                             .font_family("monospace")
                             .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.accent)
+                            .text_color(preview_theme.accent)
                             .child(match glass.engine {
                                 GlassEngine::LiquidGl => "liquidGL",
                                 GlassEngine::AppleMeniscus => "26A434",
@@ -1032,7 +1472,7 @@ impl SettingsWindowView {
                         div()
                             .font_family("monospace")
                             .text_size(px(9.5))
-                            .text_color(theme.text_tertiary)
+                            .text_color(preview_theme.text_tertiary)
                             .child(format!("{}%", glass.refraction)),
                     ),
             );
@@ -1207,6 +1647,24 @@ impl SettingsWindowView {
                     });
                 },
             ));
+            #[cfg(target_os = "windows")]
+            {
+                let ws_glass_capture = self.workspace.clone();
+                glass_rows.push(toggle_card_row(
+                    "glass-allow-capture",
+                    t(locale, TextKey::SettingGlassAllowCapture),
+                    Some(t(locale, TextKey::SettingGlassAllowCaptureHint)),
+                    glass.allow_screen_capture,
+                    style,
+                    move |cx| {
+                        ws_glass_capture.update(cx, |ws, cx| {
+                            let mut next = ws.settings.clone();
+                            next.glass.allow_screen_capture = !next.glass.allow_screen_capture;
+                            ws.apply_settings(next, false, cx);
+                        });
+                    },
+                ));
+            }
             glass_rows.push(
                 div()
                     .w_full()
@@ -2719,12 +3177,28 @@ impl Focusable for SettingsWindowView {
 impl Render for SettingsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_window_glass(window, cx);
-        let (theme_mode, locale, glass) = {
+        let (theme_mode, locale, glass, capture_excluded, has_mon_bg) = {
             let ws = self.workspace.read(cx);
-            (ws.settings.theme, ws.locale, ws.settings.glass)
+            (
+                ws.settings.theme,
+                ws.locale,
+                ws.settings.glass,
+                ws.settings_capture_excluded,
+                ws.settings_monitor_backdrop.is_some(),
+            )
         };
-        let theme = ThemeTokens::resolve(theme_mode, window.appearance());
-        let style = self.visual_style(theme, glass);
+        let theme = if glass.engine != GlassEngine::Solid
+            && (self.window_glass_img.is_some() || capture_excluded || has_mon_bg)
+        {
+            if self.resolved_dark {
+                ThemeTokens::dark()
+            } else {
+                ThemeTokens::light()
+            }
+        } else {
+            ThemeTokens::resolve(theme_mode, window.appearance())
+        };
+        let style = self.visual_style(theme, glass, capture_excluded);
         let content = self.render_tab_content(&style, locale, cx);
         let banner = self.status_banner.clone();
         let window_glass_img = self.window_glass_img.clone();
@@ -3223,6 +3697,8 @@ fn render_mac_traffic_lights(
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     close_ws.update(cx, |ws, _| {
                         ws.settings_window = None;
+                        ws.settings_native_token = None;
+                        ws.settings_capture_excluded = false;
                         ws.settings_monitor_backdrop = None;
                     });
                     schedule_idle_memory_trim(close_ws.clone(), cx);
@@ -3400,6 +3876,7 @@ fn segmented_control(
 ) -> AnyElement {
     let theme = style.theme;
     let is_glass = style.is_glass;
+    let capture_excluded = style.capture_excluded;
     let glass = style.glass;
     let item_count = choices.len();
     let active_idx = choices.iter().position(|c| c.active);
@@ -3609,8 +4086,10 @@ fn segmented_control(
                             .unwrap_or_else(|| rects.last().map(|&(x, w)| x + w).unwrap_or(rw));
                         let strip_w = items_width + SEG_TRACK_PAD * 2.0 + SEG_STRIP_PAD * 2.0;
                         let strip_h = SEG_TRACK_H + SEG_STRIP_PAD * 2.0;
-                        let needs_capture =
-                            is_glass && cfg!(target_os = "windows") && geom.is_some();
+                        let needs_capture = is_glass
+                            && cfg!(target_os = "windows")
+                            && !capture_excluded
+                            && geom.is_some();
 
                         ctrl.epoch = ctrl.epoch.wrapping_add(1);
                         let drag_epoch = ctrl.epoch;

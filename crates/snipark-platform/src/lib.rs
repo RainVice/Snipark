@@ -139,26 +139,50 @@ pub fn capture_monitor_backdrop_rgba(
     }
 }
 
+/// Captures the live desktop pixels directly behind a visible window identified by `window_token`
+/// (Win32 `HWND` integer from [`native_window_token`]) downsampled to `max_dim` on the longest
+/// edge (`<1.2ms`, `~300KB` RAM). Safe to invoke on background threads; intended for Windows
+/// windows with `WDA_EXCLUDEFROMCAPTURE` active so DWM transparently excludes Snipark itself.
+/// Returns `None` on non-Windows platforms or when the window is minimized/hidden.
+pub fn capture_window_backdrop_downsampled(
+    window_token: usize,
+    max_dim: u32,
+) -> Option<BackdropRgba> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::capture_window_backdrop_downsampled(window_token, max_dim)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window_token, max_dim);
+        None
+    }
+}
+
 /// Configures OS-level window chrome for borderless floating overlay behavior:
 /// - macOS: `CanJoinAllSpaces | FullScreenAuxiliary`, popup level, rounded layer, native `NSGlassEffectView` on macOS 26+
-/// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `DWMNCRP_DISABLED` so our transparent DirectComposition
-///   Liquid Glass surface renders crisp anti-aliased corners and soft drop shadow with zero grey DWM frame
+/// - Windows: `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` + `DWMNCRP_DISABLED` + optional `WDA_EXCLUDEFROMCAPTURE`
+///   for real-time 20 FPS desktop penetration capture.
+///
+/// Returns `true` when OS-level capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) is active on this window.
 pub fn configure_floating_window(
     raw: RawWindowHandle,
     is_bubble: bool,
     glass: &snipark_domain::GlassSettings,
-) {
+) -> bool {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::configure_floating_window(raw, is_bubble, glass);
+        windows_impl::configure_floating_window(raw, is_bubble, glass)
     }
     #[cfg(target_os = "macos")]
     {
         macos_impl::configure_floating_window(raw, is_bubble, glass);
+        false
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (raw, is_bubble, glass);
+        false
     }
 }
 
@@ -297,21 +321,29 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     }
 }
 
-/// Configures the Settings window OS backdrop and rounded corners dynamically when toggling
-/// between Liquid Glass (Windows: `DWMSBT_NONE` + `Opaque` real-time Liquid Glass optical canvas;
-/// macOS 26+: native `NSGlassEffectView`) and Solid mode.
-pub fn configure_settings_window(raw: RawWindowHandle, is_glass: bool, is_dark: bool) {
+/// Configures the Settings window OS backdrop, rounded corners, and optional Windows
+/// `WDA_EXCLUDEFROMCAPTURE` display affinity (so real-time desktop penetration capture never
+/// captures Snipark itself). Returns `true` when capture exclusion is active on this window.
+pub fn configure_settings_window(
+    raw: RawWindowHandle,
+    is_glass: bool,
+    is_dark: bool,
+    allow_screen_capture: bool,
+) -> bool {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::configure_settings_window(raw, is_glass, is_dark);
+        windows_impl::configure_settings_window(raw, is_glass, is_dark, allow_screen_capture)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = allow_screen_capture;
         macos_impl::configure_settings_window(raw, is_glass, is_dark);
+        false
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (raw, is_glass, is_dark);
+        let _ = (raw, is_glass, is_dark, allow_screen_capture);
+        false
     }
 }
 

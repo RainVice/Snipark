@@ -65,13 +65,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed, MSG,
-    OBJID_CARET, PostThreadMessageW, RegisterClassW, SW_MAXIMIZE, SW_NORMAL, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
-    USER_DEFAULT_SCREEN_DPI, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MSG, OBJID_CARET, PostThreadMessageW, RegisterClassW, SW_MAXIMIZE,
+    SW_NORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Interface, PWSTR, w};
 
@@ -81,8 +82,8 @@ use snipark_application::{
     TargetInputKind, TargetWindowContext,
 };
 use snipark_domain::{
-    ClipboardSnapshot, DisplayWorkArea, FileRef, GlassSettings, Point, Rect, Representation,
-    SourceApp, SourceConfidence, SourceMethod,
+    ClipboardSnapshot, DisplayWorkArea, FileRef, GlassEngine, GlassSettings, Point, Rect,
+    Representation, SourceApp, SourceConfidence, SourceMethod,
 };
 
 use crate::{
@@ -585,15 +586,66 @@ pub fn capture_monitor_backdrop_rgba(work_area: Rect, scale_factor: f32) -> Opti
     let phys_w = ((work_area.size.width * scale).round() as i32).clamp(1, 7680);
     let phys_h = ((work_area.size.height * scale).round() as i32).clamp(1, 4320);
 
-    // Downsample directly to max 960px / ~1/2 res so capture stays <3ms and ~1MB RAM.
+    capture_physical_rect_downsampled_rgba(
+        phys_x,
+        phys_y,
+        phys_w,
+        phys_h,
+        MAX_MONITOR_CAPTURE_DIM,
+        0.5,
+    )
+}
+
+pub fn capture_window_backdrop_downsampled(
+    window_token: usize,
+    max_dim: u32,
+) -> Option<BackdropRgba> {
+    if window_token == 0 {
+        return None;
+    }
+    let hwnd = HWND(window_token as *mut core::ffi::c_void);
+    let mut rc = RECT::default();
+    // SAFETY: Validates live non-minimized visible HWND before reading its virtual-screen bounds.
+    let valid = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut rc).is_ok()
+    };
+    if !valid {
+        return None;
+    }
+    let phys_w = rc.right - rc.left;
+    let phys_h = rc.bottom - rc.top;
+    if phys_w < 8 || phys_h < 8 {
+        return None;
+    }
+    capture_physical_rect_downsampled_rgba(
+        rc.left,
+        rc.top,
+        phys_w.clamp(1, 7680),
+        phys_h.clamp(1, 4320),
+        max_dim.clamp(32, 640) as f32,
+        1.0,
+    )
+}
+
+fn capture_physical_rect_downsampled_rgba(
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    max_capture_dim: f32,
+    max_ratio: f32,
+) -> Option<BackdropRgba> {
     let longest = phys_w.max(phys_h) as f32;
-    let down_ratio = 0.5f32.min(MAX_MONITOR_CAPTURE_DIM / longest.max(1.0));
+    let down_ratio = max_ratio.min(max_capture_dim / longest.max(1.0));
     let dst_w = ((phys_w as f32 * down_ratio).round() as usize).max(1);
     let dst_h = ((phys_h as f32 * down_ratio).round() as usize).max(1);
 
-    // SAFETY: Acquires screen DC, performs a single BitBlt of `work_area` into a top-down 32bpp
-    // DIB section, box-downsamples directly out of `bits_ptr` into a compact RGBA buffer, and
-    // unconditionally frees every GDI handle before returning.
+    // SAFETY: Acquires screen DC, performs a single BitBlt into a top-down 32bpp DIB section,
+    // box-downsamples directly out of `bits_ptr` into a compact RGBA buffer, and unconditionally
+    // frees every GDI handle before returning.
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -826,9 +878,27 @@ fn detect_windows_target_input_kind_uia(
     )
 }
 
-pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, _glass: &GlassSettings) {
+fn apply_window_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
+    // SAFETY: `hwnd` is a valid top-level window owned by the current process.
+    // `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+ / Windows 11) hides the window from screen
+    // capture APIs while keeping it 100% visible and flicker-free on the physical display.
+    unsafe {
+        if exclude {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
+        } else {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            false
+        }
+    }
+}
+
+pub fn configure_floating_window(
+    raw: RawWindowHandle,
+    is_bubble: bool,
+    glass: &GlassSettings,
+) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
-        return;
+        return false;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid Win32 HWND provided by GPUI; converts to borderless WS_POPUP + tool/topmost
@@ -879,6 +949,9 @@ pub fn configure_floating_window(raw: RawWindowHandle, is_bubble: bool, _glass: 
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+
+    let want_exclude = glass.engine != GlassEngine::Solid && !glass.allow_screen_capture;
+    apply_window_capture_exclusion(hwnd, want_exclude)
 }
 
 pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
@@ -923,9 +996,14 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     }
 }
 
-pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark: bool) {
+pub fn configure_settings_window(
+    raw: RawWindowHandle,
+    is_glass: bool,
+    is_dark: bool,
+    allow_screen_capture: bool,
+) -> bool {
     let RawWindowHandle::Win32(handle) = raw else {
-        return;
+        return false;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid Win32 HWND provided by GPUI. Removes native non-client border/caption/shadow
@@ -988,6 +1066,9 @@ pub fn configure_settings_window(raw: RawWindowHandle, _is_glass: bool, is_dark:
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+
+    let want_exclude = is_glass && !allow_screen_capture;
+    apply_window_capture_exclusion(hwnd, want_exclude)
 }
 
 pub fn toggle_window_maximize(raw: RawWindowHandle) -> bool {

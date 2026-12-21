@@ -25,17 +25,19 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     BackdropRgba, ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction,
-    TrayStatus, capture_screen_region_rgba, configure_floating_window, configure_settings_window,
-    display_id_from_work_area, force_activate_floating_window, is_any_floating_window_foreground,
-    native_window_token, position_floating_window, prepare_cloaked_floating_window,
-    reveal_floating_window, sample_floating_pointer_click,
+    TrayStatus, capture_screen_region_rgba, capture_window_backdrop_downsampled,
+    configure_floating_window, configure_settings_window, display_id_from_work_area,
+    force_activate_floating_window, is_any_floating_window_foreground, native_window_token,
+    position_floating_window, prepare_cloaked_floating_window, reveal_floating_window,
+    sample_floating_pointer_click,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
 
 use crate::liquid_glass::{
     GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, build_monitor_glass_backdrop,
-    measure_average_luminance, synthesize_liquid_glass_image, synthesize_realtime_window_glass,
+    measure_average_luminance, synthesize_liquid_glass_image, synthesize_live_window_glass,
+    synthesize_realtime_window_glass,
 };
 use crate::panel_view::MainPanelView;
 use crate::preview_view::PreviewBubbleView;
@@ -89,6 +91,10 @@ pub struct WorkspaceModel {
     pub settings_window: Option<AnyWindowHandle>,
     pub panel_native_token: Option<usize>,
     pub preview_native_token: Option<usize>,
+    pub settings_native_token: Option<usize>,
+    pub panel_capture_excluded: bool,
+    pub preview_capture_excluded: bool,
+    pub settings_capture_excluded: bool,
     pub opening_panel: bool,
     pub opening_preview: bool,
     pub panel_bounds: Rect,
@@ -157,6 +163,10 @@ impl WorkspaceModel {
             settings_window: None,
             panel_native_token: None,
             preview_native_token: None,
+            settings_native_token: None,
+            panel_capture_excluded: false,
+            preview_capture_excluded: false,
+            settings_capture_excluded: false,
             opening_panel: false,
             opening_preview: false,
             panel_bounds: Rect::new(120.0, 120.0, 480.0, 440.0),
@@ -189,7 +199,9 @@ impl WorkspaceModel {
     }
 
     pub fn has_panel_backdrop(&self) -> bool {
-        self.panel_monitor_backdrop.is_some() || self.panel_backdrop.is_some()
+        self.panel_monitor_backdrop.is_some()
+            || self.panel_backdrop.is_some()
+            || (self.panel_capture_excluded && self.settings.glass.engine != GlassEngine::Solid)
     }
 
     pub fn panel_backdrop_luminance(&self) -> Option<f32> {
@@ -273,6 +285,15 @@ impl WorkspaceModel {
 
     pub fn sync_resolved_appearance(&mut self, appearance: WindowAppearance) {
         let os_dark = ThemeTokens::is_dark_mode(self.settings.theme, appearance);
+        // When live WDA_EXCLUDEFROMCAPTURE is active under ThemeMode::System, the 20 FPS live
+        // penetration loop owns `resolved_dark` so stale pre-open snapshots never fight live video.
+        if self.panel_capture_excluded
+            && self.settings.theme == snipark_domain::ThemeMode::System
+            && self.settings.glass.engine != GlassEngine::Solid
+            && self.panel_glass_image.is_some()
+        {
+            return;
+        }
         let next_dark = resolve_adaptive_panel_dark(
             self.settings.theme,
             self.panel_backdrop_luminance(),
@@ -492,6 +513,7 @@ impl WorkspaceModel {
         new_settings.glass = new_settings.glass.clamped();
         let old_locale = self.locale;
         let old_paused = self.is_paused();
+        let prev_allow_capture = self.settings.glass.allow_screen_capture;
         let visual_changed =
             self.settings.theme != new_settings.theme || self.settings.glass != new_settings.glass;
         let layout_changed = self.settings.preview_mode != new_settings.preview_mode
@@ -552,6 +574,39 @@ impl WorkspaceModel {
                 }
             }
             if visual_changed {
+                let entering_snapshot_compat = !prev_allow_capture
+                    && self.settings.glass.allow_screen_capture
+                    && self.settings.glass.engine != GlassEngine::Solid;
+                // Capture clean monitor snapshots BEFORE disabling WDA_EXCLUDEFROMCAPTURE so
+                // switching into Screenshot/Recording Compatibility mode never captures Snipark!
+                if entering_snapshot_compat && cfg!(target_os = "windows") {
+                    let displays = self.service.platform().current_displays();
+                    if self.panel_window.is_some() {
+                        let center = Point {
+                            x: self.panel_bounds.origin.x + self.panel_bounds.size.width * 0.5,
+                            y: self.panel_bounds.origin.y + self.panel_bounds.size.height * 0.5,
+                        };
+                        let disp = displays
+                            .iter()
+                            .find(|d| d.work_area.contains_point(center))
+                            .or_else(|| displays.iter().find(|d| d.is_primary))
+                            .or_else(|| displays.first());
+                        if let Some(d) = disp {
+                            self.panel_monitor_backdrop =
+                                build_monitor_glass_backdrop(d.work_area, d.scale_factor);
+                        }
+                    }
+                    if self.settings_window.is_some() {
+                        let disp = displays
+                            .iter()
+                            .find(|d| d.is_primary)
+                            .or_else(|| displays.first());
+                        if let Some(d) = disp {
+                            self.settings_monitor_backdrop =
+                                build_monitor_glass_backdrop(d.work_area, d.scale_factor);
+                        }
+                    }
+                }
                 match self.settings.theme {
                     snipark_domain::ThemeMode::Light => self.resolved_dark = false,
                     snipark_domain::ThemeMode::Dark => self.resolved_dark = true,
@@ -568,46 +623,73 @@ impl WorkspaceModel {
                 if panel_h.is_some() || preview_h.is_some() || settings_h.is_some() {
                     cx.defer(move |cx| {
                         if let Some(h) = panel_h {
-                            let panel_app = h
+                            let panel_res = h
                                 .update(cx, |_, window, _| {
-                                    if let Ok(raw) =
+                                    let excluded = if let Ok(raw) =
                                         raw_window_handle::HasWindowHandle::window_handle(window)
                                     {
-                                        configure_floating_window(raw.as_raw(), false, &glass_cfg);
-                                    }
-                                    window.appearance()
+                                        configure_floating_window(raw.as_raw(), false, &glass_cfg)
+                                    } else {
+                                        false
+                                    };
+                                    (window.appearance(), excluded)
                                 })
                                 .ok();
-                            if let Some(app) = panel_app {
+                            if let Some((app, excluded)) = panel_res {
                                 ws_vis.update(cx, |ws, cx| {
+                                    ws.panel_capture_excluded = excluded;
                                     ws.sync_resolved_appearance(app);
                                     cx.notify();
                                 });
                             }
                         }
                         if let Some(h) = preview_h {
-                            let _ = h.update(cx, |_, window, _| {
-                                if let Ok(raw) =
-                                    raw_window_handle::HasWindowHandle::window_handle(window)
-                                {
-                                    configure_floating_window(raw.as_raw(), true, &glass_cfg);
-                                }
-                            });
+                            let preview_ex = h
+                                .update(cx, |_, window, _| {
+                                    if let Ok(raw) =
+                                        raw_window_handle::HasWindowHandle::window_handle(window)
+                                    {
+                                        configure_floating_window(raw.as_raw(), true, &glass_cfg)
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .ok();
+                            if let Some(excluded) = preview_ex {
+                                ws_vis.update(cx, |ws, _| {
+                                    ws.preview_capture_excluded = excluded;
+                                });
+                            }
                         }
                         if let Some(h) = settings_h {
-                            let _ = h.update(cx, |_, window, _| {
-                                let is_glass = glass_cfg.engine != GlassEngine::Solid;
-                                let is_dark =
-                                    ThemeTokens::is_dark_mode(theme_mode, window.appearance());
-                                window.set_background_appearance(settings_window_background(
-                                    is_glass,
-                                ));
-                                if let Ok(raw) =
-                                    raw_window_handle::HasWindowHandle::window_handle(window)
-                                {
-                                    configure_settings_window(raw.as_raw(), is_glass, is_dark);
-                                }
-                            });
+                            let settings_ex = h
+                                .update(cx, |_, window, _| {
+                                    let is_glass = glass_cfg.engine != GlassEngine::Solid;
+                                    let is_dark =
+                                        ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+                                    window.set_background_appearance(settings_window_background(
+                                        is_glass,
+                                    ));
+                                    if let Ok(raw) =
+                                        raw_window_handle::HasWindowHandle::window_handle(window)
+                                    {
+                                        configure_settings_window(
+                                            raw.as_raw(),
+                                            is_glass,
+                                            is_dark,
+                                            glass_cfg.allow_screen_capture,
+                                        )
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .ok();
+                            if let Some(excluded) = settings_ex {
+                                ws_vis.update(cx, |ws, cx| {
+                                    ws.settings_capture_excluded = excluded;
+                                    cx.notify();
+                                });
+                            }
                         }
                     });
                 }
@@ -1404,6 +1486,8 @@ pub fn close_panel_and_preview_from(
     ws.preview_active = false;
     ws.panel_native_token = None;
     ws.preview_native_token = None;
+    ws.panel_capture_excluded = false;
+    ws.preview_capture_excluded = false;
     ws.opening_panel = false;
     ws.opening_preview = false;
     ws.panel_dragging = false;
@@ -1717,9 +1801,10 @@ fn open_bubble_window_now(
         },
         move |window, cx| {
             let mut preview_token = None;
+            let mut preview_excluded = false;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
-                configure_floating_window(raw_handle, true, &glass_cfg);
+                preview_excluded = configure_floating_window(raw_handle, true, &glass_cfg);
                 position_floating_window(raw_handle, win_pb, scale);
                 // Critical on Windows when `show: false`: `CreateWindowExW` initialized GPUI's
                 // `viewport_size` to `CW_USEDEFAULT` (~1152x720) and `WM_SIZE` from `SetWindowPos`
@@ -1740,6 +1825,7 @@ fn open_bubble_window_now(
                 {
                     ws.preview_window = Some(handle);
                     ws.preview_native_token = preview_token;
+                    ws.preview_capture_excluded = preview_excluded;
                     true
                 } else {
                     false
@@ -1826,6 +1912,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             ws.bubble_anim_phase = BubbleAnimPhase::Idle;
             ws.preview_active = false;
             ws.preview_native_token = None;
+            ws.preview_capture_excluded = false;
             ws.preview_window.take()
         });
         if let Some(handle) = stale {
@@ -1891,6 +1978,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
                 ws.opening_preview = false;
                 ws.preview_active = false;
                 ws.preview_native_token = None;
+                ws.preview_capture_excluded = false;
                 ws.bubble_backdrop = None;
                 ws.bubble_glass_image = None;
                 ws.bubble_bounds = None;
@@ -1970,6 +2058,7 @@ pub fn handle_panel_window_moved(
         ws.opening_preview = false;
         ws.preview_active = false;
         ws.preview_native_token = None;
+        ws.preview_capture_excluded = false;
         ws.bubble_bounds = None;
         ws.bubble_displayed_entry_id = None;
         ws.bubble_backdrop = None;
@@ -1981,26 +2070,49 @@ pub fn handle_panel_window_moved(
         }
 
         // Recompute real-time adaptive contrast + Liquid Glass immediately on every move (<1.2ms!)
-        if ws.settings.glass.engine != GlassEngine::Solid
-            && let Some(ref monitor_bg) = ws.panel_monitor_backdrop
-        {
-            let luma = monitor_bg.measure_region_luminance(ws.panel_bounds);
-            ws.resolved_dark = resolve_adaptive_panel_dark(
-                ws.settings.theme,
-                Some(luma),
-                ws.resolved_dark,
-                Some(ws.resolved_dark),
-            );
-            ws.panel_glass_image = synthesize_realtime_window_glass(
-                monitor_bg,
-                inflate_for_shadow(ws.panel_bounds),
-                RADIUS_PANEL,
-                GLASS_SHADOW_PAD,
-                ws.resolved_dark,
-                &ws.settings.glass,
-                RealtimeGlassProfile::FloatingPanel,
-            );
-            cx.notify();
+        if ws.settings.glass.engine != GlassEngine::Solid {
+            let win_rect = inflate_for_shadow(ws.panel_bounds);
+            if ws.panel_capture_excluded
+                && let Some(token) = ws.panel_native_token
+                && let Some(live_raw) = capture_window_backdrop_downsampled(token, 320)
+            {
+                let luma = measure_average_luminance(&live_raw);
+                ws.resolved_dark = resolve_adaptive_panel_dark(
+                    ws.settings.theme,
+                    Some(luma),
+                    ws.resolved_dark,
+                    Some(ws.resolved_dark),
+                );
+                ws.panel_glass_image = synthesize_live_window_glass(
+                    live_raw,
+                    win_rect.size.width,
+                    win_rect.size.height,
+                    RADIUS_PANEL,
+                    GLASS_SHADOW_PAD,
+                    ws.resolved_dark,
+                    &ws.settings.glass,
+                    RealtimeGlassProfile::FloatingPanel,
+                );
+                cx.notify();
+            } else if let Some(ref monitor_bg) = ws.panel_monitor_backdrop {
+                let luma = monitor_bg.measure_region_luminance(ws.panel_bounds);
+                ws.resolved_dark = resolve_adaptive_panel_dark(
+                    ws.settings.theme,
+                    Some(luma),
+                    ws.resolved_dark,
+                    Some(ws.resolved_dark),
+                );
+                ws.panel_glass_image = synthesize_realtime_window_glass(
+                    monitor_bg,
+                    win_rect,
+                    RADIUS_PANEL,
+                    GLASS_SHADOW_PAD,
+                    ws.resolved_dark,
+                    &ws.settings.glass,
+                    RealtimeGlassProfile::FloatingPanel,
+                );
+                cx.notify();
+            }
         }
 
         Some(epoch)
@@ -2195,9 +2307,10 @@ pub fn open_or_toggle_panel(
         move |window, cx| {
             let mut activated_sync = false;
             let mut panel_token = None;
+            let mut panel_excluded = false;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
-                configure_floating_window(raw_handle, false, &glass_cfg);
+                panel_excluded = configure_floating_window(raw_handle, false, &glass_cfg);
                 position_floating_window(raw_handle, win_bounds, target_scale);
                 // Sync GPUI's `viewport_size` immediately so Frame 1 renders at exact `win_bounds`
                 // instead of Windows `CW_USEDEFAULT`.
@@ -2223,6 +2336,7 @@ pub fn open_or_toggle_panel(
                 ws.opening_panel = defer_show;
                 ws.panel_window = Some(handle);
                 ws.panel_native_token = panel_token;
+                ws.panel_capture_excluded = panel_excluded;
                 ws.panel_active = active_now;
                 ws.panel_bounds = panel_bounds;
                 if !defer_show {
@@ -2356,25 +2470,38 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         y: bounds.center().y.as_f32(),
     };
     let ws_clone = workspace.clone();
-    let (title, is_glass, theme_mode) = workspace.update(cx, |ws, _| {
-        if cfg!(target_os = "windows") {
-            let displays = ws.service.platform().current_displays();
-            let target_disp = displays
-                .iter()
-                .find(|d| d.work_area.contains_point(center_pt))
-                .or_else(|| displays.iter().find(|d| d.is_primary))
-                .or_else(|| displays.first());
-            ws.settings_monitor_backdrop =
-                target_disp.and_then(|d| build_monitor_glass_backdrop(d.work_area, d.scale_factor));
-        } else {
-            ws.settings_monitor_backdrop = None;
-        }
-        (
-            t(ws.locale, TextKey::SettingsTitle),
-            ws.settings.glass.engine != GlassEngine::Solid,
-            ws.settings.theme,
-        )
-    });
+    let (title, is_glass, theme_mode, allow_screen_capture, initial_luma) =
+        workspace.update(cx, |ws, _| {
+            let win_rect = Rect::new(
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+            );
+            if cfg!(target_os = "windows") {
+                let displays = ws.service.platform().current_displays();
+                let target_disp = displays
+                    .iter()
+                    .find(|d| d.work_area.contains_point(center_pt))
+                    .or_else(|| displays.iter().find(|d| d.is_primary))
+                    .or_else(|| displays.first());
+                ws.settings_monitor_backdrop = target_disp
+                    .and_then(|d| build_monitor_glass_backdrop(d.work_area, d.scale_factor));
+            } else {
+                ws.settings_monitor_backdrop = None;
+            }
+            let luma = ws
+                .settings_monitor_backdrop
+                .as_ref()
+                .map(|m| m.measure_region_luminance(win_rect));
+            (
+                t(ws.locale, TextKey::SettingsTitle),
+                ws.settings.glass.engine != GlassEngine::Solid,
+                ws.settings.theme,
+                ws.settings.glass.allow_screen_capture,
+                luma,
+            )
+        });
     let window_background = settings_window_background(is_glass);
 
     cx.open_window(
@@ -2397,16 +2524,28 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             ..Default::default()
         },
         move |window, cx| {
-            let is_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+            let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+            let is_dark = if is_glass {
+                resolve_adaptive_panel_dark(theme_mode, initial_luma, os_dark, None)
+            } else {
+                os_dark
+            };
             window.set_background_appearance(settings_window_background(is_glass));
+            let mut settings_token = None;
+            let mut settings_excluded = false;
             if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                configure_settings_window(raw.as_raw(), is_glass, is_dark);
+                let raw_handle = raw.as_raw();
+                settings_excluded =
+                    configure_settings_window(raw_handle, is_glass, is_dark, allow_screen_capture);
+                settings_token = native_window_token(raw_handle);
             }
             #[cfg(target_os = "windows")]
             window.bounds_changed(cx);
             let handle = window.window_handle();
             ws_clone.update(cx, |ws, _| {
                 ws.settings_window = Some(handle);
+                ws.settings_native_token = settings_token;
+                ws.settings_capture_excluded = settings_excluded;
             });
             cx.new(|cx| SettingsWindowView::new(ws_clone.clone(), window, cx))
         },
