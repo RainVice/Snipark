@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollStrategy,
-    SpringAnimation, SpringPlayback, Subscription, Task, UniformListScrollHandle, Window,
-    WindowControlArea, div, ease_out_quint, img, prelude::*, px, sampled_easing, uniform_list,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollHandle,
+    ScrollStrategy, SpringAnimation, SpringPlayback, Subscription, Task, UniformListScrollHandle,
+    Window, WindowControlArea, div, ease_out_quint, img, prelude::*, px, sampled_easing,
+    uniform_list,
 };
 
 use snipark_application::TranslationViewState;
 use snipark_domain::{
-    CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings, PlacementSide,
-    Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceConfidence, SourceFilter,
+    BindingScope, CategoryFilter, CommandId, ContentKind, Entry, GlassEngine, GlassSettings,
+    PlacementSide, Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceConfidence, SourceFilter,
     SystemCategory,
 };
 use snipark_i18n::{TextKey, t, t_args};
@@ -38,8 +39,8 @@ use crate::theme::{
 };
 use crate::workspace::{
     DismissPanel, WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
-    open_settings_window, resolve_adaptive_panel_dark, schedule_dual_window_blur_check,
-    spawn_idle_memory_trim,
+    keystroke_to_chord, open_settings_window, replace_render_image, resolve_adaptive_panel_dark,
+    schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 
 const CAT_TRACK_HEIGHT: f32 = 34.0;
@@ -81,6 +82,7 @@ struct CategoryLensCache {
 struct ActiveCategoryDrag {
     drag_id: u64,
     inner_origin_x: f32,
+    capture_offset_x: f32,
     total_w: f32,
     rects: Vec<(f32, f32)>,
     filters: Vec<CategoryFilter>,
@@ -110,6 +112,9 @@ pub struct MainPanelView {
     new_cat_input: Entity<TextInput>,
     edit_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
+    cat_scroll: ScrollHandle,
+    cat_assign_scroll: ScrollHandle,
+    last_scrolled_cat_idx: Option<usize>,
     overlay: ActiveOverlay,
     /// Actual composited pixels of this MainPanel window captured directly before opening an
     /// overlay so dropdowns and menus blur/refract the real UI rows underneath (never desktop
@@ -269,7 +274,12 @@ impl MainPanelView {
                 if !matches!(this.overlay, ActiveOverlay::None) {
                     this.set_overlay(ActiveOverlay::None, None, cx);
                 }
-                if this.cat_drag.take().is_some() {
+                if let Some(prev) = this.cat_drag.take() {
+                    if let Some(cache) = prev.cached_lens
+                        && let Some(img) = cache.image
+                    {
+                        cx.drop_image(img, None);
+                    }
                     cx.notify();
                 }
             }
@@ -477,14 +487,24 @@ impl MainPanelView {
                                 changed = true;
                             }
                             if let Some(img) = panel_img {
-                                ws.panel_glass_image = Some(img);
+                                replace_render_image(
+                                    &mut ws.panel_glass_image,
+                                    Some(img),
+                                    None,
+                                    cx,
+                                );
                                 changed = true;
                             }
                             if let Some(img) = bubble_img
                                 && ws.preview_window.is_some()
                                 && ws.preview_capture_excluded
                             {
-                                ws.bubble_glass_image = Some(img);
+                                replace_render_image(
+                                    &mut ws.bubble_glass_image,
+                                    Some(img),
+                                    None,
+                                    cx,
+                                );
                                 changed = true;
                             }
                             if changed {
@@ -512,6 +532,9 @@ impl MainPanelView {
             new_cat_input,
             edit_input,
             list_scroll: UniformListScrollHandle::new(),
+            cat_scroll: ScrollHandle::new(),
+            cat_assign_scroll: ScrollHandle::new(),
+            last_scrolled_cat_idx: None,
             overlay: ActiveOverlay::None,
             live_panel_surface: None,
             live_surface_gen: 0,
@@ -534,11 +557,23 @@ impl MainPanelView {
         if matches!(next, ActiveOverlay::None) {
             self.overlay = ActiveOverlay::None;
             self.live_panel_surface = None;
-            self.overlay_glass_cache = None;
+            if let Some(old) = self.overlay_glass_cache.take()
+                && let Some(img) = old.image
+            {
+                cx.drop_image(img, None);
+            }
             cx.notify();
             return;
         }
-        self.cat_drag = None;
+        if let Some(prev) = self.cat_drag.take()
+            && let Some(cache) = prev.cached_lens
+            && let Some(img) = cache.image
+        {
+            cx.drop_image(img, None);
+        }
+        if matches!(next, ActiveOverlay::CategoryAssign(_)) {
+            self.cat_assign_scroll.set_offset(gpui::Point::default());
+        }
         if matches!(self.overlay, ActiveOverlay::None)
             && let Some(win) = window
         {
@@ -565,7 +600,11 @@ impl MainPanelView {
             self.live_surface_gen = self.live_surface_gen.wrapping_add(1);
         }
         self.overlay = next;
-        self.overlay_glass_cache = None;
+        if let Some(old) = self.overlay_glass_cache.take()
+            && let Some(img) = old.image
+        {
+            cx.drop_image(img, None);
+        }
         cx.notify();
     }
 
@@ -628,6 +667,11 @@ impl MainPanelView {
         let Some(drag) = self.cat_drag.take() else {
             return;
         };
+        if let Some(cache) = drag.cached_lens
+            && let Some(img) = cache.image
+        {
+            cx.drop_image(img, None);
+        }
         let commit_idx = if drag.moved {
             drag.hover_idx
         } else {
@@ -656,10 +700,14 @@ impl MainPanelView {
         overlay_h: f32,
         glass: &GlassSettings,
         is_dark: bool,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         if glass.engine == GlassEngine::Solid {
-            self.overlay_glass_cache = None;
+            if let Some(old) = self.overlay_glass_cache.take()
+                && let Some(img) = old.image
+            {
+                cx.drop_image(img, None);
+            }
             return None;
         }
         let key = (
@@ -674,23 +722,28 @@ impl MainPanelView {
         {
             return cache.image.clone();
         }
-        let ws = self.workspace.read(cx);
-        let image = synthesize_popover_glass_image(
-            self.live_panel_surface.as_ref(),
-            ws.panel_bounds.size.width,
-            ws.panel_bounds.size.height,
-            overlay_x,
-            overlay_y,
-            overlay_w,
-            overlay_h,
-            16.0,
-            is_dark,
-            glass,
-        );
-        self.overlay_glass_cache = Some(OverlayGlassCache {
+        let image = {
+            let ws = self.workspace.read(cx);
+            synthesize_popover_glass_image(
+                self.live_panel_surface.as_ref(),
+                ws.panel_bounds.size.width,
+                ws.panel_bounds.size.height,
+                overlay_x,
+                overlay_y,
+                overlay_w,
+                overlay_h,
+                16.0,
+                is_dark,
+                glass,
+            )
+        };
+        if let Some(old) = self.overlay_glass_cache.replace(OverlayGlassCache {
             key,
             image: image.clone(),
-        });
+        }) && let Some(img) = old.image
+        {
+            cx.drop_image(img, None);
+        }
         image
     }
 
@@ -713,7 +766,12 @@ impl MainPanelView {
         if self.is_any_input_composing_ime(cx) {
             return;
         }
-        if self.cat_drag.take().is_some() {
+        if let Some(prev) = self.cat_drag.take() {
+            if let Some(cache) = prev.cached_lens
+                && let Some(img) = cache.image
+            {
+                cx.drop_image(img, None);
+            }
             cx.notify();
             return;
         }
@@ -788,25 +846,135 @@ impl MainPanelView {
             return;
         }
 
-        match ks.key.as_str() {
-            "escape" => {
-                self.handle_escape(window, cx);
-                cx.stop_propagation();
+        if ks.key == "escape" {
+            self.handle_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ks.key == "tab" {
+            if search_focused {
+                window.focus(&self.focus_handle, cx);
+            } else {
+                let fh = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
             }
-            "tab" => {
-                if search_focused {
-                    window.focus(&self.focus_handle, cx);
-                } else {
+            cx.stop_propagation();
+            return;
+        }
+
+        let chord_lookup = keystroke_to_chord(ks);
+        let mods = chord_lookup.modifiers;
+        let has_chord_mod = mods.ctrl || mods.alt || mods.meta;
+        let key_lower = ks.key.to_ascii_lowercase();
+        let is_fn_key = chord_lookup.key.starts_with('F')
+            && chord_lookup.key.len() >= 2
+            && chord_lookup.key[1..].bytes().all(|b| b.is_ascii_digit());
+        let allows_in_search =
+            has_chord_mod || is_fn_key || matches!(key_lower.as_str(), "enter" | "return");
+
+        let matched_cmd = self
+            .workspace
+            .read(cx)
+            .keybindings
+            .match_command(BindingScope::Panel, mods, &chord_lookup.key)
+            .filter(|cmd| {
+                if !search_focused {
+                    return true;
+                }
+                if matches!(
+                    cmd,
+                    CommandId::CopySelected
+                        | CommandId::UndoDelete
+                        | CommandId::DeleteEntry
+                        | CommandId::ToggleLargePreview
+                ) {
+                    return false;
+                }
+                allows_in_search
+            });
+
+        if let Some(cmd) = matched_cmd {
+            match cmd {
+                CommandId::FocusSearch => {
                     let fh = self.search_input.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
                 }
-                cx.stop_propagation();
+                CommandId::PasteSelected => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.execute_paste_or_copy(false, true, false, Some(window), cx);
+                    });
+                }
+                CommandId::PastePlainText => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.execute_paste_or_copy(true, true, false, Some(window), cx);
+                    });
+                }
+                CommandId::PasteKeepOpen => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.execute_paste_or_copy(false, true, true, Some(window), cx);
+                    });
+                }
+                CommandId::CopySelected => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.execute_paste_or_copy(false, false, false, Some(window), cx);
+                    });
+                }
+                CommandId::TranslateToggle => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.trigger_translation(false, cx);
+                    });
+                }
+                CommandId::AssignCategory => {
+                    if let Some(id) = self.workspace.read(cx).selected_entry_id.clone() {
+                        self.set_overlay(ActiveOverlay::CategoryAssign(id), Some(window), cx);
+                    }
+                }
+                CommandId::TogglePin => {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.toggle_pin_selected(cx));
+                }
+                CommandId::ToggleFavorite => {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.toggle_favorite_selected(cx));
+                }
+                CommandId::ToggleLock => {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.toggle_lock_selected(cx));
+                }
+                CommandId::EditEntry => {
+                    if let Some(entry) = self.workspace.read(cx).selected_entry().cloned()
+                        && let Some(text) = entry.plain_text()
+                    {
+                        let initial = text.to_string();
+                        self.edit_input
+                            .update(cx, |inp, cx| inp.set_text(initial, cx));
+                        self.set_overlay(ActiveOverlay::EditEntry(entry.id), Some(window), cx);
+                        let fh = self.edit_input.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    }
+                }
+                CommandId::DeleteEntry => {
+                    self.workspace.update(cx, |ws, cx| ws.delete_selected(cx));
+                }
+                CommandId::UndoDelete => {
+                    self.workspace.update(cx, |ws, cx| ws.undo_delete(cx));
+                }
+                CommandId::ToggleLargePreview => {
+                    self.workspace
+                        .update(cx, |ws, cx| ws.toggle_large_preview(cx));
+                }
+                CommandId::QuickPaste { index } => {
+                    self.workspace.update(cx, |ws, cx| {
+                        ws.quick_paste_visible(index, Some(window), cx);
+                    });
+                }
+                CommandId::TogglePanel | CommandId::OpenCategory { .. } => {}
             }
-            "f" if primary => {
-                let fh = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
-                cx.stop_propagation();
-            }
+            cx.stop_propagation();
+            return;
+        }
+
+        match ks.key.as_str() {
             "up" => {
                 let next_idx = self.workspace.update(cx, |ws, cx| {
                     let next = ws.selected_index.saturating_sub(1);
@@ -850,76 +1018,6 @@ impl MainPanelView {
             }
             "right" if !search_focused => {
                 self.workspace.update(cx, |ws, cx| ws.cycle_category(1, cx));
-                cx.stop_propagation();
-            }
-            "enter" => {
-                let plain = ks.modifiers.shift;
-                let keep = primary;
-                self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(plain, true, keep, Some(window), cx);
-                });
-                cx.stop_propagation();
-            }
-            "c" if primary && !search_focused => {
-                self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(false, false, false, Some(window), cx);
-                });
-                cx.stop_propagation();
-            }
-            "t" if primary => {
-                self.workspace.update(cx, |ws, cx| {
-                    ws.trigger_translation(false, cx);
-                });
-                cx.stop_propagation();
-            }
-            "g" if primary => {
-                if let Some(id) = self.workspace.read(cx).selected_entry_id.clone() {
-                    self.set_overlay(ActiveOverlay::CategoryAssign(id), Some(window), cx);
-                }
-                cx.stop_propagation();
-            }
-            "p" if primary => {
-                self.workspace
-                    .update(cx, |ws, cx| ws.toggle_pin_selected(cx));
-                cx.stop_propagation();
-            }
-            "d" if primary => {
-                self.workspace
-                    .update(cx, |ws, cx| ws.toggle_favorite_selected(cx));
-                cx.stop_propagation();
-            }
-            "e" if primary => {
-                if let Some(entry) = self.workspace.read(cx).selected_entry().cloned()
-                    && let Some(text) = entry.plain_text()
-                {
-                    let initial = text.to_string();
-                    self.edit_input
-                        .update(cx, |inp, cx| inp.set_text(initial, cx));
-                    self.set_overlay(ActiveOverlay::EditEntry(entry.id), Some(window), cx);
-                    let fh = self.edit_input.read(cx).focus_handle(cx);
-                    window.focus(&fh, cx);
-                }
-                cx.stop_propagation();
-            }
-            "space" if !search_focused => {
-                self.workspace
-                    .update(cx, |ws, cx| ws.toggle_large_preview(cx));
-                cx.stop_propagation();
-            }
-            "delete" | "backspace" if !search_focused => {
-                self.workspace.update(cx, |ws, cx| ws.delete_selected(cx));
-                cx.stop_propagation();
-            }
-            "z" if primary && !search_focused => {
-                self.workspace.update(cx, |ws, cx| ws.undo_delete(cx));
-                cx.stop_propagation();
-            }
-            k if primary && k.len() == 1 && k.chars().all(|c| ('1'..='9').contains(&c)) => {
-                if let Ok(digit) = k.parse::<u8>() {
-                    self.workspace.update(cx, |ws, cx| {
-                        ws.quick_paste_visible(digit, Some(window), cx);
-                    });
-                }
                 cx.stop_propagation();
             }
             // Direct typing when list is focused seamlessly routes into search input (02-interaction.md)
@@ -1381,7 +1479,7 @@ impl MainPanelView {
                     let lens_w = (drag.pill_w + 10.0).max(38.0);
                     let pill_cx_inner = drag.pill_x + drag.pill_w * 0.5;
                     let has_strip = drag.strip.is_some();
-                    let strip_cx = pill_cx_inner + CAT_TRACK_PAD + CAT_STRIP_CAPTURE_PAD;
+                    let strip_cx = pill_cx_inner - drag.capture_offset_x;
                     let strip_cy = CAT_STRIP_CAPTURE_PAD + CAT_TRACK_HEIGHT * 0.5;
                     let cache_key = (
                         (strip_cx * 2.0).round() as i32,
@@ -1408,10 +1506,13 @@ impl MainPanelView {
                             hovered_accent,
                             &glass_settings,
                         );
-                        drag.cached_lens = Some(CategoryLensCache {
+                        if let Some(old) = drag.cached_lens.replace(CategoryLensCache {
                             key: cache_key,
                             image: built.clone(),
-                        });
+                        }) && let Some(img) = old.image
+                        {
+                            cx.drop_image(img, None);
+                        }
                         built
                     };
                     cached_img.map(|img_arc| (img_arc, pill_cx_inner, lens_w, has_strip))
@@ -1518,14 +1619,39 @@ impl MainPanelView {
                             {
                                 this.cat_drag_seq = this.cat_drag_seq.wrapping_add(1);
                                 let drag_id = this.cat_drag_seq;
-                                let need_capture = !is_solid && cfg!(target_os = "windows");
-                                let strip_w = layout.total_w
+                                let raw_origin_x =
+                                    layout.inner_origin_x - CAT_TRACK_PAD - CAT_STRIP_CAPTURE_PAD;
+                                let raw_strip_w = layout.total_w
                                     + CAT_TRACK_PAD * 2.0
                                     + CAT_STRIP_CAPTURE_PAD * 2.0;
+                                let win_w = window.bounds().size.width.as_f32();
+                                let vp = this.cat_scroll.bounds();
+                                let (vis_left, vis_right) = if vp.size.width.as_f32() > 1.0 {
+                                    (
+                                        vp.origin.x.as_f32().max(0.0),
+                                        (vp.origin.x + vp.size.width).as_f32().min(win_w),
+                                    )
+                                } else {
+                                    (0.0, win_w)
+                                };
+                                let cap_left = raw_origin_x.max(vis_left);
+                                let cap_right = (raw_origin_x + raw_strip_w).min(vis_right);
+                                let strip_w = (cap_right - cap_left).max(1.0);
+                                let capture_offset_x = cap_left - layout.inner_origin_x;
+                                let need_capture = !is_solid
+                                    && cfg!(target_os = "windows")
+                                    && cap_right > cap_left + 1.0;
                                 let strip_h = CAT_TRACK_HEIGHT + CAT_STRIP_CAPTURE_PAD * 2.0;
+                                if let Some(prev) = this.cat_drag.take()
+                                    && let Some(cache) = prev.cached_lens
+                                    && let Some(img) = cache.image
+                                {
+                                    cx.drop_image(img, None);
+                                }
                                 this.cat_drag = Some(ActiveCategoryDrag {
                                     drag_id,
                                     inner_origin_x: layout.inner_origin_x,
+                                    capture_offset_x,
                                     total_w: layout.total_w,
                                     rects: layout.tab_rects,
                                     filters: filters_for_tab.clone(),
@@ -1543,9 +1669,6 @@ impl MainPanelView {
                                 });
                                 if need_capture {
                                     let weak_self = cx.entity().downgrade();
-                                    let track_origin_x = layout.inner_origin_x
-                                        - CAT_TRACK_PAD
-                                        - CAT_STRIP_CAPTURE_PAD;
                                     let track_origin_y = layout.inner_origin_y
                                         - CAT_TRACK_PAD
                                         - CAT_STRIP_CAPTURE_PAD;
@@ -1564,7 +1687,7 @@ impl MainPanelView {
                                                 return;
                                             }
                                             let capture_rect = Rect::new(
-                                                track_origin_x,
+                                                cap_left,
                                                 track_origin_y,
                                                 strip_w,
                                                 strip_h,
@@ -1589,7 +1712,11 @@ impl MainPanelView {
                                                 {
                                                     drag.strip = captured;
                                                     drag.strip_capture_pending = false;
-                                                    drag.cached_lens = None;
+                                                    if let Some(old) = drag.cached_lens.take()
+                                                        && let Some(img) = old.image
+                                                    {
+                                                        cx.drop_image(img, None);
+                                                    }
                                                     cx.notify();
                                                 }
                                             });
@@ -1822,16 +1949,129 @@ impl MainPanelView {
                     }),
             );
 
+        let viewport_w = self.cat_scroll.bounds().size.width.as_f32();
+        let total_tabs_w = self.cat_layout.borrow().total_w;
+        let content_w = total_tabs_w + track_pad * 2.0;
+        let raw_max_x = self.cat_scroll.max_offset().x.as_f32();
+        let max_scroll_x = if raw_max_x > 0.5 {
+            raw_max_x
+        } else if viewport_w > 1.0 {
+            (content_w - viewport_w).max(0.0)
+        } else {
+            0.0
+        };
+        let has_overflow = max_scroll_x > 1.0;
+        let mut cur_scroll_x = self
+            .cat_scroll
+            .offset()
+            .x
+            .as_f32()
+            .clamp(-max_scroll_x, 0.0);
+
+        if self.last_scrolled_cat_idx != Some(active_idx)
+            && viewport_w > 1.0
+            && let Some(rects) = measured_rects.as_ref()
+            && let Some(&(tab_x, tab_w)) = rects.get(active_idx)
+        {
+            let item_left = tab_x + track_pad;
+            let item_right = item_left + tab_w;
+            let vis_left = -cur_scroll_x;
+            let vis_right = vis_left + viewport_w;
+            let pad = 8.0;
+            let next_scroll_x = if item_left < vis_left + pad {
+                -(item_left - pad).max(0.0).min(max_scroll_x)
+            } else if item_right > vis_right - pad {
+                -(item_right - viewport_w + pad).max(0.0).min(max_scroll_x)
+            } else {
+                cur_scroll_x
+            };
+            if (next_scroll_x - cur_scroll_x).abs() > 0.5 {
+                cur_scroll_x = next_scroll_x;
+                self.cat_scroll
+                    .set_offset(gpui::point(px(next_scroll_x), px(0.0)));
+            }
+            self.last_scrolled_cat_idx = Some(active_idx);
+        }
+
+        let can_scroll_left = has_overflow && -cur_scroll_x > 1.0;
+        let can_scroll_right = has_overflow && -cur_scroll_x < max_scroll_x - 1.0;
+
+        let scroll_btn =
+            |id: &'static str, ico: Icon, enabled: bool, delta_x: f32, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .size(px(22.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.chip_bg)
+                    .border_1()
+                    .border_color(if is_solid {
+                        theme.divider
+                    } else {
+                        theme.glass_btn_rim
+                    })
+                    .opacity(if enabled { 1.0 } else { 0.35 })
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme.row_hover_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let cur = this.cat_scroll.offset().x.as_f32();
+                                    let max_x = this.cat_scroll.max_offset().x.as_f32().max(0.0);
+                                    let next = (cur + delta_x).clamp(-max_x, 0.0);
+                                    this.cat_scroll.set_offset(gpui::point(px(next), px(0.0)));
+                                    cx.notify();
+                                }),
+                            )
+                    })
+                    .child(icon(ico, 12.0, theme.text_secondary))
+            };
+
+        let left_btn = has_overflow.then(|| {
+            scroll_btn(
+                "cat-scroll-left",
+                Icon::ChevronLeft,
+                can_scroll_left,
+                160.0,
+                cx,
+            )
+        });
+        let right_btn = has_overflow.then(|| {
+            scroll_btn(
+                "cat-scroll-right",
+                Icon::ChevronRight,
+                can_scroll_right,
+                -160.0,
+                cx,
+            )
+        });
+
         div()
-            .id("category-strip")
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .flex()
             .items_center()
+            .gap(px(4.0))
             .px(px(12.0))
             .pt(px(7.0))
             .pb(px(8.0))
-            .overflow_x_scroll()
-            .child(track)
+            .when_some(left_btn, |el, btn| el.child(btn))
+            .child(
+                div()
+                    .id("category-strip")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.cat_scroll)
+                    .child(track),
+            )
+            .when_some(right_btn, |el, btn| el.child(btn))
             .into_any_element()
     }
 
@@ -2027,7 +2267,11 @@ impl MainPanelView {
         match overlay {
             ActiveOverlay::None => {
                 self.live_panel_surface = None;
-                self.overlay_glass_cache = None;
+                if let Some(old) = self.overlay_glass_cache.take()
+                    && let Some(img) = old.image
+                {
+                    cx.drop_image(img, None);
+                }
                 None
             }
             ActiveOverlay::SourceDropdown => {
@@ -2529,7 +2773,9 @@ impl MainPanelView {
                         ws.panel_bounds.size.height,
                     )
                 };
-                let est_h = (132.0 + cats.len() as f32 * 36.0).clamp(150.0, 320.0);
+                let max_modal_h = (panel_h - 32.0).clamp(180.0, 360.0);
+                let max_list_h = (max_modal_h - 134.0).max(48.0);
+                let est_h = (132.0 + cats.len() as f32 * 36.0).clamp(150.0, max_modal_h);
                 let glass_img = self.ensure_overlay_glass(
                     OverlayKindTag::CategoryAssign,
                     ((panel_w - 316.0) * 0.5).max(0.0),
@@ -2540,17 +2786,46 @@ impl MainPanelView {
                     theme.is_dark,
                     cx,
                 );
+                let scroll_max_y = self.cat_assign_scroll.max_offset().y.as_f32();
+                let scroll_cur_y = (-self.cat_assign_scroll.offset().y.as_f32()).max(0.0);
+                let list_vis_h = self
+                    .cat_assign_scroll
+                    .bounds()
+                    .size
+                    .height
+                    .as_f32()
+                    .min(max_list_h);
+                let list_vis_h = if list_vis_h > 1.0 {
+                    list_vis_h
+                } else {
+                    max_list_h
+                };
+                let show_thumb = scroll_max_y > 1.0 && list_vis_h > 24.0;
+                let thumb_h = if show_thumb {
+                    let ratio = (list_vis_h / (list_vis_h + scroll_max_y)).clamp(0.18, 1.0);
+                    (list_vis_h * ratio).max(20.0)
+                } else {
+                    0.0
+                };
+                let thumb_top = if show_thumb {
+                    let frac = (scroll_cur_y / scroll_max_y).clamp(0.0, 1.0);
+                    frac * (list_vis_h - thumb_h).max(0.0)
+                } else {
+                    0.0
+                };
                 let ws_toggle = self.workspace.clone();
                 let entry_for_add = entry_id.clone();
 
                 let modal_card = div()
                     .w(px(316.0))
+                    .max_h(px(max_modal_h))
                     .p(px(14.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -2562,65 +2837,115 @@ impl MainPanelView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .children(cats.into_iter().map(move |cat| {
-                                let checked = member_ids.contains(&cat.id);
-                                let ws_c = ws_toggle.clone();
-                                let eid = entry_id.clone();
-                                let cid = cat.id.clone();
-                                let dot = theme.parse_hex_or_accent(&cat.color_hex);
+                            .relative()
+                            .w_full()
+                            .min_h_0()
+                            .flex_1()
+                            .child(
                                 div()
-                                    .id(gpui::SharedString::from(format!("assign-{}", cat.id)))
-                                    .cursor_pointer()
+                                    .id("cat-assign-scroll")
+                                    .w_full()
+                                    .max_h(px(max_list_h))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.cat_assign_scroll)
+                                    .pr(px(if show_thumb { 8.0 } else { 0.0 }))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .bg(if checked {
-                                        theme.row_selected_bg
-                                    } else {
-                                        theme.input_bg
-                                    })
-                                    .hover(|s| if checked { s } else { s.bg(theme.row_hover_bg) })
-                                    .text_size(px(12.5))
-                                    .text_color(theme.text_primary)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        ws_c.update(cx, |ws, cx| {
-                                            if checked {
-                                                let _ = ws.service.remove_category(&eid, &cid);
-                                            } else {
-                                                let _ = ws.service.assign_category(&eid, &cid);
-                                            }
-                                            ws.reload_data(true);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .children(cats.into_iter().map(move |cat| {
+                                        let checked = member_ids.contains(&cat.id);
+                                        let ws_c = ws_toggle.clone();
+                                        let eid = entry_id.clone();
+                                        let cid = cat.id.clone();
+                                        let dot = theme.parse_hex_or_accent(&cat.color_hex);
                                         div()
+                                            .id(gpui::SharedString::from(format!(
+                                                "assign-{}",
+                                                cat.id
+                                            )))
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(7.0))
-                                            .child(div().size(px(7.0)).rounded_full().bg(dot))
-                                            .child(cat.name),
-                                    )
-                                    .when(checked, |el| {
-                                        el.child(icon(Icon::Check, 13.0, theme.accent))
-                                    })
-                            })),
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(px(RADIUS_ROW))
+                                            .bg(if checked {
+                                                theme.row_selected_bg
+                                            } else {
+                                                theme.input_bg
+                                            })
+                                            .hover(|s| {
+                                                if checked { s } else { s.bg(theme.row_hover_bg) }
+                                            })
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_primary)
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                ws_c.update(cx, |ws, cx| {
+                                                    if checked {
+                                                        let _ =
+                                                            ws.service.remove_category(&eid, &cid);
+                                                    } else {
+                                                        let _ =
+                                                            ws.service.assign_category(&eid, &cid);
+                                                    }
+                                                    ws.reload_data(true);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(dot),
+                                                    )
+                                                    .child(
+                                                        div().min_w_0().truncate().child(cat.name),
+                                                    ),
+                                            )
+                                            .when(checked, |el| {
+                                                el.child(div().flex_shrink_0().child(icon(
+                                                    Icon::Check,
+                                                    13.0,
+                                                    theme.accent,
+                                                )))
+                                            })
+                                    })),
+                            )
+                            .when(show_thumb, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(thumb_top))
+                                        .right(px(1.0))
+                                        .w(px(3.0))
+                                        .h(px(thumb_h))
+                                        .rounded_full()
+                                        .bg(theme.text_tertiary.opacity(0.45)),
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().flex_1().child(self.new_cat_input.clone()))
+                            .child(div().flex_1().min_w_0().child(self.new_cat_input.clone()))
                             .child(
                                 div()
                                     .id("btn-create-cat-inline")
+                                    .flex_shrink_0()
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -2664,6 +2989,7 @@ impl MainPanelView {
                     .child(
                         div()
                             .id("btn-close-cat-assign")
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .self_end()
                             .px(px(10.0))
@@ -3060,7 +3386,7 @@ impl Render for MainPanelView {
                                     ws_resume.update(cx, |ws, cx| {
                                         let _ = ws.service.resume_capture();
                                         ws.settings = ws.service.settings();
-                                        ws.tray_needs_refresh = true;
+                                        ws.request_tray_refresh();
                                         cx.notify();
                                     });
                                 })

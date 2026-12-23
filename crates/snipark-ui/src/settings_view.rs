@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use snipark_domain::{
-    CommandId, GlassEngine, GlassSettings, KeyChord, KeybindingProfile, LanguageSetting, Modifiers,
+    BindingScope, CommandId, GlassEngine, GlassSettings, KeybindingProfile, LanguageSetting,
     PanelPlacementMode, PreviewDisplayMode, Rect, ResolvedLocale, RetentionLimits, ThemeMode,
     TranslationTargetLanguage, current_platform_tag,
 };
@@ -41,7 +41,8 @@ use crate::preview_view::format_bytes;
 use crate::text_input::TextInput;
 use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 use crate::workspace::{
-    DismissPanel, WorkspaceModel, resolve_adaptive_panel_dark, schedule_idle_memory_trim,
+    DismissPanel, WorkspaceModel, cleanup_settings_window_closed, drop_render_image,
+    keystroke_to_chord, replace_render_image, resolve_adaptive_panel_dark,
 };
 
 // Fixed single-row segmented control metrics (zero Y-axis or height wobble during drag)
@@ -487,15 +488,16 @@ impl SettingsWindowView {
             }
         });
 
+        let act_obs = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording_command.take().is_some() {
+                this.workspace.read(cx).resume_global_hotkeys();
+                cx.notify();
+            }
+        });
+
         let ws_close = workspace.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            ws_close.update(cx, |ws, _| {
-                ws.settings_window = None;
-                ws.settings_native_token = None;
-                ws.settings_capture_excluded = false;
-                ws.settings_monitor_backdrop = None;
-            });
-            schedule_idle_memory_trim(ws_close.clone(), cx);
+            cleanup_settings_window_closed(&ws_close, true, cx);
             true
         });
 
@@ -619,7 +621,12 @@ impl SettingsWindowView {
                                 )
                             };
                             if still_live {
-                                this.window_glass_img = Some(img);
+                                replace_render_image(
+                                    &mut this.window_glass_img,
+                                    Some(img),
+                                    Some(window),
+                                    cx,
+                                );
                                 this.last_live_hash = Some(key);
                                 if next_dark != this.resolved_dark {
                                     this.resolved_dark = next_dark;
@@ -685,7 +692,7 @@ impl SettingsWindowView {
             segment_rects: Rc::new(RefCell::new(HashMap::new())),
             nav_rects: Rc::new(RefCell::new(Vec::new())),
             drag: Rc::new(RefCell::new(SettingsDragController::default())),
-            _subscriptions: vec![ws_obs, bounds_obs],
+            _subscriptions: vec![ws_obs, bounds_obs, act_obs],
         };
         view.refresh_window_glass(window, cx);
         view
@@ -785,7 +792,12 @@ impl SettingsWindowView {
                             )
                         };
                         if still_live {
-                            this.window_glass_img = Some(img);
+                            replace_render_image(
+                                &mut this.window_glass_img,
+                                Some(img),
+                                Some(window),
+                                cx,
+                            );
                             this.last_live_hash = Some(key);
                             if next_dark != this.resolved_dark {
                                 this.resolved_dark = next_dark;
@@ -831,7 +843,7 @@ impl SettingsWindowView {
             let had = self.window_glass_img.is_some()
                 || self.last_glass_key.is_some()
                 || self.last_live_hash.is_some();
-            self.window_glass_img = None;
+            drop_render_image(&mut self.window_glass_img, None, cx);
             self.last_glass_key = None;
             self.last_live_hash = None;
             if self.resolved_dark != os_dark {
@@ -917,7 +929,7 @@ impl SettingsWindowView {
         let changed = dark_flipped
             || self.window_glass_img.is_some() != next_img.is_some()
             || next_img.is_some();
-        self.window_glass_img = next_img;
+        replace_render_image(&mut self.window_glass_img, next_img, None, cx);
         self.last_glass_key = self.window_glass_img.is_some().then_some(key);
         changed
     }
@@ -1073,18 +1085,12 @@ impl SettingsWindowView {
             cx.propagate();
             return;
         }
-        if self.recording_command.is_some() {
-            self.recording_command = None;
+        if self.recording_command.take().is_some() {
+            self.workspace.read(cx).resume_global_hotkeys();
             cx.notify();
             return;
         }
-        self.workspace.update(cx, |ws, _| {
-            ws.settings_window = None;
-            ws.settings_native_token = None;
-            ws.settings_capture_excluded = false;
-            ws.settings_monitor_backdrop = None;
-        });
-        schedule_idle_memory_trim(self.workspace.clone(), cx);
+        cleanup_settings_window_closed(&self.workspace, true, cx);
         window.remove_window();
     }
 
@@ -1095,13 +1101,7 @@ impl SettingsWindowView {
         let ks = &event.keystroke;
         let Some(cmd) = self.recording_command.clone() else {
             if ks.key == "escape" {
-                self.workspace.update(cx, |ws, _| {
-                    ws.settings_window = None;
-                    ws.settings_native_token = None;
-                    ws.settings_capture_excluded = false;
-                    ws.settings_monitor_backdrop = None;
-                });
-                schedule_idle_memory_trim(self.workspace.clone(), cx);
+                cleanup_settings_window_closed(&self.workspace, true, cx);
                 window.remove_window();
                 cx.stop_propagation();
             }
@@ -1110,6 +1110,7 @@ impl SettingsWindowView {
 
         if ks.key == "escape" {
             self.recording_command = None;
+            self.workspace.read(cx).resume_global_hotkeys();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1121,38 +1122,24 @@ impl SettingsWindowView {
             return;
         }
 
-        let canonical_key = match ks.key.as_str() {
-            "`" | "backquote" => "Backquote".to_string(),
-            " " | "space" => "Space".to_string(),
-            "enter" => "Enter".to_string(),
-            "delete" => "Delete".to_string(),
-            other => other.to_uppercase(),
+        let chord = keystroke_to_chord(ks);
+        let scope = if matches!(cmd, CommandId::TogglePanel | CommandId::OpenCategory { .. }) {
+            BindingScope::Global
+        } else {
+            BindingScope::Panel
         };
-
-        let chord = KeyChord::new(
-            Modifiers {
-                ctrl: ks.modifiers.control,
-                alt: ks.modifiers.alt,
-                shift: ks.modifiers.shift,
-                meta: ks.modifiers.platform,
-            },
-            canonical_key,
-        );
 
         let result = self.workspace.update(cx, |ws, cx| {
             let mut next = ws.keybindings.clone();
-            if let Some(entry) = next.bindings.iter_mut().find(|b| b.command == cmd) {
-                entry.chords = vec![chord];
+            next.replace_command_chord(cmd, scope, chord);
+            let res = ws.apply_keybindings_atomic(next);
+            if res.is_err() {
+                ws.resume_global_hotkeys();
             }
-            next.validate(current_platform_tag())
-                .map_err(|e| e.to_string())?;
-            ws.service
-                .save_keybindings(&next)
-                .map_err(|e| e.to_string())?;
-            ws.keybindings = next;
-            ws.hotkeys_need_refresh = true;
-            cx.notify();
-            Ok::<(), String>(())
+            if res.is_ok() {
+                cx.notify();
+            }
+            res
         });
 
         self.recording_command = None;
@@ -1222,7 +1209,15 @@ impl SettingsWindowView {
             .is_some_and(|(k, _)| *k == cache_key);
         if !cache_hit {
             let frame = synthesize_settings_glass_preview(self.preview_preset, preview_dark, glass);
-            self.preview_cache = Some((cache_key, frame));
+            if let Some((_, old)) = self.preview_cache.replace((cache_key, frame)) {
+                cx.drop_image(old.backdrop_image, None);
+                if let Some(img) = old.panel_glass_image {
+                    cx.drop_image(img, None);
+                }
+                if let Some(img) = old.bubble_glass_image {
+                    cx.drop_image(img, None);
+                }
+            }
         }
 
         let Some((_, frame)) = self.preview_cache.as_ref() else {
@@ -2644,6 +2639,7 @@ impl SettingsWindowView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
+                                        this.workspace.read(cx).suspend_global_hotkeys();
                                         this.recording_command = Some(cmd_clone.clone());
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
@@ -2750,16 +2746,33 @@ impl SettingsWindowView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    let was_recording = this.recording_command.take().is_some();
                                     let def = KeybindingProfile::default_for_platform(
                                         current_platform_tag(),
                                     );
-                                    this.workspace.update(cx, |ws, cx| {
-                                        if ws.service.save_keybindings(&def).is_ok() {
-                                            ws.keybindings = def;
-                                            ws.hotkeys_need_refresh = true;
+                                    let result = this.workspace.update(cx, |ws, cx| {
+                                        let res = ws.apply_keybindings_atomic(def);
+                                        if res.is_err() && was_recording {
+                                            ws.resume_global_hotkeys();
+                                        }
+                                        if res.is_ok() {
                                             cx.notify();
                                         }
+                                        res
                                     });
+                                    match result {
+                                        Ok(()) => {
+                                            let loc = this.workspace.read(cx).locale;
+                                            this.status_banner = Some((
+                                                t(loc, TextKey::ToastHotkeysReset).to_string(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            this.status_banner = Some((err, true));
+                                        }
+                                    }
+                                    cx.notify();
                                 }),
                             )
                             .child(icon(Icon::Refresh, 12.0, theme.text_secondary))
@@ -3314,7 +3327,9 @@ impl Render for SettingsWindowView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.active_tab = tab;
-                            this.recording_command = None;
+                            if this.recording_command.take().is_some() {
+                                this.workspace.read(cx).resume_global_hotkeys();
+                            }
                             this.status_banner = None;
                             cx.notify();
                         }),
@@ -3722,13 +3737,7 @@ fn render_mac_traffic_lights(
                     s.bg(rgb(0xFF5F57)).border_color(rgba(0xE0443E99))
                 })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    close_ws.update(cx, |ws, _| {
-                        ws.settings_window = None;
-                        ws.settings_native_token = None;
-                        ws.settings_capture_excluded = false;
-                        ws.settings_monitor_backdrop = None;
-                    });
-                    schedule_idle_memory_trim(close_ws.clone(), cx);
+                    cleanup_settings_window_closed(&close_ws, true, cx);
                     window.remove_window();
                 })
                 .child(

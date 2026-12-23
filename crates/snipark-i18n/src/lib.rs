@@ -135,6 +135,8 @@ pub enum TextKey {
     ToastDeletedUndo,
     ToastSizeFuseSkipped,
     ToastHotkeyRegFailed,
+    ToastHotkeyUnsupported,
+    ToastHotkeysReset,
     ToastBlacklistAdded,
     ToastExportedDiagnostics,
     ToastSaved,
@@ -366,6 +368,8 @@ impl TextKey {
         Self::ToastDeletedUndo,
         Self::ToastSizeFuseSkipped,
         Self::ToastHotkeyRegFailed,
+        Self::ToastHotkeyUnsupported,
+        Self::ToastHotkeysReset,
         Self::ToastBlacklistAdded,
         Self::ToastExportedDiagnostics,
         Self::ToastSaved,
@@ -606,6 +610,8 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::ToastDeletedUndo => "已删除记录",
         TextKey::ToastSizeFuseSkipped => "内容超过单条体积上限，已自动跳过",
         TextKey::ToastHotkeyRegFailed => "全局快捷键 {hotkey} 注册失败，已保留原绑定",
+        TextKey::ToastHotkeyUnsupported => "不支持将 {hotkey} 设为全局快捷键",
+        TextKey::ToastHotkeysReset => "已恢复默认快捷键",
         TextKey::ToastBlacklistAdded => "已将「{app}」加入黑名单（仅影响后续复制）",
         TextKey::ToastExportedDiagnostics => "已导出不含剪贴板内容的诊断报告",
         TextKey::ToastSaved => "设置已保存",
@@ -842,6 +848,8 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::ToastHotkeyRegFailed => {
             "Global hotkey {hotkey} failed to register; kept previous binding"
         }
+        TextKey::ToastHotkeyUnsupported => "{hotkey} is not supported as a global hotkey",
+        TextKey::ToastHotkeysReset => "Restored default hotkeys",
         TextKey::ToastBlacklistAdded => "Added \"{app}\" to blacklist (applies to future copies)",
         TextKey::ToastExportedDiagnostics => "Exported content-free diagnostic report",
         TextKey::ToastSaved => "Settings saved",

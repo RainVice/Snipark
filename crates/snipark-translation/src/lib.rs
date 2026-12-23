@@ -107,7 +107,7 @@ struct ChatChoiceMessage {
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleTranslator {
-    agent: Agent,
+    agent: std::sync::Arc<std::sync::Mutex<Option<Agent>>>,
 }
 
 impl Default for OpenAiCompatibleTranslator {
@@ -118,17 +118,41 @@ impl Default for OpenAiCompatibleTranslator {
 
 impl OpenAiCompatibleTranslator {
     pub fn new() -> Self {
+        Self {
+            agent: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Drops the cached HTTP/TLS agent so idle background memory holds zero TLS pool buffers.
+    pub fn release_idle_memory(&self) {
+        if let Ok(mut slot) = self.agent.lock() {
+            *slot = None;
+        }
+    }
+
+    fn agent(&self) -> Agent {
+        if let Ok(mut slot) = self.agent.lock() {
+            if let Some(existing) = slot.as_ref() {
+                return existing.clone();
+            }
+            let created = Self::build_agent();
+            *slot = Some(created.clone());
+            return created;
+        }
+        Self::build_agent()
+    }
+
+    fn build_agent() -> Agent {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
-        let agent = Agent::config_builder()
+        Agent::config_builder()
             .tls_config(tls)
             .user_agent("Snipark/0.1")
             .http_status_as_error(false)
             .build()
-            .new_agent();
-        Self { agent }
+            .new_agent()
     }
 
     pub fn resolve_chat_url(raw_endpoint: &str) -> Result<Url, TranslationError> {
@@ -246,7 +270,7 @@ impl OpenAiCompatibleTranslator {
         };
 
         let mut builder = self
-            .agent
+            .agent()
             .post(url.as_str())
             .config()
             .timeout_global(Some(timeout))

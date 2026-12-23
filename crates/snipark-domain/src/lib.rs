@@ -9,8 +9,8 @@ pub use classifier::classify_representations;
 pub use error::DomainError;
 pub use geometry::{DisplayWorkArea, PlacementSide, Point, PreviewAnchorResult, Rect, Size};
 pub use keybindings::{
-    BindingScope, CommandId, KeyBindingEntry, KeyChord, KeybindingProfile, Modifiers,
-    current_platform_tag,
+    BindingScope, CommandId, KEYBINDING_FORMAT_VERSION, KeyBindingEntry, KeyChord,
+    KeybindingProfile, Modifiers, current_platform_tag, normalize_key_name, unshift_key_symbol,
 };
 pub use model::{
     Category, CategoryFilter, ClipboardSnapshot, ContentKind, Entry, EntryId, FileRef,

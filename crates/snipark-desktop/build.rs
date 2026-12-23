@@ -31,10 +31,10 @@ fn main() {
         ));
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.1.6"));
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| String::from("0.1.7"));
     let major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| String::from("0"));
     let minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| String::from("1"));
-    let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| String::from("6"));
+    let patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| String::from("7"));
 
     // Do NOT embed RT_MANIFEST here: `gpui` already embeds `1 RT_MANIFEST` with PerMonitorV2 DPI awareness.
     let rc_content = format!(

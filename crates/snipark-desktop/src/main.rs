@@ -14,7 +14,7 @@ use snipark_platform::{
 use snipark_storage::{
     MemorySecretStore, OsKeyringSecretStore, SecretStore, Storage, is_os_keyring_available,
 };
-use snipark_ui::{SniparkAppController, SniparkAssets};
+use snipark_ui::{EventWake, SniparkAppController, SniparkAssets};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -59,12 +59,14 @@ fn main() {
     // Bounded channel prevents memory growth under clipboard bursts (04-architecture.md)
     let (tx, rx) = mpsc::sync_channel(128);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let listener_handle = start_clipboard_listener(tx, stop_flag.clone());
+    let event_wake = EventWake::new();
+    let listener_handle = start_clipboard_listener(tx, stop_flag.clone(), event_wake.notifier());
 
     let open_on_start =
         !service.settings().onboarding_completed || std::env::args().any(|a| a == "--show");
     let service_for_run = service.clone();
     let stop_for_run = stop_flag.clone();
+    let wake_for_run = event_wake.clone();
 
     // P07: `QuitMode::Explicit` prevents GPUI from auto-exiting on Windows/Linux when the
     // last floating popup closes (`gpui-0.3.0/src/app.rs:3584-3592`); only tray Quit exits.
@@ -80,6 +82,7 @@ fn main() {
                 data_dir,
                 rx,
                 stop_for_run,
+                wake_for_run,
                 open_on_start,
                 cx,
             );

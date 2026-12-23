@@ -93,6 +93,83 @@ impl Modifiers {
     }
 }
 
+/// Normalizes platform/GPUI key names into Snipark's single canonical key identifier.
+pub fn normalize_key_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "`" | "backquote" => "Backquote".to_string(),
+        "" => String::new(),
+        " " | "space" => "Space".to_string(),
+        "enter" | "return" => "Enter".to_string(),
+        "tab" => "Tab".to_string(),
+        "escape" | "esc" => "Escape".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" | "del" => "Delete".to_string(),
+        "insert" => "Insert".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "pageup" => "PageUp".to_string(),
+        "pagedown" => "PageDown".to_string(),
+        "up" | "arrowup" => "ArrowUp".to_string(),
+        "down" | "arrowdown" => "ArrowDown".to_string(),
+        "left" | "arrowleft" => "ArrowLeft".to_string(),
+        "right" | "arrowright" => "ArrowRight".to_string(),
+        "-" | "minus" => "Minus".to_string(),
+        "=" | "equal" => "Equal".to_string(),
+        "," | "comma" => "Comma".to_string(),
+        "." | "period" => "Period".to_string(),
+        "/" | "slash" => "Slash".to_string(),
+        ";" | "semicolon" => "Semicolon".to_string(),
+        "'" | "quote" => "Quote".to_string(),
+        "[" | "bracketleft" => "BracketLeft".to_string(),
+        "]" | "bracketright" => "BracketRight".to_string(),
+        "\\" | "backslash" => "Backslash".to_string(),
+        lower
+            if lower.len() >= 2
+                && lower.starts_with('f')
+                && lower[1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            if let Ok(n) = lower[1..].parse::<u8>()
+                && (1..=24).contains(&n)
+            {
+                return format!("F{n}");
+            }
+            trimmed.to_string()
+        }
+        lower if lower.len() == 1 => lower.to_ascii_uppercase(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Recovers the base canonical key name when a platform keyboard backend (notably Windows GPUI)
+/// consumes `Shift` and emits the shifted symbol (e.g. `"!"` -> `("1", shift=true)`).
+pub fn unshift_key_symbol(raw: &str) -> Option<&'static str> {
+    match raw {
+        "~" => Some("Backquote"),
+        "!" => Some("1"),
+        "@" => Some("2"),
+        "#" => Some("3"),
+        "$" => Some("4"),
+        "%" => Some("5"),
+        "^" => Some("6"),
+        "&" => Some("7"),
+        "*" => Some("8"),
+        "(" => Some("9"),
+        ")" => Some("0"),
+        "_" => Some("Minus"),
+        "+" => Some("Equal"),
+        "{" => Some("BracketLeft"),
+        "}" => Some("BracketRight"),
+        "|" => Some("Backslash"),
+        ":" => Some("Semicolon"),
+        "\"" => Some("Quote"),
+        "<" => Some("Comma"),
+        ">" => Some("Period"),
+        "?" => Some("Slash"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KeyChord {
     pub modifiers: Modifiers,
@@ -105,6 +182,10 @@ impl KeyChord {
             modifiers,
             key: key.into(),
         }
+    }
+
+    pub fn matches(&self, mods: Modifiers, raw_key: &str) -> bool {
+        self.modifiers == mods && normalize_key_name(&self.key) == normalize_key_name(raw_key)
     }
 
     pub fn display_label(&self, is_macos: bool) -> String {
@@ -121,12 +202,35 @@ impl KeyChord {
         if self.modifiers.meta {
             parts.push(if is_macos { "⌘" } else { "Win" });
         }
-        let key_disp = match self.key.as_str() {
-            "Backquote" | "`" => "`".to_string(),
+        let canonical = normalize_key_name(&self.key);
+        let key_disp = match canonical.as_str() {
+            "Backquote" => "`".to_string(),
             "Enter" => "Enter".to_string(),
             "Space" => "Space".to_string(),
+            "Tab" => "Tab".to_string(),
+            "Escape" => "Esc".to_string(),
+            "Backspace" => "Backspace".to_string(),
             "Delete" => "Del".to_string(),
-            other => other.to_uppercase(),
+            "Insert" => "Ins".to_string(),
+            "Home" => "Home".to_string(),
+            "End" => "End".to_string(),
+            "PageUp" => "PgUp".to_string(),
+            "PageDown" => "PgDn".to_string(),
+            "ArrowUp" => "↑".to_string(),
+            "ArrowDown" => "↓".to_string(),
+            "ArrowLeft" => "←".to_string(),
+            "ArrowRight" => "→".to_string(),
+            "Minus" => "-".to_string(),
+            "Equal" => "=".to_string(),
+            "Comma" => ",".to_string(),
+            "Period" => ".".to_string(),
+            "Slash" => "/".to_string(),
+            "Semicolon" => ";".to_string(),
+            "Quote" => "'".to_string(),
+            "BracketLeft" => "[".to_string(),
+            "BracketRight" => "]".to_string(),
+            "Backslash" => "\\".to_string(),
+            other => other.to_string(),
         };
         parts.push(&key_disp);
         if is_macos {
@@ -266,7 +370,10 @@ impl KeybindingProfile {
                     continue;
                 }
                 for chord in &a.chords {
-                    if b.chords.contains(chord) {
+                    let norm_a = normalize_key_name(&chord.key);
+                    if b.chords.iter().any(|bc| {
+                        bc.modifiers == chord.modifiers && normalize_key_name(&bc.key) == norm_a
+                    }) {
                         return Err(DomainError::KeybindingConflict {
                             existing: format!("{:?}", a.command),
                             incoming: format!("{:?}", b.command),
@@ -276,6 +383,32 @@ impl KeybindingProfile {
             }
         }
         Ok(())
+    }
+
+    pub fn match_command(
+        &self,
+        scope: BindingScope,
+        mods: Modifiers,
+        raw_key: &str,
+    ) -> Option<CommandId> {
+        self.bindings
+            .iter()
+            .find(|b| b.scope == scope && b.chords.iter().any(|c| c.matches(mods, raw_key)))
+            .map(|b| b.command.clone())
+    }
+
+    pub fn replace_command_chord(&mut self, cmd: CommandId, scope: BindingScope, chord: KeyChord) {
+        let normalized = KeyChord::new(chord.modifiers, normalize_key_name(&chord.key));
+        if let Some(entry) = self.bindings.iter_mut().find(|b| b.command == cmd) {
+            entry.scope = scope;
+            entry.chords = vec![normalized];
+        } else {
+            self.bindings.push(KeyBindingEntry {
+                command: cmd,
+                scope,
+                chords: vec![normalized],
+            });
+        }
     }
 
     pub fn primary_label(&self, cmd: &CommandId) -> Option<String> {
@@ -323,11 +456,78 @@ mod tests {
         win.bindings.push(KeyBindingEntry {
             command: CommandId::ToggleLock,
             scope: BindingScope::Panel,
-            chords: vec![KeyChord::new(Modifiers::ctrl(), "T")],
+            chords: vec![KeyChord::new(Modifiers::ctrl(), "t")],
         });
         assert!(matches!(
             win.validate("windows"),
             Err(DomainError::KeybindingConflict { .. })
         ));
+    }
+
+    #[test]
+    fn normalizes_keys_recovers_shifted_symbols_and_matches_exact_modifiers() {
+        assert_eq!(normalize_key_name("`"), "Backquote");
+        assert_eq!(normalize_key_name("f12"), "F12");
+        assert_eq!(normalize_key_name("up"), "ArrowUp");
+        assert_eq!(normalize_key_name("-"), "Minus");
+        assert_eq!(unshift_key_symbol("!"), Some("1"));
+        assert_eq!(unshift_key_symbol("~"), Some("Backquote"));
+        assert_eq!(unshift_key_symbol("a"), None);
+
+        let mut win = KeybindingProfile::default_for_platform("windows");
+        win.replace_command_chord(
+            CommandId::TranslateToggle,
+            BindingScope::Panel,
+            KeyChord::new(
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    shift: false,
+                    meta: false,
+                },
+                "f9",
+            ),
+        );
+        assert_eq!(
+            win.primary_label(&CommandId::TranslateToggle).as_deref(),
+            Some("Ctrl+Alt+F9")
+        );
+        assert_eq!(
+            win.match_command(
+                BindingScope::Panel,
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    shift: false,
+                    meta: false,
+                },
+                "f9",
+            ),
+            Some(CommandId::TranslateToggle)
+        );
+        // Extra shift must NOT match Ctrl+Alt+F9
+        assert_eq!(
+            win.match_command(
+                BindingScope::Panel,
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    shift: true,
+                    meta: false,
+                },
+                "f9",
+            ),
+            None
+        );
+        // Insert-if-missing for commands absent from defaults
+        win.replace_command_chord(
+            CommandId::ToggleLock,
+            BindingScope::Panel,
+            KeyChord::new(Modifiers::ctrl(), "l"),
+        );
+        assert_eq!(
+            win.match_command(BindingScope::Panel, Modifiers::ctrl(), "l"),
+            Some(CommandId::ToggleLock)
+        );
     }
 }

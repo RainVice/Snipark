@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  APP_VERSION: "0.1.6"
+  APP_VERSION: "0.1.7"
 
 jobs:
   windows-build-and-package:

@@ -1,3 +1,7 @@
+use std::sync::Arc;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use std::sync::mpsc::{Receiver, sync_channel};
+
 use snipark_domain::ResolvedLocale;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use snipark_i18n::{TextKey, t};
@@ -24,13 +28,55 @@ pub enum TrayAction {
 pub struct NativeTrayController {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     tray: Option<tray_icon::TrayIcon>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    action_rx: Receiver<TrayAction>,
 }
 
 impl NativeTrayController {
-    pub fn new(locale: ResolvedLocale, status: TrayStatus) -> Self {
+    pub fn new_with_wake(
+        locale: ResolvedLocale,
+        status: TrayStatus,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            use tray_icon::{Icon, TrayIconBuilder};
+            use tray_icon::menu::MenuEvent;
+            use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+            let (tx, rx) = sync_channel::<TrayAction>(64);
+            let tx_click = tx.clone();
+            let wake_click = wake.clone();
+            TrayIconEvent::set_event_handler(Some(move |evt: TrayIconEvent| {
+                if matches!(
+                    evt,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) && tx_click.try_send(TrayAction::OpenPanel).is_ok()
+                {
+                    wake_click();
+                }
+            }));
+            MenuEvent::set_event_handler(Some(move |evt: MenuEvent| {
+                let action = match evt.id().as_ref() {
+                    "open" => Some(TrayAction::OpenPanel),
+                    "pause_5" => Some(TrayAction::Pause5m),
+                    "pause_15" => Some(TrayAction::Pause15m),
+                    "pause_60" => Some(TrayAction::Pause60m),
+                    "pause_manual" => Some(TrayAction::PauseManual),
+                    "resume" => Some(TrayAction::Resume),
+                    "settings" => Some(TrayAction::OpenSettings),
+                    "quit" => Some(TrayAction::Quit),
+                    _ => None,
+                };
+                if let Some(act) = action
+                    && tx.try_send(act).is_ok()
+                {
+                    wake();
+                }
+            }));
 
             let (rgba, w, h) = crate::icon::tray_icon_rgba(status == TrayStatus::Paused);
             let icon = Icon::from_rgba(rgba, w, h).ok();
@@ -47,11 +93,14 @@ impl NativeTrayController {
                 builder = builder.with_icon(ic);
             }
             let tray = builder.build().ok();
-            Self { tray }
+            Self {
+                tray,
+                action_rx: rx,
+            }
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let _ = (locale, status);
+            let _ = (locale, status, wake);
             Self {}
         }
     }
@@ -81,32 +130,9 @@ impl NativeTrayController {
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            use tray_icon::menu::MenuEvent;
-            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-
             let mut actions = Vec::new();
-            while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = evt
-                {
-                    actions.push(TrayAction::OpenPanel);
-                }
-            }
-            while let Ok(evt) = MenuEvent::receiver().try_recv() {
-                match evt.id().as_ref() {
-                    "open" => actions.push(TrayAction::OpenPanel),
-                    "pause_5" => actions.push(TrayAction::Pause5m),
-                    "pause_15" => actions.push(TrayAction::Pause15m),
-                    "pause_60" => actions.push(TrayAction::Pause60m),
-                    "pause_manual" => actions.push(TrayAction::PauseManual),
-                    "resume" => actions.push(TrayAction::Resume),
-                    "settings" => actions.push(TrayAction::OpenSettings),
-                    "quit" => actions.push(TrayAction::Quit),
-                    _ => {}
-                }
+            while let Ok(act) = self.action_rx.try_recv() {
+                actions.push(act);
             }
             actions
         }

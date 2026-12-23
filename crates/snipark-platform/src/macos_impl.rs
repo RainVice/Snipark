@@ -31,10 +31,178 @@ use snipark_domain::{
 
 use crate::{ListenerEvent, classify_target_input_kind};
 
-// macOS ApplicationServices Accessibility trust check
+use std::ffi::c_void;
+use std::os::raw::c_char;
+
+// macOS ApplicationServices Accessibility & CoreFoundation FFI
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: *const c_void,
+        parameterized_attribute: *const c_void,
+        parameter: *const c_void,
+        result: *mut *const c_void,
+    ) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+unsafe extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+}
+
+const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_VALUE_CGRECT_TYPE: i32 = 3;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+#[repr(C)]
+#[derive(Default)]
+struct AxCgRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+struct CfRef(*const c_void);
+
+impl Drop for CfRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `CfRef` exclusively owns a retained non-null CoreFoundation/AX object.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_str(cstr: &std::ffi::CStr) -> Option<CfRef> {
+    // SAFETY: `cstr` is a valid NUL-terminated UTF-8 static literal.
+    let ptr = unsafe {
+        CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+    };
+    (!ptr.is_null()).then_some(CfRef(ptr))
+}
+
+/// Reads the focused text input caret rectangle via macOS Accessibility API (`AXBoundsForRange`).
+/// AX coordinates use a top-left global display origin in logical points, matching `current_displays()`.
+fn focused_caret_rect() -> Option<Rect> {
+    // SAFETY: Pure read-only Accessibility trust check; returns immediately if denied.
+    if !unsafe { AXIsProcessTrusted() } {
+        return None;
+    }
+
+    let attr_focused = cf_str(c"AXFocusedUIElement")?;
+    let attr_range = cf_str(c"AXSelectedTextRange")?;
+    let attr_bounds = cf_str(c"AXBoundsForRange")?;
+
+    // SAFETY: Caller owns the returned system-wide AXUIElement and releases it via `CfRef`.
+    let sys_ptr = unsafe { AXUIElementCreateSystemWide() };
+    if sys_ptr.is_null() {
+        return None;
+    }
+    let sys = CfRef(sys_ptr);
+    // Keep hotkey open responsive even if a foreground app's AX server hangs.
+    // SAFETY: `sys.0` is a live AXUIElementRef.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.05);
+    }
+
+    let mut focused_ptr: *const c_void = std::ptr::null();
+    // SAFETY: `sys.0` and `attr_focused.0` are valid CF objects; success transfers ownership to `focused`.
+    if unsafe { AXUIElementCopyAttributeValue(sys.0, attr_focused.0, &mut focused_ptr) }
+        != K_AX_ERROR_SUCCESS
+        || focused_ptr.is_null()
+    {
+        return None;
+    }
+    let focused = CfRef(focused_ptr);
+    // SAFETY: `focused.0` is a live AXUIElementRef.
+    unsafe {
+        let _ = AXUIElementSetMessagingTimeout(focused.0, 0.05);
+    }
+
+    let mut range_ptr: *const c_void = std::ptr::null();
+    // SAFETY: `focused.0` and `attr_range.0` are valid CF objects; success transfers ownership to `range`.
+    if unsafe { AXUIElementCopyAttributeValue(focused.0, attr_range.0, &mut range_ptr) }
+        != K_AX_ERROR_SUCCESS
+        || range_ptr.is_null()
+    {
+        return None;
+    }
+    let range = CfRef(range_ptr);
+
+    let mut bounds_ptr: *const c_void = std::ptr::null();
+    // SAFETY: `focused.0`, `attr_bounds.0`, and `range.0` are valid CF objects; success transfers ownership to `bounds`.
+    if unsafe {
+        AXUIElementCopyParameterizedAttributeValue(
+            focused.0,
+            attr_bounds.0,
+            range.0,
+            &mut bounds_ptr,
+        )
+    } != K_AX_ERROR_SUCCESS
+        || bounds_ptr.is_null()
+    {
+        return None;
+    }
+    let bounds = CfRef(bounds_ptr);
+
+    let mut rect = AxCgRect::default();
+    // SAFETY: `rect` has exact C ABI layout matching `CGRect` (four `f64` fields on 64-bit macOS).
+    let ok = unsafe {
+        AXValueGetValue(
+            bounds.0,
+            K_AX_VALUE_CGRECT_TYPE,
+            (&mut rect as *mut AxCgRect).cast::<c_void>(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    let r = Rect::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width as f32,
+        rect.height as f32,
+    );
+    let finite = r.origin.x.is_finite()
+        && r.origin.y.is_finite()
+        && r.size.width.is_finite()
+        && r.size.height.is_finite();
+    if !finite
+        || r.size.width < 0.0
+        || r.size.height < 0.0
+        || (r.size.width < 1.0 && r.size.height < 1.0)
+        || (r.origin.x == 0.0 && r.origin.y == 0.0 && r.size.height <= 1.0)
+    {
+        return None;
+    }
+    Some(r)
+}
+
+/// Releases freed idle allocator heap pages back to macOS when no windows are visible.
+pub fn trim_idle_working_set() {
+    // SAFETY: Passing NULL requests pressure relief across all malloc zones in this process.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
 }
 
 const NSPOPUP_MENU_WINDOW_LEVEL: isize = 101;
@@ -255,6 +423,7 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
     }
 
     fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>) {
+        let caret = focused_caret_rect();
         let loc = NSEvent::mouseLocation();
         let primary_height = MainThreadMarker::new()
             .and_then(|mtm| NSScreen::screens(mtm).firstObject())
@@ -264,7 +433,7 @@ impl PlatformClipboardBridge for MacosPlatformBridge {
             x: loc.x as f32,
             y: (primary_height - loc.y) as f32,
         };
-        (None, Some(cursor))
+        (caret, Some(cursor))
     }
 
     fn apply_launch_at_login(&self, enabled: bool) -> Result<(), String> {
@@ -505,6 +674,7 @@ pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
 pub fn spawn_clipboard_listener(
     tx: SyncSender<ListenerEvent>,
     stop_flag: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("snipark-mac-clipboard".into())
@@ -519,8 +689,10 @@ pub fn spawn_clipboard_listener(
                     continue;
                 }
                 last_count = current;
-                if let Some(snap) = read_macos_pasteboard(&pb, current) {
-                    let _ = tx.try_send(ListenerEvent::Snapshot(snap));
+                if let Some(snap) = read_macos_pasteboard(&pb, current)
+                    && tx.try_send(ListenerEvent::Snapshot(snap)).is_ok()
+                {
+                    wake();
                 }
             }
         })

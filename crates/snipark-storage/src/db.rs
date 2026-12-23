@@ -131,7 +131,7 @@ impl Storage {
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -512;
+             PRAGMA cache_size = -256;
              PRAGMA mmap_size = 0;",
         )?;
 

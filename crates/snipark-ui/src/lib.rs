@@ -13,4 +13,4 @@ pub use panel_view::MainPanelView;
 pub use preview_view::PreviewBubbleView;
 pub use settings_view::SettingsWindowView;
 pub use theme::ThemeTokens;
-pub use workspace::{DismissPanel, SniparkAppController, WorkspaceModel};
+pub use workspace::{DismissPanel, EventWake, SniparkAppController, WorkspaceModel};

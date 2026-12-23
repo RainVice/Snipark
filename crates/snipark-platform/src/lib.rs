@@ -58,18 +58,19 @@ pub fn create_platform_bridge() -> Arc<dyn PlatformClipboardBridge> {
 pub fn start_clipboard_listener(
     tx: SyncSender<ListenerEvent>,
     stop_flag: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Option<std::thread::JoinHandle<()>> {
     #[cfg(target_os = "windows")]
     {
-        Some(windows_impl::spawn_clipboard_listener(tx, stop_flag))
+        Some(windows_impl::spawn_clipboard_listener(tx, stop_flag, wake))
     }
     #[cfg(target_os = "macos")]
     {
-        Some(macos_impl::spawn_clipboard_listener(tx, stop_flag))
+        Some(macos_impl::spawn_clipboard_listener(tx, stop_flag, wake))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (tx, stop_flag);
+        let _ = (tx, stop_flag, wake);
         None
     }
 }
@@ -417,6 +418,10 @@ pub fn trim_idle_working_set() {
     #[cfg(target_os = "windows")]
     {
         windows_impl::trim_idle_working_set();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::trim_idle_working_set();
     }
 }
 

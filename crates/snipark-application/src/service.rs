@@ -772,6 +772,10 @@ impl ClipboardService {
     }
 
     pub fn release_idle_memory(&self) {
+        if let Ok(mut last_deleted) = self.last_deleted.lock() {
+            *last_deleted = None;
+        }
+        self.translator.release_idle_memory();
         if let Ok(storage) = self.storage.lock() {
             let _ = storage.release_idle_memory();
         }

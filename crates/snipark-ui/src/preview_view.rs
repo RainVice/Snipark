@@ -57,15 +57,16 @@ impl PreviewBubbleView {
         });
 
         let ws_close = workspace.clone();
-        window.on_window_should_close(cx, move |_, cx| {
-            ws_close.update(cx, |ws, _| {
+        window.on_window_should_close(cx, move |window, cx| {
+            ws_close.update(cx, |ws, cx| {
                 ws.preview_window = None;
                 ws.preview_native_token = None;
                 ws.preview_active = false;
                 ws.opening_preview = false;
                 ws.bubble_bounds = None;
                 ws.bubble_backdrop = None;
-                ws.bubble_glass_image = None;
+                crate::workspace::drop_render_image(&mut ws.bubble_glass_image, Some(window), cx);
+                ws.sync_window_open_flag();
             });
             true
         });
@@ -103,34 +104,47 @@ impl PreviewBubbleView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        let primary = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
-        } else {
-            ks.modifiers.control
-        };
+        if ks.key == "escape" {
+            self.dismiss(window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
-        match ks.key.as_str() {
-            "escape" => {
-                self.dismiss(window, cx);
-                cx.stop_propagation();
-            }
-            "enter" => {
-                let plain = ks.modifiers.shift;
-                let keep = primary;
+        let chord_lookup = crate::workspace::keystroke_to_chord(ks);
+        let matched = self.workspace.read(cx).keybindings.match_command(
+            snipark_domain::BindingScope::Panel,
+            chord_lookup.modifiers,
+            &chord_lookup.key,
+        );
+
+        match matched {
+            Some(snipark_domain::CommandId::PasteSelected) => {
                 self.workspace.update(cx, |ws, cx| {
-                    ws.execute_paste_or_copy(plain, true, keep, Some(window), cx);
+                    ws.execute_paste_or_copy(false, true, false, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
-            "t" if primary => {
+            Some(snipark_domain::CommandId::PastePlainText) => {
                 self.workspace.update(cx, |ws, cx| {
-                    ws.trigger_translation(false, cx);
+                    ws.execute_paste_or_copy(true, true, false, Some(window), cx);
                 });
                 cx.stop_propagation();
             }
-            "c" if primary => {
+            Some(snipark_domain::CommandId::PasteKeepOpen) => {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.execute_paste_or_copy(false, true, true, Some(window), cx);
+                });
+                cx.stop_propagation();
+            }
+            Some(snipark_domain::CommandId::CopySelected) => {
                 self.workspace.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(false, false, true, Some(window), cx);
+                });
+                cx.stop_propagation();
+            }
+            Some(snipark_domain::CommandId::TranslateToggle) => {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.trigger_translation(false, cx);
                 });
                 cx.stop_propagation();
             }

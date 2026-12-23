@@ -1,14 +1,19 @@
+use std::cell::RefCell;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, KeyBinding, Point as GpuiPoint,
-    QuitMode, RenderImage, Size as GpuiSize, Window, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, actions, prelude::*, px,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, KeyBinding, Keystroke,
+    Point as GpuiPoint, QuitMode, RenderImage, Size as GpuiSize, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, actions, prelude::*, px,
 };
 
 actions!(snipark, [DismissPanel]);
@@ -19,8 +24,9 @@ use snipark_application::{
 };
 use snipark_domain::{
     AppSettings, Category, CategoryFilter, ContentKind, Entry, EntryId, GlassEngine, IngestOutcome,
-    KeybindingProfile, PanelPlacementMode, PlacementSide, Point, PreviewDisplayMode, Rect,
-    ResolvedLocale, Size, SourceFilter, SystemCategory,
+    KeyChord, KeybindingProfile, Modifiers, PanelPlacementMode, PlacementSide, Point,
+    PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory,
+    current_platform_tag, normalize_key_name, unshift_key_symbol,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
@@ -45,6 +51,107 @@ use crate::settings_view::SettingsWindowView;
 use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
 
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
+
+/// Zero-dependency async wakeup primitive used so the background controller sleeps at 0 Hz
+/// when all windows are closed, while waking instantaneously on clipboard/hotkey/tray events.
+#[derive(Clone, Default)]
+pub struct EventWake(Arc<Mutex<EventWakeState>>);
+
+#[derive(Default)]
+struct EventWakeState {
+    notified: bool,
+    waker: Option<Waker>,
+}
+
+impl EventWake {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let waker = if let Ok(mut st) = self.0.lock() {
+            st.notified = true;
+            st.waker.take()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let cloned = self.clone();
+        Arc::new(move || cloned.notify())
+    }
+
+    pub fn notified(&self) -> EventWakeFuture {
+        EventWakeFuture(self.clone())
+    }
+}
+
+pub struct EventWakeFuture(EventWake);
+
+impl Future for EventWakeFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if let Ok(mut st) = self.0.0.lock() {
+            if st.notified {
+                st.notified = false;
+                return Poll::Ready(());
+            }
+            st.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+/// Immediately drops an optional `RenderImage` from GPUI's GPU/CPU sprite atlas.
+pub fn drop_render_image(
+    slot: &mut Option<Arc<RenderImage>>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    if let Some(old) = slot.take() {
+        cx.drop_image(old, window);
+    }
+}
+
+/// Replaces an optional `RenderImage`, immediately freeing the previous atlas tile.
+pub fn replace_render_image(
+    slot: &mut Option<Arc<RenderImage>>,
+    next: Option<Arc<RenderImage>>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    if let Some(old) = std::mem::replace(slot, next) {
+        cx.drop_image(old, window);
+    }
+}
+
+/// Converts a GPUI `Keystroke`'s modifiers into domain `Modifiers`.
+pub fn keystroke_to_mods(ks: &Keystroke) -> Modifiers {
+    Modifiers {
+        ctrl: ks.modifiers.control,
+        alt: ks.modifiers.alt,
+        shift: ks.modifiers.shift,
+        meta: ks.modifiers.platform,
+    }
+}
+
+/// Converts a GPUI `Keystroke` into a canonical `KeyChord`, restoring `Shift` when Windows GPUI
+/// collapses `Shift+digit/punctuation` into shifted symbols like `"!"` or `"~"`.
+pub fn keystroke_to_chord(ks: &Keystroke) -> KeyChord {
+    let mut mods = keystroke_to_mods(ks);
+    let key = if let Some(base) = unshift_key_symbol(&ks.key) {
+        mods.shift = true;
+        base.to_string()
+    } else {
+        normalize_key_name(&ks.key)
+    };
+    KeyChord::new(mods, key)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubbleAnimPhase {
@@ -125,9 +232,11 @@ pub struct WorkspaceModel {
     pub bubble_transition_epoch: u64,
     pub bubble_displayed_entry_id: Option<EntryId>,
 
-    // Status dirty flag so background controller updates native tray menu/hotkeys immediately
-    pub tray_needs_refresh: bool,
-    pub hotkeys_need_refresh: bool,
+    // Main-thread OS hotkey controller + idle event-pump flags
+    hotkeys: Option<Rc<RefCell<NativeHotkeyController>>>,
+    event_wake: Option<EventWake>,
+    any_window_open: Arc<AtomicBool>,
+    tray_dirty: Arc<AtomicBool>,
     pub last_read_error: bool,
 }
 
@@ -135,9 +244,9 @@ impl WorkspaceModel {
     pub fn new(service: Arc<ClipboardService>, data_dir: PathBuf) -> Self {
         let settings = service.settings();
         let locale = resolve_locale(settings.language);
-        let keybindings = service.load_keybindings().unwrap_or_else(|_| {
-            KeybindingProfile::default_for_platform(snipark_domain::current_platform_tag())
-        });
+        let keybindings = service
+            .load_keybindings()
+            .unwrap_or_else(|_| KeybindingProfile::default_for_platform(current_platform_tag()));
 
         Self {
             service,
@@ -192,8 +301,10 @@ impl WorkspaceModel {
             bubble_anim_phase: BubbleAnimPhase::Idle,
             bubble_transition_epoch: 0,
             bubble_displayed_entry_id: None,
-            tray_needs_refresh: false,
-            hotkeys_need_refresh: false,
+            hotkeys: None,
+            event_wake: None,
+            any_window_open: Arc::new(AtomicBool::new(false)),
+            tray_dirty: Arc::new(AtomicBool::new(false)),
             last_read_error: false,
         }
     }
@@ -215,6 +326,84 @@ impl WorkspaceModel {
     pub fn bump_idle_trim_generation(&mut self) -> u64 {
         self.idle_trim_generation = self.idle_trim_generation.wrapping_add(1);
         self.idle_trim_generation
+    }
+
+    /// Updates the lock-free `any_window_open` flag used by the idle event pump and wakes it
+    /// immediately when transitioning into active mode.
+    pub fn sync_window_open_flag(&self) {
+        let open = self.has_any_window_open();
+        let was_open = self.any_window_open.swap(open, Ordering::AcqRel);
+        if open
+            && !was_open
+            && let Some(wake) = &self.event_wake
+        {
+            wake.notify();
+        }
+    }
+
+    /// Marks the native tray menu/tooltip dirty and wakes the event pump immediately.
+    pub fn request_tray_refresh(&self) {
+        self.tray_dirty.store(true, Ordering::Release);
+        if let Some(wake) = &self.event_wake {
+            wake.notify();
+        }
+    }
+
+    /// Atomically validates, registers with the OS, persists to SQLite, and commits `next`.
+    /// On any failure, OS bindings and `self.keybindings` remain at their previous valid state.
+    pub fn apply_keybindings_atomic(&mut self, next: KeybindingProfile) -> Result<(), String> {
+        next.validate(current_platform_tag())
+            .map_err(|e| e.to_string())?;
+
+        if let Some(hotkeys) = &self.hotkeys
+            && let Err(err) = hotkeys.borrow_mut().apply_profile(&next)
+        {
+            let label = next
+                .primary_label(&err.command)
+                .unwrap_or_else(|| "—".into());
+            let key = if err.unsupported {
+                TextKey::ToastHotkeyUnsupported
+            } else {
+                TextKey::ToastHotkeyRegFailed
+            };
+            tracing::warn!(
+                "global hotkey apply failed for {:?} ({label}): {}",
+                err.command,
+                err.detail
+            );
+            return Err(t_args(self.locale, key, &[("hotkey", &label)]));
+        }
+
+        if let Err(err) = self.service.save_keybindings(&next) {
+            // Roll OS registration back to previous committed profile if persistence failed.
+            if let Some(hotkeys) = &self.hotkeys {
+                let _ = hotkeys.borrow_mut().apply_profile(&self.keybindings);
+            }
+            return Err(err.to_string());
+        }
+
+        self.keybindings = next;
+        Ok(())
+    }
+
+    /// Temporarily unregisters active OS global hotkeys while recording a new binding in Settings.
+    pub fn suspend_global_hotkeys(&self) {
+        if let Some(hotkeys) = &self.hotkeys {
+            hotkeys.borrow_mut().unregister_all();
+        }
+    }
+
+    /// Re-registers the committed global hotkey profile after recording ends or cancels.
+    pub fn resume_global_hotkeys(&self) {
+        if let Some(hotkeys) = &self.hotkeys
+            && let Err(err) = hotkeys.borrow_mut().apply_profile(&self.keybindings)
+        {
+            tracing::warn!(
+                "failed to resume global hotkeys for {:?}: {}",
+                err.command,
+                err.detail
+            );
+        }
     }
 
     pub fn floating_window_tokens(&self) -> Vec<usize> {
@@ -528,7 +717,7 @@ impl WorkspaceModel {
             self.settings = new_settings;
             self.locale = resolve_locale(self.settings.language);
             if self.locale != old_locale || self.is_paused() != old_paused {
-                self.tray_needs_refresh = true;
+                self.request_tray_refresh();
             }
             if layout_changed && self.panel_window.is_some() {
                 let desired = effective_panel_size(&self.settings);
@@ -1073,6 +1262,7 @@ impl SniparkAppController {
         data_dir: PathBuf,
         listener_rx: Receiver<ListenerEvent>,
         stop_flag: Arc<AtomicBool>,
+        event_wake: EventWake,
         open_panel_on_start: bool,
         cx: &mut App,
     ) {
@@ -1082,26 +1272,47 @@ impl SniparkAppController {
 
         let workspace = cx.new(|_| WorkspaceModel::new(service.clone(), data_dir));
 
-        let (initial_locale, initial_status, initial_bindings) = {
+        let (initial_locale, initial_status, initial_bindings, any_window_open, tray_dirty) = {
             let ws = workspace.read(cx);
-            (ws.locale, ws.tray_status(), ws.keybindings.clone())
+            (
+                ws.locale,
+                ws.tray_status(),
+                ws.keybindings.clone(),
+                ws.any_window_open.clone(),
+                ws.tray_dirty.clone(),
+            )
         };
 
-        let tray = NativeTrayController::new(initial_locale, initial_status);
-        let mut hotkeys = NativeHotkeyController::new();
-        if let Err(_err) = hotkeys.apply_profile(&initial_bindings) {
-            let label = initial_bindings
-                .primary_label(&snipark_domain::CommandId::TogglePanel)
-                .unwrap_or_else(|| "Ctrl+`".into());
-            workspace.update(cx, |ws, cx| {
-                let msg = t_args(
-                    ws.locale,
-                    TextKey::ToastHotkeyRegFailed,
-                    &[("hotkey", &label)],
+        let tray = NativeTrayController::new_with_wake(
+            initial_locale,
+            initial_status,
+            event_wake.notifier(),
+        );
+        let hotkeys = Rc::new(RefCell::new(NativeHotkeyController::new_with_wake(
+            event_wake.notifier(),
+        )));
+        let init_hk_err = hotkeys.borrow_mut().apply_profile(&initial_bindings).err();
+        workspace.update(cx, |ws, cx| {
+            ws.hotkeys = Some(hotkeys.clone());
+            ws.event_wake = Some(event_wake.clone());
+            if let Some(err) = init_hk_err {
+                let label = initial_bindings
+                    .primary_label(&err.command)
+                    .unwrap_or_else(|| "Ctrl+`".into());
+                let key = if err.unsupported {
+                    TextKey::ToastHotkeyUnsupported
+                } else {
+                    TextKey::ToastHotkeyRegFailed
+                };
+                tracing::warn!(
+                    "initial global hotkey apply failed for {:?} ({label}): {}",
+                    err.command,
+                    err.detail
                 );
+                let msg = t_args(ws.locale, key, &[("hotkey", &label)]);
                 ws.show_toast(msg, true, false, cx);
-            });
-        }
+            }
+        });
 
         if open_panel_on_start {
             open_or_toggle_panel(workspace.clone(), None, cx);
@@ -1109,20 +1320,31 @@ impl SniparkAppController {
             schedule_idle_memory_trim(workspace.clone(), cx);
         }
 
-        // Low-latency event-pump polling bounded OS channels (tray, global hotkey, clipboard):
-        // 16ms keeps hotkey response instantaneous (<=16ms vs 80ms) with negligible idle CPU (<0.1%).
+        // Idle-zero event pump:
+        // - When ALL windows are closed: parks on `event_wake.notified().await` (0 Hz, 0% CPU,
+        //   zero `WorkspaceModel` page touches so OS working-set trimming stays effective!).
+        // - When ANY window is open: polls every 16ms for outside-click dismiss, foreground
+        //   watchdog, and toast expiry.
         let ws_poll = workspace.clone();
         let stop_poll = stop_flag.clone();
         cx.spawn(async move |cx| {
             let mut tray = tray;
-            let mut hotkeys = hotkeys;
             let mut outside_fg_ticks: u8 = 0;
             let mut was_mouse_down = false;
 
             while !stop_poll.load(Ordering::Relaxed) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                let win_open = any_window_open.load(Ordering::Acquire);
+                if win_open {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                } else {
+                    event_wake.notified().await;
+                }
+
+                if stop_poll.load(Ordering::Relaxed) {
+                    break;
+                }
 
                 // 1. Drain clipboard snapshots from native listener
                 let mut snapshots = Vec::new();
@@ -1134,17 +1356,25 @@ impl SniparkAppController {
                     }
                 }
 
-                // 2. Poll global hotkeys & tray actions
-                let hotkey_actions = hotkeys.poll_pressed();
+                // 2. Drain global hotkeys & tray actions
+                let hotkey_actions = hotkeys.borrow().poll_pressed();
                 let tray_actions = tray.poll_actions();
+                let refresh_tray_flag = tray_dirty.swap(false, Ordering::AcqRel);
+                let active_window_now = any_window_open.load(Ordering::Acquire);
 
-                let should_update = !snapshots.is_empty()
+                let has_events = !snapshots.is_empty()
                     || had_read_err
                     || !hotkey_actions.is_empty()
-                    || !tray_actions.is_empty();
+                    || !tray_actions.is_empty()
+                    || refresh_tray_flag;
+
+                // Fast idle path: never touch GPUI `App` or `WorkspaceModel` when asleep with no events.
+                if !has_events && !active_window_now {
+                    continue;
+                }
 
                 cx.update(|cx| {
-                    if should_update {
+                    if has_events {
                         for snap in snapshots {
                             match service.ingest(snap) {
                                 Ok(IngestOutcome::Created(_))
@@ -1176,7 +1406,7 @@ impl SniparkAppController {
                             service.record_read_failure();
                             ws_poll.update(cx, |ws, _| {
                                 ws.last_read_error = true;
-                                ws.tray_needs_refresh = true;
+                                ws.request_tray_refresh();
                             });
                         }
 
@@ -1225,6 +1455,7 @@ impl SniparkAppController {
                                 }
                                 TrayAction::Quit => {
                                     stop_poll.store(true, Ordering::Relaxed);
+                                    event_wake.notify();
                                     service.shutdown_checkpoint();
                                     cx.quit();
                                     return;
@@ -1233,33 +1464,28 @@ impl SniparkAppController {
                         }
                     }
 
-                    // Expire toasts & sync dynamic tray / hotkeys when settings changed
-                    let (refresh_tray, refresh_hk, locale, status, bindings) =
-                        ws_poll.update(cx, |ws, cx| {
-                            if ws.expire_toast_if_needed() {
-                                cx.notify();
-                            }
-                            let rt = std::mem::take(&mut ws.tray_needs_refresh);
-                            let rh = std::mem::take(&mut ws.hotkeys_need_refresh);
-                            (rt, rh, ws.locale, ws.tray_status(), ws.keybindings.clone())
-                        });
-
-                    if refresh_tray {
+                    let do_tray_refresh =
+                        refresh_tray_flag || tray_dirty.swap(false, Ordering::AcqRel);
+                    if do_tray_refresh {
+                        let (locale, status) = {
+                            let ws = ws_poll.read(cx);
+                            (ws.locale, ws.tray_status())
+                        };
                         tray.update(locale, status);
                     }
-                    if refresh_hk && let Err(_e) = hotkeys.apply_profile(&bindings) {
-                        ws_poll.update(cx, |ws, cx| {
-                            let label = bindings
-                                .primary_label(&snipark_domain::CommandId::TogglePanel)
-                                .unwrap_or_else(|| "Ctrl+`".into());
-                            let msg = t_args(
-                                ws.locale,
-                                TextKey::ToastHotkeyRegFailed,
-                                &[("hotkey", &label)],
-                            );
-                            ws.show_toast(msg, true, false, cx);
-                        });
+
+                    if !any_window_open.load(Ordering::Acquire) {
+                        outside_fg_ticks = 0;
+                        was_mouse_down = false;
+                        return;
                     }
+
+                    // Expire toasts while any window is open
+                    ws_poll.update(cx, |ws, cx| {
+                        if ws.expire_toast_if_needed() {
+                            cx.notify();
+                        }
+                    });
 
                     // OS-authoritative click-outside + foreground watchdog (D15 / D17):
                     // 1) Immediate dismiss on any fresh pointer press outside the visible floating
@@ -1322,7 +1548,7 @@ impl SniparkAppController {
 fn sync_after_pause_change(workspace: &Entity<WorkspaceModel>, cx: &mut App) {
     workspace.update(cx, |ws, cx| {
         ws.settings = ws.service.settings();
-        ws.tray_needs_refresh = true;
+        ws.request_tray_refresh();
         cx.notify();
     });
 }
@@ -1458,7 +1684,19 @@ pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance 
         // corners + soft drop shadow consistently across Windows 10 and Windows 11.
         WindowBackgroundAppearance::Transparent
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if !is_glass {
+            WindowBackgroundAppearance::Opaque
+        } else if snipark_platform::has_native_liquid_glass() {
+            // macOS 26+ attaches native NSGlassEffectView directly; avoid stacking GPUI's
+            // NSVisualEffectView (`Blurred`) underneath it.
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if is_glass {
             WindowBackgroundAppearance::Blurred
@@ -1475,13 +1713,15 @@ pub fn close_panel_and_preview_from(
     cx: &mut App,
 ) {
     let target_to_restore = if restore_focus {
-        ws.target_context.clone()
+        ws.target_context.take()
     } else {
+        ws.target_context = None;
         None
     };
 
     ws.translation.close_session();
     ws.large_preview = false;
+    ws.toast = None;
     ws.panel_active = false;
     ws.preview_active = false;
     ws.panel_native_token = None;
@@ -1497,20 +1737,27 @@ pub fn close_panel_and_preview_from(
     ws.bubble_anim_phase = BubbleAnimPhase::Idle;
     ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
 
-    // Release Liquid Glass pixel buffers, in-memory entry vectors & SQLite page cache immediately
+    // Release Liquid Glass pixel buffers, GPU atlas tiles & in-memory entry vectors immediately
     ws.panel_monitor_backdrop = None;
     ws.panel_backdrop = None;
-    ws.panel_glass_image = None;
+    drop_render_image(&mut ws.panel_glass_image, None, cx);
     ws.bubble_backdrop = None;
-    ws.bubble_glass_image = None;
+    drop_render_image(&mut ws.bubble_glass_image, None, cx);
     ws.entries.clear();
     ws.entries.shrink_to_fit();
     ws.source_facets.clear();
     ws.source_facets.shrink_to_fit();
-    ws.service.release_idle_memory();
+    if ws.settings_window.is_none() {
+        ws.custom_categories.clear();
+        ws.custom_categories.shrink_to_fit();
+    }
 
     let preview_handle = ws.preview_window.take();
     let panel_handle = ws.panel_window.take();
+    ws.sync_window_open_flag();
+    if !ws.has_any_window_open() {
+        ws.service.release_idle_memory();
+    }
     let current_handle = current_window.as_ref().map(|w| w.window_handle());
 
     // Close preview bubble first (never owns foreground)
@@ -1824,6 +2071,7 @@ fn open_bubble_window_now(
                     && ws.bubble_transition_epoch == expected_epoch
                 {
                     ws.preview_window = Some(handle);
+                    ws.sync_window_open_flag();
                     ws.preview_native_token = preview_token;
                     ws.preview_capture_excluded = preview_excluded;
                     true
@@ -1903,12 +2151,12 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     };
 
     if !panel_open || panel_dragging {
-        let stale = workspace.update(cx, |ws, _| {
+        let stale = workspace.update(cx, |ws, cx| {
             ws.opening_preview = false;
             ws.bubble_bounds = None;
             ws.bubble_displayed_entry_id = None;
             ws.bubble_backdrop = None;
-            ws.bubble_glass_image = None;
+            drop_render_image(&mut ws.bubble_glass_image, None, cx);
             ws.bubble_anim_phase = BubbleAnimPhase::Idle;
             ws.preview_active = false;
             ws.preview_native_token = None;
@@ -1974,13 +2222,13 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             if !still_current {
                 return false;
             }
-            let stale = ws_task.update(cx, |ws, _| {
+            let stale = ws_task.update(cx, |ws, cx| {
                 ws.opening_preview = false;
                 ws.preview_active = false;
                 ws.preview_native_token = None;
                 ws.preview_capture_excluded = false;
                 ws.bubble_backdrop = None;
-                ws.bubble_glass_image = None;
+                drop_render_image(&mut ws.bubble_glass_image, None, cx);
                 ws.bubble_bounds = None;
                 ws.bubble_displayed_entry_id = None;
                 ws.bubble_anim_phase = BubbleAnimPhase::Idle;
@@ -2062,7 +2310,7 @@ pub fn handle_panel_window_moved(
         ws.bubble_bounds = None;
         ws.bubble_displayed_entry_id = None;
         ws.bubble_backdrop = None;
-        ws.bubble_glass_image = None;
+        drop_render_image(&mut ws.bubble_glass_image, None, cx);
         ws.bubble_anim_phase = BubbleAnimPhase::Idle;
         ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
         if let Some(stale_preview) = ws.preview_window.take() {
@@ -2083,7 +2331,7 @@ pub fn handle_panel_window_moved(
                     ws.resolved_dark,
                     Some(ws.resolved_dark),
                 );
-                ws.panel_glass_image = synthesize_live_window_glass(
+                let next_img = synthesize_live_window_glass(
                     live_raw,
                     win_rect.size.width,
                     win_rect.size.height,
@@ -2093,6 +2341,7 @@ pub fn handle_panel_window_moved(
                     &ws.settings.glass,
                     RealtimeGlassProfile::FloatingPanel,
                 );
+                replace_render_image(&mut ws.panel_glass_image, next_img, None, cx);
                 cx.notify();
             } else if let Some(ref monitor_bg) = ws.panel_monitor_backdrop {
                 let luma = monitor_bg.measure_region_luminance(ws.panel_bounds);
@@ -2102,7 +2351,7 @@ pub fn handle_panel_window_moved(
                     ws.resolved_dark,
                     Some(ws.resolved_dark),
                 );
-                ws.panel_glass_image = synthesize_realtime_window_glass(
+                let next_img = synthesize_realtime_window_glass(
                     monitor_bg,
                     win_rect,
                     RADIUS_PANEL,
@@ -2111,6 +2360,7 @@ pub fn handle_panel_window_moved(
                     &ws.settings.glass,
                     RealtimeGlassProfile::FloatingPanel,
                 );
+                replace_render_image(&mut ws.panel_glass_image, next_img, None, cx);
                 cx.notify();
             }
         }
@@ -2186,7 +2436,7 @@ pub fn open_or_toggle_panel(
 
     // D03: Capture target app context, caret/cursor, and clean desktop backdrop BEFORE opening!
     let (panel_bounds, win_bounds, target_display_id, target_scale, glass_cfg) =
-        workspace.update(cx, |ws, _| {
+        workspace.update(cx, |ws, cx| {
             let platform = ws.service.platform();
             ws.target_context = platform.capture_target_context();
             let displays = platform.current_displays();
@@ -2271,7 +2521,7 @@ pub fn open_or_toggle_panel(
             } else if !is_open {
                 ws.panel_monitor_backdrop = None;
                 ws.panel_backdrop = None;
-                ws.panel_glass_image = None;
+                drop_render_image(&mut ws.panel_glass_image, None, cx);
             }
 
             (panel_rect, win_rect, display_id, scale, ws.settings.glass)
@@ -2335,6 +2585,7 @@ pub fn open_or_toggle_panel(
             ws_main.update(cx, |ws, _| {
                 ws.opening_panel = defer_show;
                 ws.panel_window = Some(handle);
+                ws.sync_window_open_flag();
                 ws.panel_native_token = panel_token;
                 ws.panel_capture_excluded = panel_excluded;
                 ws.panel_active = active_now;
@@ -2494,6 +2745,7 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
                 .settings_monitor_backdrop
                 .as_ref()
                 .map(|m| m.measure_region_luminance(win_rect));
+            ws.custom_categories = ws.service.list_custom_categories().unwrap_or_default();
             (
                 t(ws.locale, TextKey::SettingsTitle),
                 ws.settings.glass.engine != GlassEngine::Solid,
@@ -2544,6 +2796,7 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             let handle = window.window_handle();
             ws_clone.update(cx, |ws, _| {
                 ws.settings_window = Some(handle);
+                ws.sync_window_open_flag();
                 ws.settings_native_token = settings_token;
                 ws.settings_capture_excluded = settings_excluded;
             });
@@ -2552,6 +2805,31 @@ pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     )
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+/// Unified cleanup path invoked whenever the Settings window closes.
+pub fn cleanup_settings_window_closed(
+    workspace: &Entity<WorkspaceModel>,
+    restore_hotkeys: bool,
+    cx: &mut App,
+) {
+    let trim_gen = workspace.update(cx, |ws, _| {
+        if restore_hotkeys {
+            ws.resume_global_hotkeys();
+        }
+        ws.settings_window = None;
+        ws.settings_native_token = None;
+        ws.settings_capture_excluded = false;
+        ws.settings_monitor_backdrop = None;
+        ws.sync_window_open_flag();
+        if !ws.has_any_window_open() {
+            ws.custom_categories.clear();
+            ws.custom_categories.shrink_to_fit();
+            ws.service.release_idle_memory();
+        }
+        ws.bump_idle_trim_generation()
+    });
+    spawn_idle_memory_trim(workspace.clone(), trim_gen, cx);
 }
 
 #[cfg(test)]
@@ -2767,7 +3045,20 @@ mod tests {
                 WindowBackgroundAppearance::Transparent
             ));
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            assert!(matches!(
+                settings_window_background(false),
+                WindowBackgroundAppearance::Opaque
+            ));
+            let expected = if snipark_platform::has_native_liquid_glass() {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Blurred
+            };
+            assert_eq!(settings_window_background(true), expected);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             assert!(matches!(
                 settings_window_background(false),
@@ -2778,6 +3069,47 @@ mod tests {
                 WindowBackgroundAppearance::Blurred
             ));
         }
+    }
+
+    #[test]
+    fn keystroke_to_chord_restores_windows_shifted_symbols() {
+        let shifted_bang = Keystroke {
+            modifiers: gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "!".into(),
+            key_char: Some("!".into()),
+        };
+        let chord = keystroke_to_chord(&shifted_bang);
+        assert!(chord.modifiers.ctrl);
+        assert!(chord.modifiers.shift);
+        assert_eq!(chord.key, "1");
+
+        let fn_key = Keystroke {
+            modifiers: gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "f12".into(),
+            key_char: None,
+        };
+        let chord = keystroke_to_chord(&fn_key);
+        assert!(chord.modifiers.alt);
+        assert!(!chord.modifiers.shift);
+        assert_eq!(chord.key, "F12");
+    }
+
+    #[test]
+    fn event_wake_delivers_pending_notification_without_busy_wait() {
+        let wake = EventWake::new();
+        let notify = wake.notifier();
+        notify();
+        let mut fut = Box::pin(wake.notified());
+        let waker = std::task::Waker::noop();
+        let mut tcx = std::task::Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
+        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending));
     }
 
     #[test]

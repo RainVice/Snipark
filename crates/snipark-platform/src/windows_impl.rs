@@ -1374,11 +1374,12 @@ pub fn trim_idle_working_set() {
 pub fn spawn_clipboard_listener(
     tx: SyncSender<ListenerEvent>,
     stop_flag: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("snipark-win-clipboard".into())
         .spawn(move || {
-            run_win32_clipboard_loop(tx, stop_flag);
+            run_win32_clipboard_loop(tx, stop_flag, wake);
         })
         .unwrap_or_else(|_| std::thread::spawn(|| {}))
 }
@@ -1407,7 +1408,11 @@ fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
     Err("OpenClipboard timed out after retries".into())
 }
 
-fn run_win32_clipboard_loop(tx: SyncSender<ListenerEvent>, stop_flag: Arc<AtomicBool>) {
+fn run_win32_clipboard_loop(
+    tx: SyncSender<ListenerEvent>,
+    stop_flag: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
     // SAFETY: Creates a dedicated message-only window (`HWND_MESSAGE`) on this background thread
     // and blocks in `GetMessageW` (0% idle CPU) until `WM_CLIPBOARDUPDATE` or `WM_QUIT`.
     unsafe {
@@ -1465,11 +1470,15 @@ fn run_win32_clipboard_loop(tx: SyncSender<ListenerEvent>, stop_flag: Arc<Atomic
                     last_seq = seq;
                     match read_clipboard_snapshot(seq) {
                         Ok(Some(snap)) => {
-                            let _ = tx.try_send(ListenerEvent::Snapshot(snap));
+                            if tx.try_send(ListenerEvent::Snapshot(snap)).is_ok() {
+                                wake();
+                            }
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            let _ = tx.try_send(ListenerEvent::ReadFailed);
+                            if tx.try_send(ListenerEvent::ReadFailed).is_ok() {
+                                wake();
+                            }
                         }
                     }
                 }
