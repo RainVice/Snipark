@@ -399,7 +399,6 @@ fn chord_to_hotkey(chord: &KeyChord) -> Option<HotKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snipark_domain::{BindingScope, KeyBindingEntry, Modifiers};
 
     #[test]
     fn supports_function_navigation_and_punctuation_keys() {
@@ -448,6 +447,8 @@ mod tests {
     #[test]
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn rejects_unsupported_global_chord_with_command_context() {
+        use snipark_domain::{BindingScope, KeyBindingEntry, Modifiers};
+
         let mut ctrl = NativeHotkeyController::default();
         let profile = KeybindingProfile {
             platform: "linux".into(),

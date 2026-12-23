@@ -59,7 +59,7 @@ impl NativeTrayController {
                     wake_click();
                 }
             }));
-            MenuEvent::set_event_handler(Some(move |evt: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |evt: MenuEvent| {
                 let action = match evt.id().as_ref() {
                     "open" => Some(TrayAction::OpenPanel),
                     "pause_5" => Some(TrayAction::Pause5m),
@@ -76,7 +76,7 @@ impl NativeTrayController {
                 {
                     wake();
                 }
-            }));
+            })));
 
             let (rgba, w, h) = crate::icon::tray_icon_rgba(status == TrayStatus::Paused);
             let icon = Icon::from_rgba(rgba, w, h).ok();
