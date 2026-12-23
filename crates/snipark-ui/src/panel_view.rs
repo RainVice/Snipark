@@ -1747,6 +1747,7 @@ impl MainPanelView {
         let layout_store = self.cat_layout.clone();
         let tabs_row = div()
             .relative()
+            .flex_none()
             .h(px(CAT_PILL_HEIGHT))
             .flex()
             .items_center()
@@ -1797,7 +1798,7 @@ impl MainPanelView {
 
         let track = div()
             .relative()
-            .flex_shrink_0()
+            .flex_none()
             .h(px(CAT_TRACK_HEIGHT))
             .p(px(track_pad))
             .flex()
@@ -1808,6 +1809,7 @@ impl MainPanelView {
             .child(
                 div()
                     .relative()
+                    .flex_none()
                     .h(px(CAT_PILL_HEIGHT))
                     .flex()
                     .items_center()
@@ -1950,16 +1952,7 @@ impl MainPanelView {
             );
 
         let viewport_w = self.cat_scroll.bounds().size.width.as_f32();
-        let total_tabs_w = self.cat_layout.borrow().total_w;
-        let content_w = total_tabs_w + track_pad * 2.0;
-        let raw_max_x = self.cat_scroll.max_offset().x.as_f32();
-        let max_scroll_x = if raw_max_x > 0.5 {
-            raw_max_x
-        } else if viewport_w > 1.0 {
-            (content_w - viewport_w).max(0.0)
-        } else {
-            0.0
-        };
+        let max_scroll_x = self.cat_scroll.max_offset().x.as_f32().max(0.0);
         let has_overflow = max_scroll_x > 1.0;
         let mut cur_scroll_x = self
             .cat_scroll
@@ -1973,24 +1966,28 @@ impl MainPanelView {
             && let Some(rects) = measured_rects.as_ref()
             && let Some(&(tab_x, tab_w)) = rects.get(active_idx)
         {
-            let item_left = tab_x + track_pad;
-            let item_right = item_left + tab_w;
-            let vis_left = -cur_scroll_x;
-            let vis_right = vis_left + viewport_w;
-            let pad = 8.0;
-            let next_scroll_x = if item_left < vis_left + pad {
-                -(item_left - pad).max(0.0).min(max_scroll_x)
-            } else if item_right > vis_right - pad {
-                -(item_right - viewport_w + pad).max(0.0).min(max_scroll_x)
-            } else {
-                cur_scroll_x
-            };
-            if (next_scroll_x - cur_scroll_x).abs() > 0.5 {
-                cur_scroll_x = next_scroll_x;
-                self.cat_scroll
-                    .set_offset(gpui::point(px(next_scroll_x), px(0.0)));
+            let content_w = self.cat_layout.borrow().total_w + track_pad * 2.0;
+            let scroll_ready = has_overflow || content_w <= viewport_w + 1.0;
+            if scroll_ready {
+                let item_left = tab_x + track_pad;
+                let item_right = item_left + tab_w;
+                let vis_left = -cur_scroll_x;
+                let vis_right = vis_left + viewport_w;
+                let pad = 8.0;
+                let next_scroll_x = if item_left < vis_left + pad {
+                    -(item_left - pad).max(0.0).min(max_scroll_x)
+                } else if item_right > vis_right - pad {
+                    -(item_right - viewport_w + pad).max(0.0).min(max_scroll_x)
+                } else {
+                    cur_scroll_x
+                };
+                if (next_scroll_x - cur_scroll_x).abs() > 0.5 {
+                    cur_scroll_x = next_scroll_x;
+                    self.cat_scroll
+                        .set_offset(gpui::point(px(next_scroll_x), px(0.0)));
+                }
+                self.last_scrolled_cat_idx = Some(active_idx);
             }
-            self.last_scrolled_cat_idx = Some(active_idx);
         }
 
         let can_scroll_left = has_overflow && -cur_scroll_x > 1.0;
@@ -2059,14 +2056,17 @@ impl MainPanelView {
             .items_center()
             .gap(px(4.0))
             .px(px(12.0))
-            .pt(px(7.0))
-            .pb(px(8.0))
+            .pt(px(6.0))
+            .pb(px(7.0))
             .when_some(left_btn, |el, btn| el.child(btn))
             .child(
                 div()
                     .id("category-strip")
                     .flex_1()
                     .min_w_0()
+                    .py(px(1.0))
+                    .flex()
+                    .items_center()
                     .overflow_x_scroll()
                     .track_scroll(&self.cat_scroll)
                     .child(track),
@@ -2841,6 +2841,8 @@ impl MainPanelView {
                             .w_full()
                             .min_h_0()
                             .flex_1()
+                            .flex()
+                            .flex_col()
                             .child(
                                 div()
                                     .id("cat-assign-scroll")
