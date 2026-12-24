@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Point as GpuiPoint,
-    Size as GpuiSize, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Point as GpuiPoint,
+    Size as GpuiSize, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, px,
 };
 use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
@@ -22,15 +23,18 @@ use snipark_domain::{
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
-    configure_capture_overlay_window, configure_pin_window, display_id_from_work_area,
-    write_png_to_os_clipboard,
+    configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
+    configure_scroll_hud_window, display_id_from_work_area, force_activate_floating_window,
+    position_capture_overlay_window_physical, position_floating_window,
+    prepare_cloaked_floating_window, reveal_floating_window, write_png_to_os_clipboard,
 };
 
 use crate::capture::overlay_view::CaptureOverlayView;
 use crate::capture::pin_view::PinWindowView;
+use crate::capture::scroll_hud_view::{ScrollFrameView, ScrollHudView};
 use crate::shared::theme::ThemeTokens;
 use crate::shared::translation::{
-    InlineTranslationState, SharedTranslator, TranslationPreflight, format_translation_error,
+    InlineTranslationState, SharedTranslator, format_translation_error,
 };
 
 pub type StoreImageCallback = Rc<dyn Fn(PixelBuffer, bool, &mut App)>;
@@ -63,12 +67,17 @@ pub struct CapturePorts {
 
 struct OverlayWindowEntry {
     handle: AnyWindowHandle,
-    _view: Entity<CaptureOverlayView>,
+    view: Entity<CaptureOverlayView>,
 }
 
 struct PinWindowEntry {
     handle: AnyWindowHandle,
     view: Entity<PinWindowView>,
+}
+
+struct ScrollHudEntry {
+    handle: AnyWindowHandle,
+    view: Entity<ScrollHudView>,
 }
 
 /// Manages per-monitor fullscreen screenshot overlays, scrolling stitching loops,
@@ -86,6 +95,7 @@ pub struct CaptureCoordinator {
     pub glass: GlassSettings,
 
     overlays: Vec<OverlayWindowEntry>,
+    pending_overlay_opens: usize,
     pins: HashMap<PinId, PinWindowEntry>,
     next_pin_id: u64,
 
@@ -94,10 +104,13 @@ pub struct CaptureCoordinator {
     pub last_color: RgbaColor,
     pub last_stroke_width: f32,
 
-    // Active scrolling capture cancellation flag
+    // Active scrolling capture state (decoupled from fullscreen overlays!)
     scroll_stop_flag: Option<Arc<AtomicBool>>,
+    scroll_cancel_flag: Option<Arc<AtomicBool>>,
     scroll_auto_flag: Option<Arc<AtomicBool>>,
-    scroll_active_view: Option<Entity<CaptureOverlayView>>,
+    scroll_hud: Option<ScrollHudEntry>,
+    scroll_frame: Option<AnyWindowHandle>,
+    scroll_epoch: u64,
 
     permission_window: Option<AnyWindowHandle>,
     overlay_epoch: u64,
@@ -123,14 +136,18 @@ impl CaptureCoordinator {
             theme_mode,
             glass,
             overlays: Vec::new(),
+            pending_overlay_opens: 0,
             pins: HashMap::new(),
             next_pin_id: 1,
             last_tool: AnnotationTool::Rect,
             last_color: DEFAULT_PALETTE[0],
             last_stroke_width: 3.0,
             scroll_stop_flag: None,
+            scroll_cancel_flag: None,
             scroll_auto_flag: None,
-            scroll_active_view: None,
+            scroll_hud: None,
+            scroll_frame: None,
+            scroll_epoch: 0,
             permission_window: None,
             overlay_epoch: 0,
         }
@@ -157,7 +174,7 @@ impl CaptureCoordinator {
     }
 
     pub fn has_overlays_open(&self) -> bool {
-        !self.overlays.is_empty()
+        !self.overlays.is_empty() || self.pending_overlay_opens > 0
     }
 
     pub fn has_pins_open(&self) -> bool {
@@ -167,7 +184,12 @@ impl CaptureCoordinator {
     /// Starts a full multi-monitor screenshot session (`Ctrl+1`).
     /// Captures all displays FIRST, then opens one independent borderless fullscreen overlay per monitor (`D09`).
     pub fn start_screenshot(&mut self, cx: &mut Context<Self>) {
-        if !self.overlays.is_empty() {
+        if self.is_scroll_running() {
+            self.cancel_scroll_capture();
+            self.close_scroll_windows(cx);
+            return;
+        }
+        if !self.overlays.is_empty() || self.pending_overlay_opens > 0 {
             self.close_all_overlays(cx);
             return;
         }
@@ -204,9 +226,12 @@ impl CaptureCoordinator {
         let windows = Arc::new(self.capture_port.list_visible_windows(own_pid));
         let coord = cx.entity();
         let expected_epoch = self.overlay_epoch;
+        let defer_show = cfg!(target_os = "windows");
+        self.pending_overlay_opens = displays.len();
 
         for (idx, disp) in displays.into_iter().enumerate() {
             let display_id = display_id_from_work_area(&disp.id).map(gpui::DisplayId::from);
+            let disp_phys = disp.physical_bounds;
             let bounds = Bounds {
                 origin: GpuiPoint {
                     x: px(disp.logical_bounds.origin.x),
@@ -217,13 +242,19 @@ impl CaptureCoordinator {
                     height: px(disp.logical_bounds.size.height),
                 },
             };
+            let image_rect = Rect::new(
+                0.0,
+                0.0,
+                disp.logical_bounds.size.width,
+                disp.logical_bounds.size.height,
+            );
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
                 titlebar: None,
-                focus: idx == 0,
-                show: true,
+                focus: idx == 0 && !defer_show,
+                show: !defer_show,
                 kind: WindowKind::PopUp,
                 is_movable: false,
                 is_resizable: false,
@@ -240,15 +271,23 @@ impl CaptureCoordinator {
             let initial_tool = self.last_tool;
             let initial_color = self.last_color;
             let initial_stroke = self.last_stroke_width;
+            let is_active_display = idx == 0;
 
             cx.open_window(options, move |window, cx| {
                 if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                    configure_capture_overlay_window(raw.as_raw());
+                    let raw_handle = raw.as_raw();
+                    configure_capture_overlay_window(raw_handle);
+                    position_capture_overlay_window_physical(raw_handle, disp_phys);
+                    window.bounds_changed(cx);
+                    if defer_show {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
                 }
                 let view = cx.new(|cx| {
                     CaptureOverlayView::new(
                         coord_for_view.clone(),
                         disp,
+                        image_rect,
                         snap_windows,
                         settings,
                         locale,
@@ -261,12 +300,16 @@ impl CaptureCoordinator {
                         cx,
                     )
                 });
+                if is_active_display {
+                    view.read(cx).focus_handle(cx).focus(window, cx);
+                }
                 let handle = gpui::Window::window_handle(window);
                 let still_active = coord_for_view.update(cx, |c, _| {
+                    c.pending_overlay_opens = c.pending_overlay_opens.saturating_sub(1);
                     if c.overlay_epoch == expected_epoch {
                         c.overlays.push(OverlayWindowEntry {
                             handle,
-                            _view: view.clone(),
+                            view: view.clone(),
                         });
                         true
                     } else {
@@ -274,7 +317,28 @@ impl CaptureCoordinator {
                     }
                 });
                 if !still_active {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
+                } else if defer_show {
+                    let coord_reveal = coord_for_view.clone();
+                    let view_focus = view.downgrade();
+                    window.refresh();
+                    window.on_next_frame(move |window, cx| {
+                        let valid = coord_reveal.read(cx).overlay_epoch == expected_epoch;
+                        if valid {
+                            if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                                reveal_floating_window(raw.as_raw(), is_active_display);
+                            }
+                            if is_active_display && let Some(v) = view_focus.upgrade() {
+                                v.read(cx).focus_handle(cx).focus(window, cx);
+                            }
+                        }
+                    });
+                } else if is_active_display {
+                    if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                        force_activate_floating_window(raw.as_raw());
+                    }
+                    view.read(cx).focus_handle(cx).focus(window, cx);
                 }
                 view
             })
@@ -282,38 +346,55 @@ impl CaptureCoordinator {
         }
     }
 
-    /// Opens the annotation/export editor directly on an existing image (`G07`: re-annotate history image).
+    /// Opens the annotation/export editor directly on an existing or stitched image (`G07`).
+    /// Preserves exact aspect ratio inside a comfortable editor window so tall scrolling
+    /// screenshots are never distorted into pancakes.
     pub fn open_editor_for_image(
         &mut self,
         image: PixelBuffer,
         source_ref: Option<(EntryId, u64)>,
         cx: &mut Context<Self>,
     ) {
-        self.close_all_overlays(cx);
-        let disp_w = (image.width as f32).clamp(320.0, 1440.0);
-        let disp_h = (image.height as f32).clamp(240.0, 900.0);
+        self.close_overlay_windows_only(cx);
+        let img_w = image.width.max(1) as f32;
+        let img_h = image.height.max(1) as f32;
+        let max_canvas_w = 1240.0f32;
+        let max_canvas_h = 740.0f32;
+        let fit = (max_canvas_w / img_w).min(max_canvas_h / img_h).min(1.0);
+        let canvas_w = (img_w * fit).round().max(120.0);
+        let canvas_h = (img_h * fit).round().max(90.0);
+        let win_w = (canvas_w + 48.0).clamp(680.0, 1340.0);
+        let win_h = (canvas_h + 112.0).clamp(360.0, 880.0);
+        let img_origin_x = ((win_w - canvas_w) * 0.5).round();
+        let img_origin_y = 20.0f32;
+        let image_rect = Rect::new(img_origin_x, img_origin_y, canvas_w, canvas_h);
+
+        let win_rect = Rect::new(80.0, 60.0, win_w, win_h);
+        let phys_bounds = PixelRect::new(0, 0, image.width, image.height);
         let snap = DisplaySnapshot {
             id: "editor".into(),
-            logical_bounds: Rect::new(80.0, 60.0, disp_w, disp_h),
-            scale_factor: (image.width as f32 / disp_w).max(1.0),
+            logical_bounds: win_rect,
+            physical_bounds: phys_bounds,
+            scale_factor: (img_w / canvas_w).max(1.0),
             is_primary: true,
             image,
         };
         let bounds = Bounds {
             origin: GpuiPoint {
-                x: px(snap.logical_bounds.origin.x),
-                y: px(snap.logical_bounds.origin.y),
+                x: px(win_rect.origin.x),
+                y: px(win_rect.origin.y),
             },
             size: GpuiSize {
-                width: px(snap.logical_bounds.size.width),
-                height: px(snap.logical_bounds.size.height),
+                width: px(win_rect.size.width),
+                height: px(win_rect.size.height),
             },
         };
+        let defer_show = cfg!(target_os = "windows");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            focus: true,
-            show: true,
+            focus: !defer_show,
+            show: !defer_show,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -329,14 +410,23 @@ impl CaptureCoordinator {
         let initial_tool = self.last_tool;
         let initial_color = self.last_color;
         let initial_stroke = self.last_stroke_width;
+        self.pending_overlay_opens = 1;
+
         cx.open_window(options, move |window, cx| {
             if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                configure_capture_overlay_window(raw.as_raw());
+                let raw_handle = raw.as_raw();
+                configure_capture_overlay_window(raw_handle);
+                position_floating_window(raw_handle, win_rect, window.scale_factor());
+                window.bounds_changed(cx);
+                if defer_show {
+                    prepare_cloaked_floating_window(raw_handle);
+                }
             }
             let view = cx.new(|cx| {
                 CaptureOverlayView::new(
                     coord.clone(),
                     snap,
+                    image_rect,
                     Arc::new(Vec::new()),
                     settings,
                     locale,
@@ -349,12 +439,14 @@ impl CaptureCoordinator {
                     cx,
                 )
             });
+            view.read(cx).focus_handle(cx).focus(window, cx);
             let handle = gpui::Window::window_handle(window);
             let still_active = coord.update(cx, |c, _| {
+                c.pending_overlay_opens = c.pending_overlay_opens.saturating_sub(1);
                 if c.overlay_epoch == expected_epoch {
                     c.overlays.push(OverlayWindowEntry {
                         handle,
-                        _view: view.clone(),
+                        view: view.clone(),
                     });
                     true
                 } else {
@@ -362,26 +454,77 @@ impl CaptureCoordinator {
                 }
             });
             if !still_active {
+                view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                 window.remove_window();
+            } else if defer_show {
+                let coord_reveal = coord.clone();
+                let view_focus = view.downgrade();
+                window.refresh();
+                window.on_next_frame(move |window, cx| {
+                    if coord_reveal.read(cx).overlay_epoch == expected_epoch {
+                        if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                            reveal_floating_window(raw.as_raw(), true);
+                        }
+                        if let Some(v) = view_focus.upgrade() {
+                            v.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                });
+            } else {
+                if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                    force_activate_floating_window(raw.as_raw());
+                }
+                view.read(cx).focus_handle(cx).focus(window, cx);
             }
             view
         })
         .detach();
     }
 
-    pub fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
+    /// Closes only fullscreen capture/editor overlay windows (used when transitioning into
+    /// scrolling capture so the target application underneath becomes uncovered and scrollable).
+    fn close_overlay_windows_only(&mut self, cx: &mut Context<Self>) {
         self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
-        self.stop_scroll_capture();
+        self.pending_overlay_opens = 0;
         let drained = std::mem::take(&mut self.overlays);
         for entry in drained {
             let h = entry.handle;
+            let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, _| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
                 });
             });
         }
         cx.notify();
+    }
+
+    pub fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
+        self.cancel_scroll_capture();
+        self.close_scroll_windows(cx);
+        self.close_overlay_windows_only(cx);
+    }
+
+    fn close_scroll_windows(&mut self, cx: &mut Context<Self>) {
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+        if let Some(hud) = self.scroll_hud.take() {
+            let h = hud.handle;
+            let view = hud.view;
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                });
+            });
+        }
+        if let Some(frame_h) = self.scroll_frame.take() {
+            cx.defer(move |cx| {
+                let _ = frame_h.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            });
+        }
     }
 
     /// Reads OS clipboard directly (`Ctrl+2`) and pins image, color swatch, or text without calling `ClipboardService`.
@@ -491,11 +634,12 @@ impl CaptureCoordinator {
                 height: px(bounds_rect.size.height),
             },
         };
+        let defer_show = cfg!(target_os = "windows");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui_bounds)),
             titlebar: None,
             focus: false,
-            show: true,
+            show: !defer_show,
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: false,
@@ -511,7 +655,13 @@ impl CaptureCoordinator {
 
         cx.open_window(options, move |window, cx| {
             if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                configure_pin_window(raw.as_raw(), 1.0, false);
+                let raw_handle = raw.as_raw();
+                configure_pin_window(raw_handle, 1.0, false);
+                position_floating_window(raw_handle, bounds_rect, window.scale_factor());
+                window.bounds_changed(cx);
+                if defer_show {
+                    prepare_cloaked_floating_window(raw_handle);
+                }
             }
             let view = cx.new(|cx| {
                 PinWindowView::new(coord.clone(), item, locale, theme_mode, dbl_close, cx)
@@ -529,6 +679,14 @@ impl CaptureCoordinator {
                 (c.callbacks.on_toast)(msg, false, cx);
                 cx.notify();
             });
+            if defer_show {
+                window.refresh();
+                window.on_next_frame(move |window, _cx| {
+                    if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                        reveal_floating_window(raw.as_raw(), false);
+                    }
+                });
+            }
             view
         })
         .detach();
@@ -538,8 +696,10 @@ impl CaptureCoordinator {
     pub fn close_pin(&mut self, id: PinId, cx: &mut Context<Self>) {
         if let Some(entry) = self.pins.remove(&id) {
             let h = entry.handle;
+            let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, _| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
                 });
             });
@@ -552,8 +712,10 @@ impl CaptureCoordinator {
         let drained: Vec<PinWindowEntry> = self.pins.drain().map(|(_, v)| v).collect();
         for entry in drained {
             let h = entry.handle;
+            let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, _| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
                 });
             });
@@ -602,51 +764,82 @@ impl CaptureCoordinator {
         }
     }
 
+    /// Saves `image` via the native OS Save File dialog without blocking or re-entering GPUI
+    /// entity leases (prevents Win32 `GetSaveFileNameW` modal-loop double-lease crashes and
+    /// guarantees the dialog never opens behind a topmost capture overlay).
     pub fn handle_save_image(
         &mut self,
         image: PixelBuffer,
         close_overlay: bool,
         cx: &mut Context<Self>,
     ) {
+        if close_overlay {
+            self.close_all_overlays(cx);
+        }
         let fmt = self.settings.save_format;
         let suggested = format!("Snipark_{}", Utc::now().format("%Y%m%d_%H%M%S"));
-        let path_opt = self.save_dialog.pick_save_path(
-            &suggested,
-            fmt,
-            self.settings.default_save_dir.as_deref(),
-        );
-        let Some(path) = path_opt else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        match image
-            .encode(fmt)
-            .and_then(|bytes| fs::write(&path, bytes).map_err(snipark_capture::CaptureError::Io))
-        {
-            Ok(()) => {
-                // Save only does NOT overwrite clipboard (`G04`), but records in history once.
-                (self.callbacks.on_store_and_optionally_copy_image)(image, false, cx);
-                let msg = t_args(
-                    self.locale,
-                    TextKey::ToastScreenshotSaved,
-                    &[("path", &path.to_string_lossy())],
-                );
-                (self.callbacks.on_toast)(msg, false, cx);
-                if close_overlay {
-                    self.close_all_overlays(cx);
+        let initial_dir = self.settings.default_save_dir.clone();
+        let dialog = self.save_dialog.clone();
+        let locale = self.locale;
+
+        cx.spawn(async move |this, cx| {
+            // Let closing topmost overlays leave the compositor before showing the Save dialog.
+            if close_overlay {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+            }
+
+            let path_opt = if cfg!(target_os = "windows") {
+                cx.background_executor()
+                    .spawn(async move {
+                        dialog.pick_save_path(&suggested, fmt, initial_dir.as_deref())
+                    })
+                    .await
+            } else {
+                // AppKit `NSSavePanel` must run on the main thread, strictly outside any entity lease.
+                cx.update(|_cx| dialog.pick_save_path(&suggested, fmt, initial_dir.as_deref()))
+            };
+
+            let Some(path) = path_opt else {
+                return;
+            };
+
+            let save_path = path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(parent) = save_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let bytes = image.encode(fmt)?;
+                    fs::write(&save_path, bytes).map_err(snipark_capture::CaptureError::Io)?;
+                    Ok::<PixelBuffer, snipark_capture::CaptureError>(image)
+                })
+                .await;
+
+            let _ = this.update(cx, |coord, cx| match write_res {
+                Ok(saved_image) => {
+                    // Save only does NOT overwrite clipboard (`G04`), but records in history once.
+                    (coord.callbacks.on_store_and_optionally_copy_image)(saved_image, false, cx);
+                    let msg = t_args(
+                        locale,
+                        TextKey::ToastScreenshotSaved,
+                        &[("path", &path.to_string_lossy())],
+                    );
+                    (coord.callbacks.on_toast)(msg, false, cx);
                 }
-            }
-            Err(err) => {
-                let msg = t_args(
-                    self.locale,
-                    TextKey::ToastScreenshotSaveFailed,
-                    &[("error", &err.to_string())],
-                );
-                (self.callbacks.on_toast)(msg, true, cx);
-            }
-        }
+                Err(err) => {
+                    let msg = t_args(
+                        locale,
+                        TextKey::ToastScreenshotSaveFailed,
+                        &[("error", &err.to_string())],
+                    );
+                    (coord.callbacks.on_toast)(msg, true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn copy_raw_text(&self, text: String, notify_label: TextKey, cx: &mut Context<Self>) {
@@ -655,21 +848,41 @@ impl CaptureCoordinator {
         (self.callbacks.on_toast)(msg, false, cx);
     }
 
-    pub fn copy_raw_png_direct(&self, image: &PixelBuffer, cx: &mut Context<Self>) {
-        if let Ok(png) = image.to_png() {
-            let _ = write_png_to_os_clipboard(&png);
-            let msg = t(self.locale, TextKey::ToastScreenshotCopied).to_string();
-            (self.callbacks.on_toast)(msg, false, cx);
-        }
+    /// Encodes and writes a PNG directly to the OS clipboard on a background thread so copying
+    /// high-DPI pinned images never freezes the GPUI main thread.
+    pub fn copy_raw_png_direct(&self, image: PixelBuffer, cx: &mut Context<Self>) {
+        let locale = self.locale;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let png = image.to_png().map_err(|e| e.to_string())?;
+                    write_png_to_os_clipboard(&png)
+                })
+                .await;
+            let _ = this.update(cx, |coord, cx| match res {
+                Ok(()) => {
+                    let msg = t(locale, TextKey::ToastScreenshotCopied).to_string();
+                    (coord.callbacks.on_toast)(msg, false, cx);
+                }
+                Err(err) => {
+                    let msg = t_args(locale, TextKey::ToastScreenshotFailed, &[("error", &err)]);
+                    (coord.callbacks.on_toast)(msg, true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    /// Runs zero-bloat native OCR on a background thread and invokes `on_done` on the UI thread.
+    /// Runs zero-bloat native OCR on a background thread and invokes `on_done` on the UI thread
+    /// strictly AFTER releasing `CaptureCoordinator`'s entity lease (preventing double-lease
+    /// panics when `on_done` immediately kicks off inline translation).
     pub fn run_ocr_async(
         &self,
         image: PixelBuffer,
         attach_to_entry: Option<(EntryId, u64)>,
         skip_auto_copy: bool,
-        on_done: impl FnOnce(Option<OcrResult>, &mut Context<Self>) + 'static,
+        on_done: impl FnOnce(Option<OcrResult>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
         let engine = self.ocr_engine.clone();
@@ -680,118 +893,97 @@ impl CaptureCoordinator {
                 .background_executor()
                 .spawn(async move { engine.recognize(&image) })
                 .await;
-            let _ = this.update(cx, |coord, cx| match res {
-                Ok(ocr) if !ocr.is_empty() => {
-                    if let Some((entry_id, ver)) = attach_to_entry {
-                        (coord.callbacks.on_attach_ocr)(
-                            entry_id,
-                            ver,
-                            ocr.full_text.clone(),
-                            ocr.engine_id.clone(),
-                            cx,
-                        );
+
+            // Phase 1: perform coordinator side-effects and RELEASE `CaptureCoordinator` lease.
+            let ocr_for_view = this
+                .update(cx, |coord, cx| match res {
+                    Ok(ocr) if !ocr.is_empty() => {
+                        if let Some((entry_id, ver)) = attach_to_entry {
+                            (coord.callbacks.on_attach_ocr)(
+                                entry_id,
+                                ver,
+                                ocr.full_text.clone(),
+                                ocr.engine_id.clone(),
+                                cx,
+                            );
+                        }
+                        if auto_copy {
+                            (coord.callbacks.on_copy_text)(ocr.full_text.clone(), cx);
+                            let msg = t(locale, TextKey::ToastOcrCopied).to_string();
+                            (coord.callbacks.on_toast)(msg, false, cx);
+                        }
+                        Some(ocr)
                     }
-                    if auto_copy {
-                        (coord.callbacks.on_copy_text)(ocr.full_text.clone(), cx);
-                        let msg = t(locale, TextKey::ToastOcrCopied).to_string();
+                    Ok(_) => {
+                        let msg = t(locale, TextKey::ToastOcrEmpty).to_string();
                         (coord.callbacks.on_toast)(msg, false, cx);
+                        None
                     }
-                    on_done(Some(ocr), cx);
-                }
-                Ok(_) => {
-                    let msg = t(locale, TextKey::ToastOcrEmpty).to_string();
-                    (coord.callbacks.on_toast)(msg, false, cx);
-                    on_done(None, cx);
-                }
-                Err(OcrError::Unavailable) => {
-                    let msg = t(locale, TextKey::ToastOcrUnavailable).to_string();
-                    (coord.callbacks.on_toast)(msg, true, cx);
-                    on_done(None, cx);
-                }
-                Err(err) => {
-                    let msg = t_args(
-                        locale,
-                        TextKey::ToastOcrFailed,
-                        &[("error", &err.to_string())],
-                    );
-                    (coord.callbacks.on_toast)(msg, true, cx);
-                    on_done(None, cx);
-                }
-            });
+                    Err(OcrError::Unavailable) => {
+                        let msg = t(locale, TextKey::ToastOcrUnavailable).to_string();
+                        (coord.callbacks.on_toast)(msg, true, cx);
+                        None
+                    }
+                    Err(err) => {
+                        let msg = t_args(
+                            locale,
+                            TextKey::ToastOcrFailed,
+                            &[("error", &err.to_string())],
+                        );
+                        (coord.callbacks.on_toast)(msg, true, cx);
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+
+            // Phase 2: notify caller OUTSIDE any `CaptureCoordinator` lease!
+            cx.update(|cx| on_done(ocr_for_view, cx));
         })
         .detach();
     }
 
-    /// Translates OCR/pin text directly via `SharedTranslator` on a background thread.
+    /// Evaluates translation preflight synchronously and returns the initial `InlineTranslationState`
+    /// directly so callers update `&mut self` without any re-entrant callback. If ready, runs the
+    /// network translation on a background thread and invokes `on_async_done` outside all leases.
     /// Never writes to OS clipboard, never inserts clipboard history, and never opens the clipboard panel.
-    pub fn translate_text_async(
+    pub fn start_translation_async(
         &self,
         text: String,
-        on_state: impl Fn(InlineTranslationState, &mut Context<Self>) + 'static,
+        on_async_done: impl FnOnce(InlineTranslationState, &mut App) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> InlineTranslationState {
         let locale = self.locale;
-        match self.translator.preflight(locale) {
-            TranslationPreflight::OfflineBlocked(message) => {
-                on_state(
-                    InlineTranslationState::Error {
-                        message,
-                        needs_config: false,
-                        retryable: false,
-                    },
-                    cx,
-                );
-                return;
-            }
-            TranslationPreflight::NotConfigured(message) => {
-                on_state(
-                    InlineTranslationState::Error {
-                        message,
-                        needs_config: true,
-                        retryable: false,
-                    },
-                    cx,
-                );
-                return;
-            }
-            TranslationPreflight::NeedsConsent { endpoint } => {
-                on_state(InlineTranslationState::NeedsConsent { endpoint }, cx);
-                return;
-            }
-            TranslationPreflight::Ready => {}
+        let (initial, should_spawn) = self.translator.initial_inline_state(locale);
+        if !should_spawn {
+            return initial;
         }
 
-        on_state(InlineTranslationState::Loading, cx);
         let translator = self.translator.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { translator.translate_blocking(text, locale) })
                 .await;
-            let _ = this.update(cx, |_coord, cx| match res {
-                Ok(resp) => {
-                    on_state(
-                        InlineTranslationState::Translated {
-                            text: resp.translated_text,
-                            target_lang_code: resp.target_lang_code,
-                        },
-                        cx,
-                    );
-                }
+            let final_state = match res {
+                Ok(resp) => InlineTranslationState::Translated {
+                    text: resp.translated_text,
+                    target_lang_code: resp.target_lang_code,
+                },
                 Err(err) => {
                     let (message, needs_config, retryable) = format_translation_error(&err, locale);
-                    on_state(
-                        InlineTranslationState::Error {
-                            message,
-                            needs_config,
-                            retryable,
-                        },
-                        cx,
-                    );
+                    InlineTranslationState::Error {
+                        message,
+                        needs_config,
+                        retryable,
+                    }
                 }
-            });
+            };
+            cx.update(|cx| on_async_done(final_state, cx));
         })
         .detach();
+
+        initial
     }
 
     pub fn accept_translation_consent(&self, cx: &mut Context<Self>) {
@@ -806,93 +998,368 @@ impl CaptureCoordinator {
     }
 
     /// Starts vertical scrolling screenshot capture inside `phys_rect` (`doc/12-capture.md`).
+    ///
+    /// Immediately closes all fullscreen opaque capture overlays so the real target application
+    /// underneath is visible and directly scrollable (both manually and via auto-scroll), shows a
+    /// click-through capture-excluded border frame + draggable floating HUD, and runs all frame
+    /// capture & `ScrollStitcher` processing strictly on background threads.
     pub fn start_scroll_capture(
         &mut self,
-        view: Entity<CaptureOverlayView>,
         phys_rect: PixelRect,
-        logical_center: Point,
+        logical_rect: Rect,
+        display_logical: Rect,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        self.stop_scroll_capture();
-        let initial = match self.capture_port.capture_screen_pixel_rect(phys_rect) {
-            Ok(img) => img,
-            Err(err) => {
-                let msg = t_args(
-                    self.locale,
-                    TextKey::ToastScreenshotFailed,
-                    &[("error", &err.to_string())],
-                );
-                (self.callbacks.on_toast)(msg, true, cx);
-                return;
-            }
-        };
+        self.cancel_scroll_capture();
+        self.close_scroll_windows(cx);
+        // Uncover the desktop immediately so the target window can be scrolled and captured!
+        self.close_overlay_windows_only(cx);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let auto_flag = Arc::new(AtomicBool::new(false));
         self.scroll_stop_flag = Some(stop_flag.clone());
+        self.scroll_cancel_flag = Some(cancel_flag.clone());
         self.scroll_auto_flag = Some(auto_flag.clone());
-        self.scroll_active_view = Some(view.clone());
+        let expected_scroll_epoch = self.scroll_epoch;
 
+        let hud_w = 248.0f32;
+        let hud_h = 310.0f32;
+        let hud_x = if logical_rect.right() + 14.0 + hud_w <= display_logical.right() {
+            logical_rect.right() + 14.0
+        } else if logical_rect.left() - 14.0 - hud_w >= display_logical.left() {
+            logical_rect.left() - 14.0 - hud_w
+        } else {
+            (display_logical.right() - hud_w - 16.0).max(display_logical.left() + 8.0)
+        };
+        let hud_y = logical_rect.top().clamp(
+            display_logical.top() + 12.0,
+            (display_logical.bottom() - hud_h - 16.0).max(display_logical.top() + 12.0),
+        );
+        let hud_rect = Rect::new(hud_x, hud_y, hud_w, hud_h);
+
+        // Outset click-through frame by 3 logical px so its border sits outside `phys_rect`.
+        let frame_rect = Rect::new(
+            (logical_rect.left() - 3.0).max(display_logical.left()),
+            (logical_rect.top() - 3.0).max(display_logical.top()),
+            logical_rect.size.width + 6.0,
+            logical_rect.size.height + 6.0,
+        );
+
+        let defer_show = cfg!(target_os = "windows");
+        let coord = cx.entity();
+        let locale = self.locale;
+        let theme_mode = self.theme_mode;
+
+        // 1. Open transparent click-through capture-excluded frame border.
+        let frame_bounds = Bounds {
+            origin: GpuiPoint {
+                x: px(frame_rect.origin.x),
+                y: px(frame_rect.origin.y),
+            },
+            size: GpuiSize {
+                width: px(frame_rect.size.width),
+                height: px(frame_rect.size.height),
+            },
+        };
+        let coord_frame = coord.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(frame_bounds)),
+                titlebar: None,
+                focus: false,
+                show: !defer_show,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                    let raw_handle = raw.as_raw();
+                    configure_scroll_frame_window(raw_handle);
+                    position_floating_window(raw_handle, frame_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    if defer_show {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
+                }
+                let handle = gpui::Window::window_handle(window);
+                let still_active = coord_frame.update(cx, |c, _| {
+                    if c.scroll_epoch == expected_scroll_epoch {
+                        c.scroll_frame = Some(handle);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !still_active {
+                    window.remove_window();
+                } else if defer_show {
+                    let coord_rev = coord_frame.clone();
+                    window.refresh();
+                    window.on_next_frame(move |window, cx| {
+                        if coord_rev.read(cx).scroll_epoch == expected_scroll_epoch
+                            && let Ok(raw) = HasWindowHandle::window_handle(window)
+                        {
+                            reveal_floating_window(raw.as_raw(), false);
+                        }
+                    });
+                }
+                cx.new(|_| ScrollFrameView)
+            },
+        )
+        .detach();
+
+        // 2. Open draggable capture-excluded Scroll HUD window.
+        let hud_bounds = Bounds {
+            origin: GpuiPoint {
+                x: px(hud_rect.origin.x),
+                y: px(hud_rect.origin.y),
+            },
+            size: GpuiSize {
+                width: px(hud_rect.size.width),
+                height: px(hud_rect.size.height),
+            },
+        };
+        let hud_slot: Arc<Mutex<Option<WeakEntity<ScrollHudView>>>> = Arc::new(Mutex::new(None));
+        let hud_slot_open = hud_slot.clone();
+        let coord_hud = coord.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(hud_bounds)),
+                titlebar: None,
+                focus: false,
+                show: !defer_show,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                    let raw_handle = raw.as_raw();
+                    configure_scroll_hud_window(raw_handle);
+                    position_floating_window(raw_handle, hud_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    if defer_show {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
+                }
+                let view = cx.new(|cx| {
+                    ScrollHudView::new(coord_hud.clone(), locale, theme_mode, phys_rect.height, cx)
+                });
+                let handle = gpui::Window::window_handle(window);
+                let still_active = coord_hud.update(cx, |c, _| {
+                    if c.scroll_epoch == expected_scroll_epoch {
+                        c.scroll_hud = Some(ScrollHudEntry {
+                            handle,
+                            view: view.clone(),
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if still_active {
+                    if let Ok(mut guard) = hud_slot_open.lock() {
+                        *guard = Some(view.downgrade());
+                    }
+                    if defer_show {
+                        let coord_rev = coord_hud.clone();
+                        window.refresh();
+                        window.on_next_frame(move |window, cx| {
+                            if coord_rev.read(cx).scroll_epoch == expected_scroll_epoch
+                                && let Ok(raw) = HasWindowHandle::window_handle(window)
+                            {
+                                reveal_floating_window(raw.as_raw(), false);
+                            }
+                        });
+                    }
+                } else {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                }
+                view
+            },
+        )
+        .detach();
+
+        // 3. Background capture & stitching loop (zero heavy work on the UI thread!).
         let capture_port = self.capture_port.clone();
-        let stop_worker = stop_flag.clone();
-        let auto_worker = auto_flag.clone();
-        let initial_preview = initial.downscale_fit(260);
-        view.update(cx, |v, cx| {
-            v.set_scroll_progress(1, initial.height, initial_preview, false, cx);
-        });
+        let stop_worker = stop_flag;
+        let cancel_worker = cancel_flag;
+        let auto_worker = auto_flag;
+        let phys_center = (
+            phys_rect.x + (phys_rect.width as i32) / 2,
+            phys_rect.y + (phys_rect.height as i32) / 2,
+        );
+        let logical_center = Point {
+            x: logical_rect.left() + logical_rect.size.width * 0.5,
+            y: logical_rect.top() + logical_rect.size.height * 0.5,
+        };
 
-        cx.spawn(async move |_this, cx| {
-            let mut stitcher = ScrollStitcher::new(initial, StitchConfig::default());
+        cx.spawn(async move |this, cx| {
+            // Wait for the closed opaque capture overlay HWNDs to leave the DWM compositor.
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            if stop_worker.load(Ordering::Relaxed) {
+                let _ = this.update(cx, |c, cx| c.close_scroll_windows(cx));
+                return;
+            }
+
+            let cap_init = capture_port.clone();
+            let init_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let initial = cap_init.capture_screen_pixel_rect(phys_rect)?;
+                    let stitcher = ScrollStitcher::new(initial, StitchConfig::default());
+                    let preview = stitcher.preview_thumbnail(240);
+                    let h = stitcher.current_height();
+                    Ok::<_, snipark_capture::CaptureError>((stitcher, preview, h))
+                })
+                .await;
+
+            let (stitcher_cell, init_preview, init_h) = match init_res {
+                Ok((st, prev, h)) => (Arc::new(Mutex::new(Some(st))), prev, h),
+                Err(err) => {
+                    let _ = this.update(cx, |c, cx| {
+                        c.close_scroll_windows(cx);
+                        let msg = t_args(
+                            locale,
+                            TextKey::ToastScreenshotFailed,
+                            &[("error", &err.to_string())],
+                        );
+                        (c.callbacks.on_toast)(msg, true, cx);
+                    });
+                    return;
+                }
+            };
+
+            let push_hud = |frames: u32,
+                            height: u32,
+                            preview: Option<PixelBuffer>,
+                            budget_hit: bool,
+                            auto_on: bool,
+                            cx: &mut gpui::AsyncApp| {
+                let weak_opt = hud_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(weak) = weak_opt {
+                    let _ = weak.update(cx, |hud, cx| {
+                        hud.update_progress(frames, height, preview, budget_hit, auto_on, cx);
+                    });
+                }
+            };
+
+            push_hud(1, init_h, Some(init_preview), false, false, cx);
+
             let mut last_auto_tick = std::time::Instant::now();
-
             while !stop_worker.load(Ordering::Relaxed) {
+                let auto_enabled = auto_worker.load(Ordering::Relaxed);
+                let interval_ms = if auto_enabled { 240 } else { 140 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(160))
+                    .timer(Duration::from_millis(interval_ms))
                     .await;
                 if stop_worker.load(Ordering::Relaxed) {
                     break;
                 }
-                if auto_worker.load(Ordering::Relaxed)
-                    && last_auto_tick.elapsed() >= Duration::from_millis(320)
-                {
-                    let _ = capture_port.send_scroll_wheel_at(logical_center, -4);
+
+                let send_auto = auto_worker.load(Ordering::Relaxed)
+                    && last_auto_tick.elapsed() >= Duration::from_millis(240);
+                if send_auto {
                     last_auto_tick = std::time::Instant::now();
                 }
 
-                let cap_clone = capture_port.clone();
-                let next_res = cx
+                let cap_step = capture_port.clone();
+                let st_step = stitcher_cell.clone();
+                let auto_flag_step = auto_worker.clone();
+                let step_out = cx
                     .background_executor()
-                    .spawn(async move { cap_clone.capture_screen_pixel_rect(phys_rect) })
+                    .spawn(async move {
+                        if send_auto {
+                            let _ = cap_step.send_scroll_wheel_at(phys_center, logical_center, -4);
+                            std::thread::sleep(Duration::from_millis(90));
+                        }
+                        let frame = cap_step.capture_screen_pixel_rect(phys_rect).ok()?;
+                        let mut guard = st_step.lock().ok()?;
+                        let stitcher = guard.as_mut()?;
+                        let outcome = stitcher.push_frame(&frame);
+                        match outcome {
+                            StitchStepOutcome::Appended { total_height, .. } => {
+                                let preview = stitcher.preview_thumbnail(240);
+                                Some((
+                                    stitcher.frame_count(),
+                                    total_height,
+                                    Some(preview),
+                                    false,
+                                    auto_flag_step.load(Ordering::Relaxed),
+                                    false,
+                                ))
+                            }
+                            StitchStepOutcome::BudgetReached { total_height } => {
+                                let preview = stitcher.preview_thumbnail(240);
+                                Some((
+                                    stitcher.frame_count(),
+                                    total_height,
+                                    Some(preview),
+                                    true,
+                                    false,
+                                    true,
+                                ))
+                            }
+                            StitchStepOutcome::DuplicateOrStopped
+                                if stitcher.is_scroll_stopped() =>
+                            {
+                                auto_flag_step.store(false, Ordering::Relaxed);
+                                Some((
+                                    stitcher.frame_count(),
+                                    stitcher.current_height(),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                ))
+                            }
+                            _ => None,
+                        }
+                    })
                     .await;
-                if let Ok(frame) = next_res {
-                    let outcome = stitcher.push_frame(&frame);
-                    match outcome {
-                        StitchStepOutcome::Appended { total_height, .. } => {
-                            let preview = stitcher.current_image().downscale_fit(260);
-                            let count = stitcher.frame_count();
-                            view.update(cx, |v, cx| {
-                                v.set_scroll_progress(count, total_height, preview, false, cx);
-                            });
-                        }
-                        StitchStepOutcome::BudgetReached { total_height } => {
-                            let preview = stitcher.current_image().downscale_fit(260);
-                            let count = stitcher.frame_count();
-                            view.update(cx, |v, cx| {
-                                v.set_scroll_progress(count, total_height, preview, true, cx);
-                            });
-                            break;
-                        }
-                        StitchStepOutcome::DuplicateOrStopped if stitcher.is_scroll_stopped() => {
-                            auto_worker.store(false, Ordering::Relaxed);
-                        }
-                        _ => {}
+
+                if let Some((frames, total_h, preview, budget_hit, auto_on, should_break)) =
+                    step_out
+                {
+                    push_hud(frames, total_h, preview, budget_hit, auto_on, cx);
+                    if should_break {
+                        break;
                     }
                 }
             }
 
-            let final_img = stitcher.finalize();
-            view.update(cx, |v, cx| {
-                v.apply_stitched_result(final_img, cx);
+            let cancelled = cancel_worker.load(Ordering::Relaxed);
+            let final_img = cx
+                .background_executor()
+                .spawn(async move {
+                    if cancelled {
+                        return None;
+                    }
+                    let stitcher = stitcher_cell.lock().ok().and_then(|mut g| g.take())?;
+                    Some(stitcher.finalize())
+                })
+                .await;
+
+            let _ = this.update(cx, |coord, cx| {
+                coord.scroll_stop_flag = None;
+                coord.scroll_cancel_flag = None;
+                coord.scroll_auto_flag = None;
+                coord.close_scroll_windows(cx);
+                if let Some(img) = final_img {
+                    coord.open_editor_for_image(img, None, cx);
+                }
             });
         })
         .detach();
@@ -904,12 +1371,23 @@ impl CaptureCoordinator {
         }
     }
 
+    /// Finishes scrolling capture and opens the stitched result in the annotation/export editor.
     pub fn stop_scroll_capture(&mut self) {
         if let Some(flag) = self.scroll_stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
         self.scroll_auto_flag = None;
-        self.scroll_active_view = None;
+    }
+
+    /// Cancels scrolling capture and discards intermediate frames without opening the editor.
+    pub fn cancel_scroll_capture(&mut self) {
+        if let Some(c) = self.scroll_cancel_flag.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.scroll_stop_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.scroll_auto_flag = None;
     }
 
     pub fn is_scroll_running(&self) -> bool {

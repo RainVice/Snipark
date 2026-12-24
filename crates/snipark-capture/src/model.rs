@@ -272,17 +272,26 @@ pub struct DisplaySnapshot {
     pub id: String,
     /// Full monitor bounds (not just work area) in unified virtual-screen logical DIPs.
     pub logical_bounds: Rect,
+    /// Exact full monitor rectangle in OS virtual-screen physical pixels.
+    pub physical_bounds: PixelRect,
     pub scale_factor: f32,
     pub is_primary: bool,
     pub image: PixelBuffer,
 }
 
-/// Candidate window rectangle for automatic window snapping during capture (`G02`).
+/// Candidate window or UI element rectangle for automatic snapping during capture (`G02`).
 #[derive(Debug, Clone)]
 pub struct WindowSnapRect {
     pub window_id: u64,
-    /// Window rectangle in unified virtual-screen logical DIPs.
+    /// Enclosing top-level OS window ID when this candidate is a child HWND or UI element (`depth > 0`).
+    pub parent_window_id: Option<u64>,
+    /// Hierarchy depth: `0` = top-level OS window, `>= 1` = child window / accessibility element.
+    pub depth: u16,
+    /// Window or element rectangle in unified virtual-screen logical DIPs.
     pub logical_bounds: Rect,
+    /// Exact virtual-screen physical pixel bounds when provided by the OS (Windows Win32/DWM/UIA),
+    /// eliminating mixed-DPI coordinate drift across monitors.
+    pub physical_bounds: Option<PixelRect>,
     /// Lower value means closer to the user (topmost first).
     pub z_order: i32,
     pub title: Option<String>,

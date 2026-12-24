@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
 use snipark_capture::{
@@ -10,13 +12,19 @@ use snipark_capture::{
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
 use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
     HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
     SelectObject,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -26,6 +34,7 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2, IUIAutomationElement};
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -34,12 +43,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_ALPHA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, USER_DEFAULT_SCREEN_DPI,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetCursorPos, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WHEEL_DELTA, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -66,13 +76,20 @@ impl ScreenCapturePort for PlatformScreenCapture {
             return Err(CaptureError::Internal("no active monitors found".into()));
         }
 
-        // Temporarily exclude requested Snipark windows from capture when requested.
+        // Temporarily exclude requested Snipark windows without clobbering windows that already
+        // have `WDA_EXCLUDEFROMCAPTURE` enabled (e.g. Liquid Glass panels).
         let mut restore_hwnds = Vec::new();
         for &tok in exclude_window_tokens {
             if tok != 0 {
                 let hwnd = HWND(tok as *mut core::ffi::c_void);
-                // SAFETY: Validating and temporarily applying WDA_EXCLUDEFROMCAPTURE to our own HWND.
-                if unsafe { IsWindowVisible(hwnd).as_bool() }
+                let mut prev_affinity = 0u32;
+                // SAFETY: Validating affinity and temporarily applying WDA_EXCLUDEFROMCAPTURE on our own HWND.
+                let already_excluded = unsafe {
+                    GetWindowDisplayAffinity(hwnd, &mut prev_affinity).is_ok()
+                        && prev_affinity == WDA_EXCLUDEFROMCAPTURE.0
+                };
+                if !already_excluded
+                    && unsafe { IsWindowVisible(hwnd).as_bool() }
                     && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
                 {
                     restore_hwnds.push(hwnd);
@@ -104,6 +121,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
                     w as f32 / scale,
                     h as f32 / scale,
                 ),
+                physical_bounds: PixelRect::new(m.phys_rect.left, m.phys_rect.top, w, h),
                 scale_factor: scale,
                 is_primary: m.is_primary,
                 image,
@@ -111,7 +129,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
         }
 
         for hwnd in restore_hwnds {
-            // SAFETY: Restores default display affinity on our own HWND.
+            // SAFETY: Restores default display affinity on our own HWND that was not previously excluded.
             unsafe {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
             }
@@ -137,15 +155,24 @@ impl ScreenCapturePort for PlatformScreenCapture {
     }
 
     fn list_visible_windows(&self, exclude_pid: u32) -> Vec<WindowSnapRect> {
+        struct TopWinSeed {
+            hwnd_raw: usize,
+            window_id: u64,
+            z_order: i32,
+            phys: PixelRect,
+            scale: f32,
+        }
         struct EnumCtx {
             exclude_pid: u32,
             z_order: i32,
             windows: Vec<WindowSnapRect>,
+            seeds: Vec<TopWinSeed>,
         }
         let mut ctx = EnumCtx {
             exclude_pid,
             z_order: 0,
             windows: Vec::new(),
+            seeds: Vec::new(),
         };
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -177,6 +204,31 @@ impl ScreenCapturePort for PlatformScreenCapture {
             if cloaked != 0 {
                 return BOOL(1);
             }
+            // SAFETY: Read-only style / alpha / class / title checks to filter Windows 10/11 ghost overlays.
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_LAYERED.0) != 0 {
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                if unsafe {
+                    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                }
+                .is_ok()
+                    && flags.contains(LWA_ALPHA)
+                    && alpha <= 4
+                {
+                    return BOOL(1);
+                }
+            }
+            let mut cls_buf = [0u16; 128];
+            // SAFETY: Writes NUL-terminated UTF-16 class name into stack buffer.
+            let cls_len = unsafe { GetClassNameW(hwnd, &mut cls_buf) }.max(0) as usize;
+            let cls_name = String::from_utf16_lossy(&cls_buf[..cls_len.min(cls_buf.len())]);
+            // SAFETY: Read-only window title length query.
+            let has_title = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+            if crate::is_ignored_windows_snap_class(&cls_name, ex_style, has_title) {
+                return BOOL(1);
+            }
+
             let mut rc = RECT::default();
             // SAFETY: Prefers DWM extended frame bounds (without drop-shadow padding).
             let ok = unsafe {
@@ -192,23 +244,40 @@ impl ScreenCapturePort for PlatformScreenCapture {
             if !ok || rc.right - rc.left < 16 || rc.bottom - rc.top < 16 {
                 return BOOL(1);
             }
+            let w_px = (rc.right - rc.left) as u32;
+            let h_px = (rc.bottom - rc.top) as u32;
+            let phys = PixelRect::new(rc.left, rc.top, w_px, h_px);
             let mid = POINT {
                 x: (rc.left + rc.right) / 2,
                 y: (rc.top + rc.bottom) / 2,
             };
             // SAFETY: Read-only monitor DPI lookup.
             let scale = unsafe { scale_for_point(mid) };
+            let window_id = hwnd.0 as usize as u64;
+            let z_order = ctx.z_order;
             ctx.windows.push(WindowSnapRect {
-                window_id: hwnd.0 as usize as u64,
+                window_id,
+                parent_window_id: None,
+                depth: 0,
                 logical_bounds: Rect::new(
                     rc.left as f32 / scale,
                     rc.top as f32 / scale,
-                    (rc.right - rc.left) as f32 / scale,
-                    (rc.bottom - rc.top) as f32 / scale,
+                    w_px as f32 / scale,
+                    h_px as f32 / scale,
                 ),
-                z_order: ctx.z_order,
+                physical_bounds: Some(phys),
+                z_order,
                 title: None,
             });
+            if ctx.seeds.len() < 10 {
+                ctx.seeds.push(TopWinSeed {
+                    hwnd_raw: hwnd.0 as usize,
+                    window_id,
+                    z_order,
+                    phys,
+                    scale,
+                });
+            }
             ctx.z_order += 1;
             BOOL(1)
         }
@@ -217,24 +286,106 @@ impl ScreenCapturePort for PlatformScreenCapture {
         unsafe {
             let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut EnumCtx) as isize));
         }
+
+        let mut next_synth_id = 0x8000_0000_0000_0000u64;
+
+        // 2. Fast child-HWND pass for classic Win32 panes/toolbars/Explorer regions (< 1ms).
+        for seed in &ctx.seeds {
+            struct ChildCtx {
+                parent_id: u64,
+                parent_z: i32,
+                parent_phys: PixelRect,
+                scale: f32,
+                next_id: u64,
+                out: Vec<WindowSnapRect>,
+            }
+            let mut cctx = ChildCtx {
+                parent_id: seed.window_id,
+                parent_z: seed.z_order,
+                parent_phys: seed.phys,
+                scale: seed.scale,
+                next_id: next_synth_id,
+                out: Vec::new(),
+            };
+            unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+                // SAFETY: `lparam` points to stack-local `ChildCtx` during synchronous `EnumChildWindows`.
+                let cctx = unsafe { &mut *(lparam.0 as *mut ChildCtx) };
+                if cctx.out.len() >= 48 {
+                    return BOOL(0);
+                }
+                // SAFETY: Read-only child window visibility & style checks.
+                if !unsafe { IsWindowVisible(child).as_bool() } {
+                    return BOOL(1);
+                }
+                let ex = unsafe { GetWindowLongPtrW(child, GWL_EXSTYLE) } as u32;
+                if (ex & WS_EX_TRANSPARENT.0) != 0 {
+                    return BOOL(1);
+                }
+                let mut rc = RECT::default();
+                if unsafe { GetWindowRect(child, &mut rc) }.is_err() {
+                    return BOOL(1);
+                }
+                if let Some(clamped) = clamp_child_rect(rc, cctx.parent_phys) {
+                    let id = cctx.next_id;
+                    cctx.next_id = cctx.next_id.wrapping_add(1);
+                    cctx.out.push(WindowSnapRect {
+                        window_id: id,
+                        parent_window_id: Some(cctx.parent_id),
+                        depth: 1,
+                        logical_bounds: Rect::new(
+                            clamped.x as f32 / cctx.scale,
+                            clamped.y as f32 / cctx.scale,
+                            clamped.width as f32 / cctx.scale,
+                            clamped.height as f32 / cctx.scale,
+                        ),
+                        physical_bounds: Some(clamped),
+                        z_order: cctx.parent_z,
+                        title: None,
+                    });
+                }
+                BOOL(1)
+            }
+            let parent_hwnd = HWND(seed.hwnd_raw as *mut core::ffi::c_void);
+            // SAFETY: `cctx` outlives synchronous `EnumChildWindows`.
+            unsafe {
+                let _ = EnumChildWindows(
+                    Some(parent_hwnd),
+                    Some(child_proc),
+                    LPARAM((&mut cctx as *mut ChildCtx) as isize),
+                );
+            }
+            next_synth_id = cctx.next_id;
+            ctx.windows.extend(cctx.out);
+        }
+
+        // 3. Bounded UI Automation pass (Chrome/Edge/VS Code/Electron/WinUI3/WPF controls) on a
+        //    dedicated MTA worker thread with strict 65ms deadline so capture never stalls.
+        let uia_seeds: Vec<(usize, u64, i32, PixelRect, f32)> = ctx
+            .seeds
+            .iter()
+            .take(6)
+            .map(|s| (s.hwnd_raw, s.window_id, s.z_order, s.phys, s.scale))
+            .collect();
+        if !uia_seeds.is_empty()
+            && let Ok(uia_elems) =
+                std::thread::spawn(move || collect_uia_snap_elements(&uia_seeds, next_synth_id))
+                    .join()
+        {
+            ctx.windows.extend(uia_elems);
+        }
+
         ctx.windows
     }
 
     fn send_scroll_wheel_at(
         &self,
-        logical_pt: Point,
+        phys_pt: (i32, i32),
+        _logical_pt: Point,
         delta_lines: i32,
     ) -> Result<(), CaptureError> {
-        let approx_pt = POINT {
-            x: logical_pt.x.round() as i32,
-            y: logical_pt.y.round() as i32,
-        };
-        // SAFETY: Move pointer to scroll region and synthesize a wheel notch via SendInput.
+        // SAFETY: Moves cursor directly to exact virtual physical coordinates and sends wheel notch.
         unsafe {
-            let scale = scale_for_point(approx_pt);
-            let px = (logical_pt.x * scale).round() as i32;
-            let py = (logical_pt.y * scale).round() as i32;
-            let _ = SetCursorPos(px, py);
+            let _ = SetCursorPos(phys_pt.0, phys_pt.1);
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
@@ -355,6 +506,20 @@ impl SaveFileDialogPort for PlatformSaveFileDialog {
             ..Default::default()
         };
 
+        // SAFETY: Initialize STA COM if called on a background worker thread so Explorer-backed
+        // `GetSaveFileNameW` dialogs run cleanly without touching or re-entering GPUI's UI thread.
+        let sta_owned = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        struct StaGuard(bool);
+        impl Drop for StaGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Paired with successful `CoInitializeEx` above.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _sta_guard = StaGuard(sta_owned);
+
         // SAFETY: All wide string buffers live across synchronous `GetSaveFileNameW`.
         if unsafe { GetSaveFileNameW(&mut ofn).as_bool() } {
             let end = file_buf
@@ -369,45 +534,37 @@ impl SaveFileDialogPort for PlatformSaveFileDialog {
     }
 }
 
+unsafe fn disable_dwm_chrome(hwnd: HWND) {
+    let policy = DWMNCRP_DISABLED;
+    let corner = DWMWCP_DONOTROUND;
+    // SAFETY: Disables DWM non-client border/shadow/rounding on our own borderless overlay HWND.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY,
+            (&policy as *const _).cast(),
+            std::mem::size_of_val(&policy) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const _).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
 pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Configures our own borderless overlay HWND as topmost tool window without taskbar entry.
+    // SAFETY: Configures our own borderless overlay HWND as topmost tool window without DWM chrome.
     unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as i32;
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-        );
-    }
-}
-
-pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: bool) {
-    let RawWindowHandle::Win32(handle) = raw else {
-        return;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    let alpha = (opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
-    // SAFETY: Updates WS_EX_LAYERED / WS_EX_TRANSPARENT / alpha on our own pinned HWND.
-    unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let mut next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0) as i32;
-        if click_through {
-            next |= WS_EX_TRANSPARENT.0 as i32;
-        } else {
-            next &= !(WS_EX_TRANSPARENT.0 as i32);
-        }
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        disable_dwm_chrome(hwnd);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -418,6 +575,239 @@ pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: b
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+}
+
+pub fn position_capture_overlay_window_physical(raw: RawWindowHandle, phys_rect: PixelRect) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Aligns our fullscreen capture overlay HWND 1:1 with exact monitor physical bounds (including taskbar).
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            phys_rect.x,
+            phys_rect.y,
+            phys_rect.width.max(1) as i32,
+            phys_rect.height.max(1) as i32,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn configure_pin_window(raw: RawWindowHandle, _opacity: f32, click_through: bool) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Keeps DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) intact when `click_through` is
+    // false so native `HTCAPTION` window dragging and GPUI `.opacity()` work cleanly; enables
+    // `WS_EX_LAYERED | WS_EX_TRANSPARENT` only when mouse click-through is explicitly requested.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let mut next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize;
+        if click_through {
+            next |= (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        } else {
+            next &= !((WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        if click_through {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+        disable_dwm_chrome(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Keeps floating Scroll HUD on top and excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        disable_dwm_chrome(hwnd);
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Makes scroll capture border click-through and excluded from screen capture so mouse
+    // wheel reaches the target app and stitched pixels are never polluted by our border.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = ex
+            | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+                as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        disable_dwm_chrome(hwnd);
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+fn clamp_child_rect(rc: RECT, parent: PixelRect) -> Option<PixelRect> {
+    let x0 = rc.left.max(parent.x);
+    let y0 = rc.top.max(parent.y);
+    let x1 = rc.right.min(parent.right());
+    let y1 = rc.bottom.min(parent.bottom());
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w < 14 || h < 14 {
+        return None;
+    }
+    let same_as_parent = (x0 - parent.x).abs() <= 3
+        && (y0 - parent.y).abs() <= 3
+        && (x1 - parent.right()).abs() <= 3
+        && (y1 - parent.bottom()).abs() <= 3;
+    if same_as_parent {
+        return None;
+    }
+    Some(PixelRect::new(x0, y0, w as u32, h as u32))
+}
+
+fn collect_uia_snap_elements(
+    seeds: &[(usize, u64, i32, PixelRect, f32)],
+    mut next_id: u64,
+) -> Vec<WindowSnapRect> {
+    let mut out = Vec::new();
+    // SAFETY: Initializes an isolated MTA COM apartment on this short-lived worker thread,
+    // queries UI Automation with tight 20ms COM timeouts and a 65ms wall-clock budget, and
+    // unconditionally uninitializes COM on exit.
+    unsafe {
+        let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = init_hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Paired with successful `CoInitializeEx` on this worker thread.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(should_uninit);
+
+        let Ok(automation) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        else {
+            return out;
+        };
+        let _ = automation.SetConnectionTimeout(20);
+        let _ = automation.SetTransactionTimeout(20);
+        let Ok(walker) = automation.ControlViewWalker() else {
+            return out;
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(65);
+        const MAX_TOTAL_ELEMS: usize = 220;
+        const MAX_DEPTH: u16 = 4;
+        const MAX_CHILDREN_PER_NODE: usize = 36;
+
+        for &(hwnd_raw, parent_id, parent_z, parent_phys, scale) in seeds {
+            if Instant::now() >= deadline || out.len() >= MAX_TOTAL_ELEMS {
+                break;
+            }
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let Ok(root) = automation.ElementFromHandle(hwnd) else {
+                continue;
+            };
+            let mut queue: VecDeque<(IUIAutomationElement, u16)> = VecDeque::new();
+            queue.push_back((root, 0));
+
+            while let Some((elem, depth)) = queue.pop_front() {
+                if Instant::now() >= deadline || out.len() >= MAX_TOTAL_ELEMS {
+                    break;
+                }
+                if depth >= MAX_DEPTH {
+                    continue;
+                }
+                let Ok(mut child) = walker.GetFirstChildElement(&elem) else {
+                    continue;
+                };
+                let mut count = 0usize;
+                loop {
+                    if Instant::now() >= deadline
+                        || out.len() >= MAX_TOTAL_ELEMS
+                        || count >= MAX_CHILDREN_PER_NODE
+                    {
+                        break;
+                    }
+                    count += 1;
+
+                    let offscreen = child
+                        .CurrentIsOffscreen()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    if !offscreen
+                        && let Ok(rc) = child.CurrentBoundingRectangle()
+                        && let Some(clamped) = clamp_child_rect(rc, parent_phys)
+                    {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1);
+                        out.push(WindowSnapRect {
+                            window_id: id,
+                            parent_window_id: Some(parent_id),
+                            depth: depth + 1,
+                            logical_bounds: Rect::new(
+                                clamped.x as f32 / scale,
+                                clamped.y as f32 / scale,
+                                clamped.width as f32 / scale,
+                                clamped.height as f32 / scale,
+                            ),
+                            physical_bounds: Some(clamped),
+                            z_order: parent_z,
+                            title: None,
+                        });
+                        if depth + 1 < MAX_DEPTH && queue.len() < 120 {
+                            queue.push_back((child.clone(), depth + 1));
+                        }
+                    }
+
+                    match walker.GetNextSiblingElement(&child) {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn write_png_to_os_clipboard(png: &[u8]) -> Result<(), String> {

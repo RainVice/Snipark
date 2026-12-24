@@ -23,4 +23,4 @@ pub use pin::{
 pub use ports::{OcrEnginePort, PinClipboardContent, SaveFileDialogPort, ScreenCapturePort};
 pub use raster::{TextRasterizer, extract_magnifier_patch, flatten_annotations};
 pub use scroll_stitch::{ScrollStitcher, StitchConfig, StitchStepOutcome};
-pub use selection::{ResizeHandle, SelectionState, hit_test_window};
+pub use selection::{ResizeHandle, SelectionState, hit_test_window_stack};

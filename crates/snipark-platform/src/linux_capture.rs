@@ -38,6 +38,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
 
     fn send_scroll_wheel_at(
         &self,
+        _phys_pt: (i32, i32),
         _logical_pt: Point,
         _delta_lines: i32,
     ) -> Result<(), CaptureError> {
@@ -75,7 +76,13 @@ impl SaveFileDialogPort for PlatformSaveFileDialog {
 
 pub fn configure_capture_overlay_window(_raw: RawWindowHandle) {}
 
+pub fn position_capture_overlay_window_physical(_raw: RawWindowHandle, _phys_rect: PixelRect) {}
+
 pub fn configure_pin_window(_raw: RawWindowHandle, _opacity: f32, _click_through: bool) {}
+
+pub fn configure_scroll_hud_window(_raw: RawWindowHandle) {}
+
+pub fn configure_scroll_frame_window(_raw: RawWindowHandle) {}
 
 pub fn write_png_to_os_clipboard(_png: &[u8]) -> Result<(), String> {
     Err("clipboard image write is unavailable on headless Linux".into())

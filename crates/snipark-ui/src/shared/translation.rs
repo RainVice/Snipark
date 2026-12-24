@@ -123,6 +123,34 @@ impl SharedTranslator {
         check_translation_preflight(&s, locale)
     }
 
+    /// Evaluates preflight synchronously and returns `(initial_state, should_spawn_request)`.
+    /// Callers assign `initial_state` directly on `&mut self`, eliminating any re-entrant
+    /// GPUI entity callback during `view.update(...)`.
+    pub fn initial_inline_state(&self, locale: ResolvedLocale) -> (InlineTranslationState, bool) {
+        match self.preflight(locale) {
+            TranslationPreflight::OfflineBlocked(message) => (
+                InlineTranslationState::Error {
+                    message,
+                    needs_config: false,
+                    retryable: false,
+                },
+                false,
+            ),
+            TranslationPreflight::NotConfigured(message) => (
+                InlineTranslationState::Error {
+                    message,
+                    needs_config: true,
+                    retryable: false,
+                },
+                false,
+            ),
+            TranslationPreflight::NeedsConsent { endpoint } => {
+                (InlineTranslationState::NeedsConsent { endpoint }, false)
+            }
+            TranslationPreflight::Ready => (InlineTranslationState::Loading, true),
+        }
+    }
+
     /// Runs a blocking translation request on a background thread without touching the clipboard.
     pub fn translate_blocking(
         &self,
@@ -406,5 +434,47 @@ mod tests {
             tr.preflight(ResolvedLocale::ZhCn),
             TranslationPreflight::Ready
         );
+    }
+
+    #[test]
+    fn initial_inline_state_resolves_synchronously_for_non_reentrant_ui_update() {
+        let tr = SharedTranslator::new(
+            OpenAiCompatibleTranslator::new(),
+            Arc::new(MemorySecretStore::default()),
+            TranslationSettings {
+                offline_only: true,
+                ..Default::default()
+            },
+        );
+        let (st, should_spawn) = tr.initial_inline_state(ResolvedLocale::EnUs);
+        assert!(!should_spawn);
+        assert!(matches!(
+            st,
+            InlineTranslationState::Error {
+                needs_config: false,
+                retryable: false,
+                ..
+            }
+        ));
+
+        tr.sync_settings(TranslationSettings {
+            enabled: true,
+            endpoint_url: "https://api.example.com/v1".into(),
+            consent_accepted: false,
+            ..Default::default()
+        });
+        let (st, should_spawn) = tr.initial_inline_state(ResolvedLocale::EnUs);
+        assert!(!should_spawn);
+        assert!(matches!(st, InlineTranslationState::NeedsConsent { .. }));
+
+        tr.sync_settings(TranslationSettings {
+            enabled: true,
+            endpoint_url: "https://api.example.com/v1".into(),
+            consent_accepted: true,
+            ..Default::default()
+        });
+        let (st, should_spawn) = tr.initial_inline_state(ResolvedLocale::EnUs);
+        assert!(should_spawn);
+        assert_eq!(st, InlineTranslationState::Loading);
     }
 }

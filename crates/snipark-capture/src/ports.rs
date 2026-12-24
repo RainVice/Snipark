@@ -30,8 +30,12 @@ pub trait ScreenCapturePort: Send + Sync {
 
     fn list_visible_windows(&self, exclude_pid: u32) -> Vec<WindowSnapRect>;
 
-    fn send_scroll_wheel_at(&self, logical_pt: Point, delta_lines: i32)
-    -> Result<(), CaptureError>;
+    fn send_scroll_wheel_at(
+        &self,
+        phys_pt: (i32, i32),
+        logical_pt: Point,
+        delta_lines: i32,
+    ) -> Result<(), CaptureError>;
 
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError>;
 }

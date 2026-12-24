@@ -1,7 +1,7 @@
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, ScrollDelta, ScrollEvent, Window,
-    canvas, div, img, prelude::*, px, rgb, rgba,
+    WindowControlArea, canvas, div, img, prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use crate::capture::controller::CaptureCoordinator;
 use crate::capture::overlay_view::{AnnotationViewport, paint_annotation_items};
-use crate::shared::event_wake::bgra_to_render_image;
+use crate::shared::config_store::DismissPanel;
+use crate::shared::event_wake::{bgra_to_render_image, drop_render_image};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::ThemeTokens;
@@ -140,6 +141,10 @@ impl PinWindowView {
         cx.notify();
     }
 
+    pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop_render_image(&mut self.image_tex, Some(window), cx);
+    }
+
     fn export_image(&self) -> Option<PixelBuffer> {
         match &self.item.content {
             PinContent::Image(buf) => {
@@ -212,6 +217,7 @@ impl PinWindowView {
                 px(self.item.bounds.size.width),
                 px(self.item.bounds.size.height),
             ));
+            window.bounds_changed(cx);
         }
         cx.notify();
     }
@@ -222,7 +228,10 @@ impl PinWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_handle.focus(window, cx);
         if ev.button == MouseButton::Right {
+            // Stop propagation so Win32 `WM_NCRBUTTONDOWN` on `HTCAPTION` never opens the system menu.
+            cx.stop_propagation();
             self.show_menu = !self.show_menu;
             cx.notify();
             return;
@@ -231,12 +240,14 @@ impl PinWindowView {
             return;
         }
         if self.show_menu {
+            cx.stop_propagation();
             self.show_menu = false;
             cx.notify();
             return;
         }
 
         if self.annot_mode && matches!(self.item.content, PinContent::Image(_)) {
+            cx.stop_propagation();
             let (sx, sy) = self.scale_xy();
             let px_x = ev.position.x.as_f32() * sx;
             let px_y = ev.position.y.as_f32() * sy;
@@ -276,12 +287,16 @@ impl PinWindowView {
         }
 
         if ev.click_count >= 2 && self.double_click_closes {
+            // Stop propagation so Win32 `WM_NCLBUTTONDBLCLK` on `HTCAPTION` never maximizes the pin.
+            cx.stop_propagation();
             let id = self.item.id;
             self.coordinator.update(cx, |c, cx| c.close_pin(id, cx));
-            return;
+        } else {
+            // On Windows, leaving propagation open lets GPUI fall through to `DefWindowProcW(HTCAPTION)`
+            // for native smooth dragging (`WindowControlArea::Drag`). On macOS, invoke AppKit window drag.
+            #[cfg(target_os = "macos")]
+            window.start_window_move();
         }
-
-        window.start_window_move();
     }
 
     fn handle_mouse_move(
@@ -380,6 +395,35 @@ impl PinWindowView {
         });
     }
 
+    fn dismiss_step(&mut self, cx: &mut Context<Self>) {
+        if self.pending_text_pos.is_some() {
+            self.pending_text_pos = None;
+            cx.notify();
+        } else if self.show_menu {
+            self.show_menu = false;
+            cx.notify();
+        } else if self.show_ocr_panel {
+            self.show_ocr_panel = false;
+            self.translation_state = InlineTranslationState::Idle;
+            cx.notify();
+        } else if self.annot_mode {
+            self.annot_mode = false;
+            cx.notify();
+        } else {
+            let id = self.item.id;
+            self.coordinator.update(cx, |c, cx| c.close_pin(id, cx));
+        }
+    }
+
+    fn handle_dismiss_action(
+        &mut self,
+        _: &DismissPanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_step(cx);
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_text_pos.is_some() {
             return;
@@ -388,19 +432,7 @@ impl PinWindowView {
         let ctrl_or_cmd = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
         match key.as_str() {
             "escape" => {
-                if self.show_menu {
-                    self.show_menu = false;
-                    cx.notify();
-                } else if self.show_ocr_panel {
-                    self.show_ocr_panel = false;
-                    cx.notify();
-                } else if self.annot_mode {
-                    self.annot_mode = false;
-                    cx.notify();
-                } else {
-                    let id = self.item.id;
-                    self.coordinator.update(cx, |c, cx| c.close_pin(id, cx));
-                }
+                self.dismiss_step(cx);
             }
             "c" if ev.keystroke.modifiers.shift => {
                 if let Some(ocr) = &self.item.ocr_result {
@@ -442,7 +474,7 @@ impl PinWindowView {
         };
         self.ocr_loading = true;
         self.translation_state = InlineTranslationState::Idle;
-        let view = cx.entity();
+        let weak_view = cx.entity().downgrade();
         let src_ref = self
             .item
             .source_entry_id
@@ -454,7 +486,7 @@ impl PinWindowView {
                 src_ref,
                 translate,
                 move |res, cx| {
-                    view.update(cx, |v, cx| {
+                    let _ = weak_view.update(cx, |v, cx| {
                         v.ocr_loading = false;
                         if let Some(r) = res {
                             let full = r.full_text.clone();
@@ -474,19 +506,21 @@ impl PinWindowView {
     }
 
     fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
-        let view = cx.entity();
-        self.coordinator.update(cx, |c, cx| {
-            c.translate_text_async(
+        let weak_view = cx.entity().downgrade();
+        let initial = self.coordinator.update(cx, |c, cx| {
+            c.start_translation_async(
                 text,
                 move |state, cx| {
-                    view.update(cx, |v, cx| {
+                    let _ = weak_view.update(cx, |v, cx| {
                         v.translation_state = state;
                         cx.notify();
                     });
                 },
                 cx,
-            );
+            )
         });
+        self.translation_state = initial;
+        cx.notify();
     }
 }
 
@@ -509,11 +543,16 @@ impl Render for PinWindowView {
         let inv_sx = 1.0 / sx.max(0.01);
         let inv_sy = 1.0 / sy.max(0.01);
         let is_image = matches!(self.item.content, PinContent::Image(_));
+        let can_drag = !self.annot_mode
+            && !self.show_menu
+            && !self.show_ocr_panel
+            && self.pending_text_pos.is_none();
 
         let mut root = div()
             .id(("pin-root", self.item.id.0 as usize))
             .relative()
             .size_full()
+            .opacity(self.item.opacity)
             .rounded(px(8.0))
             .overflow_hidden()
             .border_1()
@@ -522,10 +561,15 @@ impl Render for PinWindowView {
             } else {
                 rgba(0xFFFFFF44).into()
             })
+            .when(can_drag, |el| {
+                el.window_control_area(WindowControlArea::Drag)
+            })
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_dismiss_action))
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
+            .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_key_down(cx.listener(Self::handle_key_down));
@@ -791,8 +835,8 @@ impl Render for PinWindowView {
             let coord_copy = self.coordinator.clone();
             let coord_consent = self.coordinator.clone();
             let coord_settings = self.coordinator.clone();
-            let view_retry = cx.entity();
-            let view_consent = cx.entity();
+            let view_retry = cx.entity().downgrade();
+            let view_consent = cx.entity().downgrade();
 
             let mut drawer = div()
                 .absolute()
@@ -884,12 +928,13 @@ impl Render for PinWindowView {
                     }),
                     on_retry: Box::new(move |cx| {
                         let txt = retry_t.clone();
-                        view_retry.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                        let _ = view_retry.update(cx, |v, cx| v.start_inline_translation(txt, cx));
                     }),
                     on_accept_consent: Box::new(move |cx| {
                         coord_consent.update(cx, |c, cx| c.accept_translation_consent(cx));
                         let txt = consent_t.clone();
-                        view_consent.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                        let _ =
+                            view_consent.update(cx, |v, cx| v.start_inline_translation(txt, cx));
                     }),
                     on_open_settings: Box::new(move |cx| {
                         coord_settings.update(cx, |c, cx| c.open_settings_from_capture(false, cx));
@@ -945,7 +990,7 @@ impl Render for PinWindowView {
                         PinContent::Image(_) => {
                             if let Some(img) = v.export_image() {
                                 v.coordinator
-                                    .update(cx, |c, cx| c.copy_raw_png_direct(&img, cx));
+                                    .update(cx, |c, cx| c.copy_raw_png_direct(img, cx));
                             }
                         }
                         PinContent::Text(txt) => {
@@ -1076,6 +1121,7 @@ impl Render for PinWindowView {
                             px(v.item.bounds.size.width),
                             px(v.item.bounds.size.height),
                         ));
+                        window.bounds_changed(cx);
                         cx.notify();
                     })),
                 )

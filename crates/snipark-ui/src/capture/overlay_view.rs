@@ -3,19 +3,20 @@ use std::sync::Arc;
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels,
-    Point as GpuiPoint, Render, RenderImage, Subscription, Window, canvas, div, img, point,
-    prelude::*, px, rgb, rgba,
+    Point as GpuiPoint, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Window,
+    canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
     AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE,
     DisplaySnapshot, OcrResult, PixelBuffer, PixelRect, RgbaColor, SelectionState, WindowSnapRect,
-    extract_magnifier_patch, flatten_annotations, hit_test_window,
+    extract_magnifier_patch, flatten_annotations, hit_test_window_stack,
 };
 use snipark_domain::{CaptureSettings, EntryId, Point, Rect, ResolvedLocale, ThemeMode};
-use snipark_i18n::{TextKey, t, t_args};
+use snipark_i18n::{TextKey, t};
 
 use crate::capture::controller::CaptureCoordinator;
-use crate::shared::event_wake::{bgra_to_render_image, replace_render_image};
+use crate::shared::config_store::DismissPanel;
+use crate::shared::event_wake::{bgra_to_render_image, drop_render_image};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::ThemeTokens;
@@ -320,6 +321,9 @@ pub fn paint_annotation_items(
 pub struct CaptureOverlayView {
     coordinator: Entity<CaptureCoordinator>,
     display: DisplaySnapshot,
+    /// Displayed image bounds inside this window (`(0, 0, win_w, win_h)` for fullscreen capture;
+    /// centered uniform-aspect canvas in `editor_only` mode so tall stitched images never distort).
+    image_rect: Rect,
     snap_windows: Arc<Vec<WindowSnapRect>>,
     settings: CaptureSettings,
     locale: ResolvedLocale,
@@ -331,6 +335,10 @@ pub struct CaptureOverlayView {
     focus_handle: FocusHandle,
     selection: SelectionState,
     cursor_local: Point,
+
+    // Hierarchical UI element snapping stack (`[deepest element .. enclosing window]`)
+    hover_snap_stack: Vec<Rect>,
+    hover_snap_level: usize,
 
     // Annotation state (stored strictly in original image pixel coords!)
     annot_mode: bool,
@@ -345,21 +353,14 @@ pub struct CaptureOverlayView {
     text_input: Entity<TextInput>,
     pending_text_pos: Option<(f32, f32)>,
 
-    // Scrolling screenshot state
-    scroll_mode: bool,
-    scroll_auto: bool,
-    scroll_frames: u32,
-    scroll_height: u32,
-    scroll_budget_hit: bool,
-    scroll_preview_img: Option<Arc<RenderImage>>,
-
     // Inline OCR & translation overlay
     ocr_result: Option<OcrResult>,
     ocr_loading: bool,
     translation_state: InlineTranslationState,
 
-    // Magnifier cache
-    magnifier_patch_img: Option<Arc<RenderImage>>,
+    // Zero-GPU-churn pixel magnifier cache (painted directly with canvas quads!)
+    magnifier_patch: Option<PixelBuffer>,
+    magnifier_last_px: Option<(i32, i32)>,
     magnifier_hex: String,
     magnifier_rgb: String,
 
@@ -371,6 +372,7 @@ impl CaptureOverlayView {
     pub fn new(
         coordinator: Entity<CaptureCoordinator>,
         display: DisplaySnapshot,
+        image_rect: Rect,
         snap_windows: Arc<Vec<WindowSnapRect>>,
         settings: CaptureSettings,
         locale: ResolvedLocale,
@@ -387,10 +389,7 @@ impl CaptureOverlayView {
             display.image.height,
             display.image.to_bgra8(),
         );
-        let mut selection = SelectionState::new(
-            display.logical_bounds.size.width,
-            display.logical_bounds.size.height,
-        );
+        let mut selection = SelectionState::new(image_rect.size.width, image_rect.size.height);
         if editor_only {
             selection.select_full_display();
         }
@@ -423,6 +422,7 @@ impl CaptureOverlayView {
         let mut view = Self {
             coordinator,
             display,
+            image_rect,
             snap_windows,
             settings,
             locale,
@@ -432,7 +432,12 @@ impl CaptureOverlayView {
             bg_image,
             focus_handle: cx.focus_handle(),
             selection,
-            cursor_local: Point { x: 0.0, y: 0.0 },
+            cursor_local: Point {
+                x: image_rect.left(),
+                y: image_rect.top(),
+            },
+            hover_snap_stack: Vec::new(),
+            hover_snap_level: 0,
             annot_mode: editor_only,
             active_tool: initial_tool,
             active_color: initial_color,
@@ -442,54 +447,35 @@ impl CaptureOverlayView {
             draft_item: None,
             text_input,
             pending_text_pos: None,
-            scroll_mode: false,
-            scroll_auto: false,
-            scroll_frames: 0,
-            scroll_height: 0,
-            scroll_budget_hit: false,
-            scroll_preview_img: None,
             ocr_result: None,
             ocr_loading: false,
             translation_state: InlineTranslationState::Idle,
-            magnifier_patch_img: None,
+            magnifier_patch: None,
+            magnifier_last_px: None,
             magnifier_hex: "#000000".into(),
             magnifier_rgb: "0, 0, 0".into(),
             _subs: Vec::new(),
         };
-        view.update_magnifier_at(0.0, 0.0, None, cx);
+        view.update_magnifier_at(image_rect.left(), image_rect.top());
         view
     }
 
-    pub fn set_scroll_progress(
-        &mut self,
-        frames: u32,
-        total_height: u32,
-        preview: PixelBuffer,
-        budget_hit: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.scroll_frames = frames;
-        self.scroll_height = total_height;
-        self.scroll_budget_hit = budget_hit;
-        let next = bgra_to_render_image(preview.width, preview.height, preview.to_bgra8());
-        replace_render_image(&mut self.scroll_preview_img, next, None, cx);
-        cx.notify();
-    }
-
-    pub fn apply_stitched_result(&mut self, stitched: PixelBuffer, cx: &mut Context<Self>) {
-        self.scroll_mode = false;
-        self.scroll_auto = false;
-        let coord = self.coordinator.clone();
-        coord.update(cx, |c, cx| {
-            c.open_editor_for_image(stitched, None, cx);
-        });
+    pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop_render_image(&mut self.bg_image, Some(window), cx);
     }
 
     fn scale_xy(&self) -> (f32, f32) {
-        let sx = self.display.image.width as f32 / self.display.logical_bounds.size.width.max(1.0);
-        let sy =
-            self.display.image.height as f32 / self.display.logical_bounds.size.height.max(1.0);
+        let sx = self.display.image.width as f32 / self.image_rect.size.width.max(1.0);
+        let sy = self.display.image.height as f32 / self.image_rect.size.height.max(1.0);
         (sx, sy)
+    }
+
+    /// Converts window-local point into image-canvas-local point (`0..image_rect.size`).
+    fn to_canvas_point(&self, pt: Point) -> Point {
+        Point {
+            x: (pt.x - self.image_rect.left()).clamp(0.0, self.image_rect.size.width),
+            y: (pt.y - self.image_rect.top()).clamp(0.0, self.image_rect.size.height),
+        }
     }
 
     fn active_pixel_rect(&self) -> Option<PixelRect> {
@@ -506,7 +492,7 @@ impl CaptureOverlayView {
         if self.annotations.is_empty() {
             return Some(cropped);
         }
-        // Shift annotation coords (stored in full-display pixel space) into crop-local pixel space.
+        // Shift annotation coords (stored in full-image pixel space) into crop-local pixel space.
         let mut local_doc = self.annotations.clone();
         for item in &mut local_doc.items {
             item.translate(-(pr.x as f32), -(pr.y as f32));
@@ -514,24 +500,37 @@ impl CaptureOverlayView {
         Some(flatten_annotations(&cropped, &local_doc, None))
     }
 
-    fn update_magnifier_at(
-        &mut self,
-        lx: f32,
-        ly: f32,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.settings.show_magnifier {
-            return;
+    fn update_magnifier_at(&mut self, win_x: f32, win_y: f32) -> bool {
+        if !self.settings.show_magnifier || self.editor_only {
+            return false;
         }
         let (sx, sy) = self.scale_xy();
-        let px_x = (lx * sx).round() as i32;
-        let px_y = (ly * sy).round() as i32;
+        let cx_pt = self.to_canvas_point(Point { x: win_x, y: win_y });
+        let px_x = (cx_pt.x * sx).round() as i32;
+        let px_y = (cx_pt.y * sy).round() as i32;
+        if self.magnifier_last_px == Some((px_x, px_y)) {
+            return false;
+        }
+        self.magnifier_last_px = Some((px_x, px_y));
         let (patch, center) = extract_magnifier_patch(&self.display.image, px_x, px_y, 7);
         self.magnifier_hex = center.to_hex();
         self.magnifier_rgb = format!("{}, {}, {}", center.r, center.g, center.b);
-        let next = bgra_to_render_image(patch.width, patch.height, patch.to_bgra8());
-        replace_render_image(&mut self.magnifier_patch_img, next, window, cx);
+        self.magnifier_patch = Some(patch);
+        true
+    }
+
+    fn cycle_hover_snap_level(&mut self, delta: isize) -> bool {
+        if self.annot_mode || self.selection.rect.is_some() || self.hover_snap_stack.len() <= 1 {
+            return false;
+        }
+        let len = self.hover_snap_stack.len() as isize;
+        let next = (self.hover_snap_level as isize + delta).clamp(0, len - 1) as usize;
+        if next != self.hover_snap_level {
+            self.hover_snap_level = next;
+            self.selection.hover_snap = self.hover_snap_stack.get(next).copied();
+            return true;
+        }
+        false
     }
 
     fn commit_text_annotation(
@@ -555,7 +554,26 @@ impl CaptureOverlayView {
             );
         }
         self.text_input.update(cx, |ti, cx| ti.clear(window, cx));
+        self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn handle_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_only || self.annot_mode || self.selection.rect.is_some() {
+            return;
+        }
+        let dy = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32() / 24.0,
+        };
+        if dy.abs() < 0.01 {
+            return;
+        }
+        // Wheel up widens snap target (`element -> container -> window`); wheel down narrows back.
+        let step = if dy > 0.0 { 1 } else { -1 };
+        if self.cycle_hover_snap_level(step) {
+            cx.notify();
+        }
     }
 
     fn handle_mouse_down(
@@ -564,21 +582,20 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.scroll_mode {
-            return;
-        }
+        self.focus_handle.focus(window, cx);
         let pt = Point {
             x: ev.position.x.as_f32(),
             y: ev.position.y.as_f32(),
         };
         self.cursor_local = pt;
+        let canvas_pt = self.to_canvas_point(pt);
 
         // Double-click inside selection copies immediately like PixPin.
         if ev.click_count >= 2
             && ev.button == MouseButton::Left
             && !self.annot_mode
             && let Some(sel) = self.selection.rect
-            && sel.contains_point(pt)
+            && sel.contains_point(canvas_pt)
             && let Some(exported) = self.build_exported_image()
         {
             let coord = self.coordinator.clone();
@@ -598,8 +615,8 @@ impl CaptureOverlayView {
 
         if self.annot_mode {
             let (sx, sy) = self.scale_xy();
-            let px_x = pt.x * sx;
-            let px_y = pt.y * sy;
+            let px_x = canvas_pt.x * sx;
+            let px_y = canvas_pt.y * sy;
             match self.active_tool {
                 AnnotationTool::Select => {
                     if self.annotations.select_at(px_x, px_y, 8.0 * sx).is_some() {
@@ -644,7 +661,8 @@ impl CaptureOverlayView {
             return;
         }
 
-        self.selection.begin_new_or_adjust(pt, HANDLE_HIT_RADIUS);
+        self.selection
+            .begin_new_or_adjust(canvas_pt, HANDLE_HIT_RADIUS);
         self.drag = OverlayDrag::Selection;
         cx.notify();
     }
@@ -652,7 +670,7 @@ impl CaptureOverlayView {
     fn handle_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pt = Point {
@@ -660,6 +678,7 @@ impl CaptureOverlayView {
             y: ev.position.y.as_f32(),
         };
         self.cursor_local = pt;
+        let canvas_pt = self.to_canvas_point(pt);
 
         struct DraftUpdate {
             start: (f32, f32),
@@ -671,25 +690,38 @@ impl CaptureOverlayView {
 
         match &mut self.drag {
             OverlayDrag::None => {
-                if !self.annot_mode && self.selection.rect.is_none() {
-                    self.selection.hover_snap =
-                        hit_test_window(pt, self.display.logical_bounds, &self.snap_windows);
+                let mut changed = false;
+                if !self.editor_only && !self.annot_mode && self.selection.rect.is_none() {
+                    let next_stack = hit_test_window_stack(
+                        canvas_pt,
+                        self.display.logical_bounds,
+                        self.display.physical_bounds,
+                        &self.snap_windows,
+                    );
+                    if next_stack != self.hover_snap_stack {
+                        self.hover_snap_stack = next_stack;
+                        self.hover_snap_level = 0;
+                        self.selection.hover_snap = self.hover_snap_stack.first().copied();
+                        changed = true;
+                    }
                 }
-                if !self.annot_mode && !self.scroll_mode {
-                    self.update_magnifier_at(pt.x, pt.y, Some(window), cx);
+                if !self.annot_mode && self.update_magnifier_at(pt.x, pt.y) {
+                    changed = true;
                 }
-                cx.notify();
+                if changed
+                    || (!self.annot_mode && self.settings.show_magnifier && !self.editor_only)
+                {
+                    cx.notify();
+                }
             }
             OverlayDrag::Selection => {
-                self.selection.update_drag(pt);
-                if !self.scroll_mode {
-                    self.update_magnifier_at(pt.x, pt.y, Some(window), cx);
-                }
+                self.selection.update_drag(canvas_pt);
+                self.update_magnifier_at(pt.x, pt.y);
                 cx.notify();
             }
             OverlayDrag::MovingAnnotation { last_px } => {
-                let cur_x = pt.x * sx;
-                let cur_y = pt.y * sy;
+                let cur_x = canvas_pt.x * sx;
+                let cur_y = canvas_pt.y * sy;
                 let dx = cur_x - last_px.0;
                 let dy = cur_y - last_px.1;
                 *last_px = (cur_x, cur_y);
@@ -697,8 +729,8 @@ impl CaptureOverlayView {
                 cx.notify();
             }
             OverlayDrag::Drawing { start_px, points } => {
-                let cur_x = pt.x * sx;
-                let cur_y = pt.y * sy;
+                let cur_x = canvas_pt.x * sx;
+                let cur_y = canvas_pt.y * sy;
                 let s = *start_px;
                 points.push((cur_x, cur_y));
                 draft_update = Some(DraftUpdate {
@@ -794,6 +826,32 @@ impl CaptureOverlayView {
         });
     }
 
+    fn dismiss_step(&mut self, cx: &mut Context<Self>) {
+        if self.pending_text_pos.is_some() {
+            self.pending_text_pos = None;
+            cx.notify();
+        } else if self.ocr_result.is_some() {
+            self.ocr_result = None;
+            self.translation_state = InlineTranslationState::Idle;
+            cx.notify();
+        } else if self.annotations.selected_id.is_some() {
+            self.annotations.selected_id = None;
+            cx.notify();
+        } else {
+            let coord = self.coordinator.clone();
+            coord.update(cx, |c, cx| c.close_all_overlays(cx));
+        }
+    }
+
+    fn handle_dismiss_action(
+        &mut self,
+        _: &DismissPanel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_step(cx);
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_text_pos.is_some() {
             return;
@@ -804,21 +862,12 @@ impl CaptureOverlayView {
 
         match key.as_str() {
             "escape" => {
-                if self.ocr_result.is_some() {
-                    self.ocr_result = None;
-                    self.translation_state = InlineTranslationState::Idle;
+                self.dismiss_step(cx);
+            }
+            "tab" if !self.editor_only && !self.annot_mode && self.selection.rect.is_none() => {
+                let delta = if ks.modifiers.shift { -1 } else { 1 };
+                if self.cycle_hover_snap_level(delta) {
                     cx.notify();
-                } else if self.scroll_mode {
-                    self.coordinator.update(cx, |c, _| c.stop_scroll_capture());
-                    self.scroll_mode = false;
-                    self.scroll_auto = false;
-                    cx.notify();
-                } else if self.annotations.selected_id.is_some() {
-                    self.annotations.selected_id = None;
-                    cx.notify();
-                } else {
-                    let coord = self.coordinator.clone();
-                    coord.update(cx, |c, cx| c.close_all_overlays(cx));
                 }
             }
             "enter" | "return" => {
@@ -886,6 +935,9 @@ impl CaptureOverlayView {
     }
 
     fn trigger_scroll_mode(&mut self, cx: &mut Context<Self>) {
+        if self.editor_only {
+            return;
+        }
         let Some(sel) = self.selection.rect else {
             return;
         };
@@ -893,27 +945,23 @@ impl CaptureOverlayView {
             return;
         };
         let abs_phys = PixelRect::new(
-            (self.display.logical_bounds.origin.x * self.display.scale_factor).round() as i32
-                + pr.x,
-            (self.display.logical_bounds.origin.y * self.display.scale_factor).round() as i32
-                + pr.y,
+            self.display.physical_bounds.x + pr.x,
+            self.display.physical_bounds.y + pr.y,
             pr.width,
             pr.height,
         );
-        let center = Point {
-            x: self.display.logical_bounds.origin.x + sel.left() + sel.size.width * 0.5,
-            y: self.display.logical_bounds.origin.y + sel.top() + sel.size.height * 0.5,
-        };
-        self.scroll_mode = true;
-        self.annot_mode = false;
-        self.scroll_frames = 1;
-        self.scroll_height = pr.height;
-        self.scroll_budget_hit = false;
-        let view = cx.entity();
-        self.coordinator.update(cx, |c, cx| {
-            c.start_scroll_capture(view, abs_phys, center, cx);
+        let abs_logical = Rect::new(
+            self.display.logical_bounds.origin.x + sel.left(),
+            self.display.logical_bounds.origin.y + sel.top(),
+            sel.size.width,
+            sel.size.height,
+        );
+        let disp_logical = self.display.logical_bounds;
+        let scale = self.display.scale_factor;
+        let coord = self.coordinator.clone();
+        coord.update(cx, |c, cx| {
+            c.start_scroll_capture(abs_phys, abs_logical, disp_logical, scale, cx);
         });
-        cx.notify();
     }
 
     fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
@@ -922,7 +970,7 @@ impl CaptureOverlayView {
         };
         self.ocr_loading = true;
         self.translation_state = InlineTranslationState::Idle;
-        let view = cx.entity();
+        let weak_view = cx.entity().downgrade();
         let src_ref = self.source_entry_ref.clone();
         self.coordinator.update(cx, |c, cx| {
             c.run_ocr_async(
@@ -930,7 +978,7 @@ impl CaptureOverlayView {
                 src_ref,
                 translate,
                 move |res, cx| {
-                    view.update(cx, |v, cx| {
+                    let _ = weak_view.update(cx, |v, cx| {
                         v.ocr_loading = false;
                         if let Some(r) = res {
                             let full = r.full_text.clone();
@@ -951,19 +999,21 @@ impl CaptureOverlayView {
     }
 
     fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
-        let view = cx.entity();
-        self.coordinator.update(cx, |c, cx| {
-            c.translate_text_async(
+        let weak_view = cx.entity().downgrade();
+        let initial = self.coordinator.update(cx, |c, cx| {
+            c.start_translation_async(
                 text,
                 move |state, cx| {
-                    view.update(cx, |v, cx| {
+                    let _ = weak_view.update(cx, |v, cx| {
                         v.translation_state = state;
                         cx.notify();
                     });
                 },
                 cx,
-            );
+            )
         });
+        self.translation_state = initial;
+        cx.notify();
     }
 
     fn select_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
@@ -978,10 +1028,8 @@ impl CaptureOverlayView {
 
 impl Drop for CaptureOverlayView {
     fn drop(&mut self) {
-        // Explicit atlas release handled on window teardown; clear pixel references immediately.
         self.bg_image = None;
-        self.magnifier_patch_img = None;
-        self.scroll_preview_img = None;
+        self.magnifier_patch = None;
     }
 }
 
@@ -996,6 +1044,7 @@ impl Render for CaptureOverlayView {
         let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
         let win_w = self.display.logical_bounds.size.width;
         let win_h = self.display.logical_bounds.size.height;
+        let img_rect = self.image_rect;
         let (sx, sy) = self.scale_xy();
 
         let sel_opt = self.selection.rect;
@@ -1014,24 +1063,27 @@ impl Render for CaptureOverlayView {
             .id("capture-overlay-root")
             .relative()
             .size_full()
+            .bg(rgb(0x0B0F17))
             .overflow_hidden()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_dismiss_action))
             .cursor(CursorStyle::Crosshair)
+            .on_scroll(cx.listener(Self::handle_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_key_down(cx.listener(Self::handle_key_down));
 
-        // 1. Frozen screenshot background
+        // 1. Frozen screenshot (or centered aspect-ratio-preserved stitched image in editor mode)
         if let Some(bg) = self.bg_image.clone() {
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(0.0))
-                    .top(px(0.0))
-                    .w(px(win_w))
-                    .h(px(win_h))
+                    .left(px(img_rect.left()))
+                    .top(px(img_rect.top()))
+                    .w(px(img_rect.size.width))
+                    .h(px(img_rect.size.height))
                     .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
             );
         }
@@ -1039,47 +1091,49 @@ impl Render for CaptureOverlayView {
         // 2. Dark dim scrim outside the active selection (4 crisp non-overlapping strips!)
         let scrim = rgba(0x0000007A);
         if let Some(r) = sel_opt.or(hover_opt) {
-            let l = r.left().clamp(0.0, win_w);
-            let t_y = r.top().clamp(0.0, win_h);
-            let ri = r.right().clamp(l, win_w);
-            let b = r.bottom().clamp(t_y, win_h);
-            root = root
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(0.0))
-                        .w(px(win_w))
-                        .h(px(t_y))
-                        .bg(scrim),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(b))
-                        .w(px(win_w))
-                        .h(px((win_h - b).max(0.0)))
-                        .bg(scrim),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(t_y))
-                        .w(px(l))
-                        .h(px((b - t_y).max(0.0)))
-                        .bg(scrim),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(ri))
-                        .top(px(t_y))
-                        .w(px((win_w - ri).max(0.0)))
-                        .h(px((b - t_y).max(0.0)))
-                        .bg(scrim),
-                );
+            let l = (img_rect.left() + r.left()).clamp(0.0, win_w);
+            let t_y = (img_rect.top() + r.top()).clamp(0.0, win_h);
+            let ri = (img_rect.left() + r.right()).clamp(l, win_w);
+            let b = (img_rect.top() + r.bottom()).clamp(t_y, win_h);
+            if !self.editor_only {
+                root = root
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w(px(win_w))
+                            .h(px(t_y))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(b))
+                            .w(px(win_w))
+                            .h(px((win_h - b).max(0.0)))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(t_y))
+                            .w(px(l))
+                            .h(px((b - t_y).max(0.0)))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(ri))
+                            .top(px(t_y))
+                            .w(px((win_w - ri).max(0.0)))
+                            .h(px((b - t_y).max(0.0)))
+                            .bg(scrim),
+                    );
+            }
 
             // Selection crisp border + 8 resize handles
             let border_color = if sel_opt.is_some() {
@@ -1097,7 +1151,7 @@ impl Render for CaptureOverlayView {
                     .border_2()
                     .border_color(border_color),
             );
-            if sel_opt.is_some() && !self.annot_mode && !self.scroll_mode {
+            if sel_opt.is_some() && !self.annot_mode && !self.editor_only {
                 let mx = (l + ri) * 0.5;
                 let my = (t_y + b) * 0.5;
                 for (hx, hy) in [
@@ -1142,13 +1196,15 @@ impl Render for CaptureOverlayView {
                         .child(format!("{} × {} px", pr.width, pr.height)),
                 );
             }
-        } else {
+        } else if !self.editor_only {
             root = root.child(div().absolute().size_full().bg(scrim));
         }
 
         // 3. Vector annotation canvas layer
         let inv_sx = 1.0 / sx.max(0.01);
         let inv_sy = 1.0 / sy.max(0.01);
+        let canvas_ox = img_rect.left();
+        let canvas_oy = img_rect.top();
         root = root.child(
             canvas(
                 |_, _, _| (),
@@ -1159,8 +1215,8 @@ impl Render for CaptureOverlayView {
                         draft_clone.as_ref(),
                         selected_ann_id,
                         AnnotationViewport {
-                            origin_x: 0.0,
-                            origin_y: 0.0,
+                            origin_x: canvas_ox,
+                            origin_y: canvas_oy,
                             scale_x: inv_sx,
                             scale_y: inv_sy,
                         },
@@ -1186,8 +1242,8 @@ impl Render for CaptureOverlayView {
                     root = root.child(
                         div()
                             .absolute()
-                            .left(px(x * inv_sx))
-                            .top(px(y * inv_sy))
+                            .left(px(canvas_ox + x * inv_sx))
+                            .top(px(canvas_oy + y * inv_sy))
                             .text_size(px((*font_size * inv_sx).max(12.0)))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(item.color.to_u32_rgb()))
@@ -1212,8 +1268,8 @@ impl Render for CaptureOverlayView {
                     root = root.child(
                         div()
                             .absolute()
-                            .left(px(x * inv_sx - r))
-                            .top(px(y * inv_sy - r))
+                            .left(px(canvas_ox + x * inv_sx - r))
+                            .top(px(canvas_oy + y * inv_sy - r))
                             .w(px(r * 2.0))
                             .h(px(r * 2.0))
                             .flex()
@@ -1234,8 +1290,12 @@ impl Render for CaptureOverlayView {
             root = root.child(
                 div()
                     .absolute()
-                    .left(px((tx * inv_sx).clamp(8.0, (win_w - 220.0).max(8.0))))
-                    .top(px((ty * inv_sy).clamp(8.0, (win_h - 48.0).max(8.0))))
+                    .left(px(
+                        (canvas_ox + tx * inv_sx).clamp(8.0, (win_w - 220.0).max(8.0))
+                    ))
+                    .top(px(
+                        (canvas_oy + ty * inv_sy).clamp(8.0, (win_h - 48.0).max(8.0))
+                    ))
                     .w(px(210.0))
                     .p(px(4.0))
                     .rounded(px(6.0))
@@ -1246,15 +1306,15 @@ impl Render for CaptureOverlayView {
             );
         }
 
-        // 4. Pixel magnifier + color picker loupe (shown when selecting, hidden during annotation/scroll)
-        if self.settings.show_magnifier && !self.annot_mode && !self.scroll_mode {
+        // 4. Zero-GPU-churn pixel magnifier + color picker loupe (painted directly with canvas quads!)
+        if self.settings.show_magnifier && !self.annot_mode && !self.editor_only {
             let loupe_x = if self.cursor_local.x + 150.0 > win_w {
                 self.cursor_local.x - 146.0
             } else {
                 self.cursor_local.x + 18.0
             };
-            let loupe_y = if self.cursor_local.y + 170.0 > win_h {
-                self.cursor_local.y - 166.0
+            let loupe_y = if self.cursor_local.y + 180.0 > win_h {
+                self.cursor_local.y - 176.0
             } else {
                 self.cursor_local.y + 20.0
             };
@@ -1262,7 +1322,7 @@ impl Render for CaptureOverlayView {
                 .absolute()
                 .left(px(loupe_x.max(4.0)))
                 .top(px(loupe_y.max(4.0)))
-                .w(px(128.0))
+                .w(px(120.0))
                 .rounded(px(8.0))
                 .overflow_hidden()
                 .bg(rgba(0x111827E8))
@@ -1270,23 +1330,54 @@ impl Render for CaptureOverlayView {
                 .border_color(rgba(0xFFFFFF2E))
                 .flex()
                 .flex_col();
-            if let Some(patch) = self.magnifier_patch_img.clone() {
+            if let Some(patch) = self.magnifier_patch.clone() {
                 loupe = loupe.child(
-                    div()
-                        .relative()
-                        .w(px(128.0))
-                        .h(px(96.0))
-                        .child(img(patch).size_full().object_fit(ObjectFit::Fill))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(60.0))
-                                .top(px(44.0))
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .border_1()
-                                .border_color(rgb(0x38BDF8)),
-                        ),
+                    div().relative().w(px(120.0)).h(px(120.0)).child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let side = patch.width.min(patch.height).max(1);
+                                let cell_w = bounds.size.width.as_f32() / side as f32;
+                                let cell_h = bounds.size.height.as_f32() / side as f32;
+                                let ox = bounds.origin.x.as_f32();
+                                let oy = bounds.origin.y.as_f32();
+                                for py in 0..side {
+                                    for px_i in 0..side {
+                                        let idx = (py as usize * patch.width as usize
+                                            + px_i as usize)
+                                            * 4;
+                                        if idx + 3 < patch.rgba.len() {
+                                            let col_u32 = ((patch.rgba[idx] as u32) << 16)
+                                                | ((patch.rgba[idx + 1] as u32) << 8)
+                                                | (patch.rgba[idx + 2] as u32);
+                                            let cb = Bounds::new(
+                                                point(
+                                                    px(ox + px_i as f32 * cell_w),
+                                                    px(oy + py as f32 * cell_h),
+                                                ),
+                                                gpui::size(px(cell_w + 0.5), px(cell_h + 0.5)),
+                                            );
+                                            window.paint_quad(gpui::fill(cb, rgb(col_u32)));
+                                        }
+                                    }
+                                }
+                                let mid = (side / 2) as f32;
+                                let center_b = Bounds::new(
+                                    point(px(ox + mid * cell_w), px(oy + mid * cell_h)),
+                                    gpui::size(px(cell_w), px(cell_h)),
+                                );
+                                window.paint_quad(gpui::quad(
+                                    center_b,
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    gpui::Edges::all(px(1.5)),
+                                    rgb(0x38BDF8),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            },
+                        )
+                        .size_full(),
+                    ),
                 );
             }
             loupe = loupe.child(
@@ -1319,127 +1410,27 @@ impl Render for CaptureOverlayView {
             root = root.child(loupe);
         }
 
-        // 5. Scrolling screenshot progress & live stitched strip
-        if self.scroll_mode {
-            let status_txt = if self.scroll_budget_hit {
-                t(self.locale, TextKey::CaptureScrollBudgetHit).to_string()
-            } else {
-                t_args(
-                    self.locale,
-                    TextKey::CaptureScrollFrames,
-                    &[
-                        ("count", &self.scroll_frames.to_string()),
-                        ("height", &self.scroll_height.to_string()),
-                    ],
-                )
-            };
-            let mut scroll_panel = div()
-                .absolute()
-                .right(px(16.0))
-                .top(px(24.0))
-                .w(px(220.0))
-                .max_h(px((win_h - 80.0).max(200.0)))
-                .rounded(px(10.0))
-                .bg(rgba(0x111827EB))
-                .border_1()
-                .border_color(rgba(0xFFFFFF24))
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xF9FAFB))
-                        .child(status_txt),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(0x9CA3AF))
-                        .child(t(self.locale, TextKey::CaptureScrollHint)),
-                );
-            if let Some(prev) = self.scroll_preview_img.clone() {
-                scroll_panel = scroll_panel.child(
-                    div()
-                        .w_full()
-                        .h(px(220.0))
-                        .rounded(px(6.0))
-                        .overflow_hidden()
-                        .bg(rgb(0x000000))
-                        .child(img(prev).size_full().object_fit(ObjectFit::Contain)),
-                );
-            }
-            let auto_running = self.scroll_auto;
-            scroll_panel = scroll_panel.child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("scroll-auto-btn")
-                            .flex_1()
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if auto_running {
-                                rgb(0xDC2626)
-                            } else {
-                                rgb(0x2563EB)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xFFFFFF))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.scroll_auto = !v.scroll_auto;
-                                let enabled = v.scroll_auto;
-                                v.coordinator.update(cx, |c, _| c.set_scroll_auto(enabled));
-                                cx.notify();
-                            }))
-                            .child(if auto_running {
-                                t(self.locale, TextKey::CaptureScrollStop)
-                            } else {
-                                t(self.locale, TextKey::CaptureScrollAuto)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("scroll-done-btn")
-                            .flex_1()
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x16A34A))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xFFFFFF))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.coordinator.update(cx, |c, _| c.stop_scroll_capture());
-                            }))
-                            .child(t(self.locale, TextKey::CaptureScrollDone)),
-                    ),
-            );
-            root = root.child(scroll_panel);
-        }
-
-        // 6. Floating PixPin-style two-tier annotation + action toolbar
+        // 5. Floating PixPin-style two-tier annotation + action toolbar
         if let Some(sel) = sel_opt
             && sel.size.width >= 24.0
             && sel.size.height >= 24.0
-            && !self.scroll_mode
         {
+            let sel_l = img_rect.left() + sel.left();
+            let sel_t = img_rect.top() + sel.top();
+            let sel_b = img_rect.top() + sel.bottom();
             let tb_w = 640.0f32.min((win_w - 16.0).max(320.0));
-            let tb_x = sel.left().clamp(8.0, (win_w - tb_w - 8.0).max(8.0));
+            let tb_x = if self.editor_only {
+                ((win_w - tb_w) * 0.5).max(8.0)
+            } else {
+                sel_l.clamp(8.0, (win_w - tb_w - 8.0).max(8.0))
+            };
             let tb_h = if self.annot_mode { 76.0 } else { 38.0 };
-            let tb_y = if sel.bottom() + 8.0 + tb_h <= win_h {
-                sel.bottom() + 8.0
-            } else if sel.top() - 8.0 - tb_h >= 0.0 {
-                sel.top() - 8.0 - tb_h
+            let tb_y = if self.editor_only {
+                (win_h - tb_h - 10.0).max(8.0)
+            } else if sel_b + 8.0 + tb_h <= win_h {
+                sel_b + 8.0
+            } else if sel_t - 8.0 - tb_h >= 0.0 {
+                sel_t - 8.0 - tb_h
             } else {
                 (win_h - tb_h - 10.0).max(8.0)
             };
@@ -1809,8 +1800,8 @@ impl Render for CaptureOverlayView {
             let coord_copy = self.coordinator.clone();
             let coord_consent = self.coordinator.clone();
             let coord_settings = self.coordinator.clone();
-            let view_retry = cx.entity();
-            let view_consent = cx.entity();
+            let view_retry = cx.entity().downgrade();
+            let view_consent = cx.entity().downgrade();
             let dark_surface = theme.is_dark;
 
             let mut panel = div()
@@ -1919,12 +1910,13 @@ impl Render for CaptureOverlayView {
                     }),
                     on_retry: Box::new(move |cx| {
                         let txt = text_for_retry.clone();
-                        view_retry.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                        let _ = view_retry.update(cx, |v, cx| v.start_inline_translation(txt, cx));
                     }),
                     on_accept_consent: Box::new(move |cx| {
                         coord_consent.update(cx, |c, cx| c.accept_translation_consent(cx));
                         let txt = text_for_consent.clone();
-                        view_consent.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                        let _ =
+                            view_consent.update(cx, |v, cx| v.start_inline_translation(txt, cx));
                     }),
                     on_open_settings: Box::new(move |cx| {
                         coord_settings.update(cx, |c, cx| c.open_settings_from_capture(true, cx));

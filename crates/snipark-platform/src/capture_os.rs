@@ -40,9 +40,30 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
     backend::configure_capture_overlay_window(raw);
 }
 
+/// Positions a fullscreen capture overlay directly at exact virtual-screen physical pixel bounds
+/// on Windows (bypassing work-area `SetWindowPlacement` drift and covering taskbars 1:1).
+pub fn position_capture_overlay_window_physical(
+    raw: RawWindowHandle,
+    phys_rect: snipark_capture::PixelRect,
+) {
+    backend::position_capture_overlay_window_physical(raw, phys_rect);
+}
+
 /// Configures an always-on-top borderless pin window (`opacity` in `[0.15, 1.0]`, optional click-through).
 pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: bool) {
     backend::configure_pin_window(raw, opacity, click_through);
+}
+
+/// Configures the floating scrolling-screenshot control HUD so it stays on top and is excluded
+/// from OS screen capture (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingType::None`).
+pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
+    backend::configure_scroll_hud_window(raw);
+}
+
+/// Configures the transparent click-through capture frame shown around a scrolling-screenshot
+/// region so user wheel input passes straight through and frames never pollute stitched pixels.
+pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
+    backend::configure_scroll_frame_window(raw);
 }
 
 /// Writes an arbitrary PNG image directly to OS clipboard (used by standalone pins when desired).

@@ -120,28 +120,42 @@ impl SniparkAppController {
 
             CaptureHostCallbacks {
                 on_store_and_optionally_copy_image: Rc::new(move |buf, copy_os, cx| {
-                    let png = match buf.to_png() {
-                        Ok(b) => b,
-                        Err(err) => {
-                            tracing::warn!("capture png encode failed: {err}");
-                            return;
+                    let svc_bg = svc_img.clone();
+                    let ws_after = ws_img.downgrade();
+                    cx.spawn(async move |cx| {
+                        let ok = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let png = match buf.to_png() {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        tracing::warn!("capture png encode failed: {err}");
+                                        return false;
+                                    }
+                                };
+                                svc_bg
+                                    .ingest_internal_image(
+                                        png,
+                                        buf.width,
+                                        buf.height,
+                                        "io.github.rainvice.snipark.capture",
+                                        "Snipark Capture",
+                                        copy_os,
+                                    )
+                                    .is_ok()
+                            })
+                            .await;
+                        if ok {
+                            let _ = ws_after.update(cx, |ws, cx| {
+                                if ws.panel_window.is_some() {
+                                    ws.reload_data(true);
+                                    cx.notify();
+                                    schedule_preview_bubble_sync(cx.entity(), cx);
+                                }
+                            });
                         }
-                    };
-                    let _ = svc_img.ingest_internal_image(
-                        png,
-                        buf.width,
-                        buf.height,
-                        "io.github.rainvice.snipark.capture",
-                        "Snipark Capture",
-                        copy_os,
-                    );
-                    ws_img.update(cx, |ws, cx| {
-                        if ws.panel_window.is_some() {
-                            ws.reload_data(true);
-                            cx.notify();
-                            schedule_preview_bubble_sync(cx.entity(), cx);
-                        }
-                    });
+                    })
+                    .detach();
                 }),
                 on_copy_text: Rc::new(move |text, _cx| {
                     let _ = svc_txt.copy_or_paste_text(&text, false, None);
@@ -329,12 +343,7 @@ impl SniparkAppController {
                     }
                 })),
                 on_start_screenshot: Some(Rc::new(move |cx| {
-                    ws_close_for_shot.update(cx, |ws, cx| {
-                        close_panel_and_preview(ws, false, cx);
-                    });
-                    cap_shot.update(cx, |c, cx| {
-                        c.start_screenshot(cx);
-                    });
+                    launch_screenshot_after_closing_panel(&ws_close_for_shot, &cap_shot, cx);
                 })),
             }
         };
@@ -495,12 +504,7 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 GlobalHotkeyAction::StartScreenshot => {
-                                    ws_poll.update(cx, |ws, cx| {
-                                        close_panel_and_preview(ws, false, cx);
-                                    });
-                                    cap_poll.update(cx, |c, cx| {
-                                        c.start_screenshot(cx);
-                                    });
+                                    launch_screenshot_after_closing_panel(&ws_poll, &cap_poll, cx);
                                 }
                                 GlobalHotkeyAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
@@ -523,12 +527,7 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 TrayAction::StartScreenshot => {
-                                    ws_poll.update(cx, |ws, cx| {
-                                        close_panel_and_preview(ws, false, cx);
-                                    });
-                                    cap_poll.update(cx, |c, cx| {
-                                        c.start_screenshot(cx);
-                                    });
+                                    launch_screenshot_after_closing_panel(&ws_poll, &cap_poll, cx);
                                 }
                                 TrayAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
@@ -664,6 +663,32 @@ impl SniparkAppController {
             }
         })
         .detach();
+    }
+}
+
+fn launch_screenshot_after_closing_panel(
+    workspace: &Entity<WorkspaceModel>,
+    capture: &Entity<CaptureCoordinator>,
+    cx: &mut App,
+) {
+    let was_open = workspace.update(cx, |ws, cx| {
+        let open = ws.panel_window.is_some() || ws.preview_window.is_some();
+        if open {
+            close_panel_and_preview(ws, false, cx);
+        }
+        open
+    });
+    if was_open {
+        let cap_weak = capture.downgrade();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(45))
+                .await;
+            let _ = cap_weak.update(cx, |c, cx| c.start_screenshot(cx));
+        })
+        .detach();
+    } else {
+        capture.update(cx, |c, cx| c.start_screenshot(cx));
     }
 }
 

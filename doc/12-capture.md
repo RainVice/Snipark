@@ -17,8 +17,12 @@ M4 只跑图片契约测试。以下任务到 M7 再实现。截图作为独立�
 
 性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。
 
-### 当前实现状态（D26，2026-12-24 · 待双平台真机验证）
+### 当前实现状态（D28，2026-12-24 · 待双平台真机复测）
 
 * 默认全局快捷键：`Ctrl+1` 截图（`StartScreenshot`）、`Ctrl+2` 贴剪贴板（`PinClipboard`，支持图片/文本/色值卡片），两端可在设置页「热键」改绑；托盘菜单提供截图、贴剪贴板、恢复穿透贴图点击与关闭全部贴图入口。
-* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08` 及垂直滚动长截图拼接（含固定顶/底栏剔除与预算限制），与 `clipboard/` 模块严格双向零依赖，仅由 `app_controller.rs` 装配。
-* **待验证项**：Windows（`windows_capture.rs` / `windows_ocr.rs`）与 macOS（`macos_capture.rs` / `macos_ocr.rs`）原生编译、权限弹窗、负坐标混 DPI 对齐、穿透恢复、滚动实拍及 OCR 准确率需通过双端 CI 与真机测试确认；导出期 CJK 自定义字体光栅化目前依赖叠加层预览，扁平导出内置 5×7 ASCII/数字回退（后续可接 `TextRasterizer` 原生字形绘制）。
+* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08`：
+  * **窗口与 UI 元素层级吸附**：Windows 过滤幽灵系统窗口并融合 `EnumChildWindows` + 65ms 限时 `IUIAutomation2`（macOS 支持已授权下的 `AXUIElement`），按物理/逻辑坐标遮挡感知吸附，悬停滚轮或 `Tab` 可在「最深元素 → 容器 → 整窗」间切换。
+  * **解耦式滚动长截图**：启动后立即关闭全屏不透明蒙层，改由可穿透且防截屏的外框（`ScrollFrameView`）与可拖拽防截屏控制浮条（`ScrollHudView`）配合后台 `ScrollStitcher` 拼接，完成后等比打开标注编辑器。
+  * **零重入稳定与交互**：全链路消除 OCR/翻译/保存/长截图的 GPUI 双重借用崩溃与主线程卡顿；蒙层打开即夺取前台与键盘焦点（无需先点鼠标即可 `Esc` 退出）；贴图在 Windows 通过 `WindowControlArea::Drag` + DirectComposition 原生透明实现流畅拖动与滚轮缩放。
+  * 与 `clipboard/`、`settings/` 严格三向零依赖，仅由 `app_controller.rs` 装配，且截图/贴图内译文直出不写剪贴板。
+* **待验证项**：Windows 与 macOS 真机实测确认长截图拼接、贴图拖动/穿透恢复、UIA/AX 元素吸附精度、翻译无闪退、热键后直按 `Esc` 退出与多屏混 DPI 对齐。

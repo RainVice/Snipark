@@ -234,6 +234,47 @@ impl ScrollStitcher {
         }
     }
 
+    /// Builds a lightweight downscaled preview directly from `body_rgba` without cloning the
+    /// full stitched RGBA buffer (prevents 20–100MB per-tick allocations during scrolling capture).
+    pub fn preview_thumbnail(&self, max_dim: u32) -> PixelBuffer {
+        let src_w = self.width;
+        let src_h = self.body_rows;
+        let longest = src_w.max(src_h);
+        if max_dim == 0 || src_w == 0 || src_h == 0 {
+            return PixelBuffer::solid(1, 1, 0, 0, 0, 255);
+        }
+        let (dst_w, dst_h) = if longest <= max_dim {
+            (src_w, src_h)
+        } else {
+            let ratio = max_dim as f32 / longest as f32;
+            (
+                ((src_w as f32 * ratio).round() as u32).max(1),
+                ((src_h as f32 * ratio).round() as u32).max(1),
+            )
+        };
+        let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        for dy in 0..dst_h {
+            let sy = ((dy as f32 + 0.5) * src_h as f32 / dst_h as f32)
+                .floor()
+                .min((src_h - 1) as f32) as usize;
+            let src_row = sy * src_w as usize;
+            let dst_row = dy as usize * dst_w as usize;
+            for dx in 0..dst_w {
+                let sx = ((dx as f32 + 0.5) * src_w as f32 / dst_w as f32)
+                    .floor()
+                    .min((src_w - 1) as f32) as usize;
+                let si = (src_row + sx) * 4;
+                let di = (dst_row + dx as usize) * 4;
+                out[di..di + 4].copy_from_slice(&self.body_rgba[si..si + 4]);
+            }
+        }
+        PixelBuffer {
+            width: dst_w,
+            height: dst_h,
+            rgba: out,
+        }
+    }
+
     pub fn current_image(&self) -> PixelBuffer {
         PixelBuffer {
             width: self.width,
@@ -459,5 +500,34 @@ mod tests {
             StitchStepOutcome::BudgetReached { total_height: 140 }
         );
         assert_eq!(stitcher.current_height(), 140);
+    }
+
+    #[test]
+    fn preview_thumbnail_downscales_directly_without_corrupting_stitched_buffer() {
+        let doc = make_long_doc(200, 500);
+        let f0 = slice_with_sticky_bars(&doc, 0, 160, 20, 16);
+        let f1 = slice_with_sticky_bars(&doc, 60, 160, 20, 16);
+        let f2 = slice_with_sticky_bars(&doc, 120, 160, 20, 16);
+
+        let mut stitcher = ScrollStitcher::new(f0, StitchConfig::default());
+        assert!(matches!(
+            stitcher.push_frame(&f1),
+            StitchStepOutcome::Appended { .. }
+        ));
+        assert!(matches!(
+            stitcher.push_frame(&f2),
+            StitchStepOutcome::Appended { .. }
+        ));
+
+        let thumb = stitcher.preview_thumbnail(120);
+        assert!(thumb.width <= 120 && thumb.height <= 120);
+        assert_eq!(thumb.height, 120);
+        assert!(thumb.width >= 70 && thumb.width <= 95);
+        // Top row of thumbnail must still reflect sticky blue header
+        assert_eq!(thumb.sample_rgba(10, 1), [24, 84, 180, 255]);
+
+        let final_img = stitcher.finalize();
+        assert_eq!(final_img.width, 200);
+        assert_eq!(final_img.height, 280);
     }
 }

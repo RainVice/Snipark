@@ -39,9 +39,10 @@ use snipark_application::PlatformClipboardBridge;
 use snipark_domain::ClipboardSnapshot;
 
 pub use capture_os::{
-    configure_capture_overlay_window, configure_pin_window, create_native_ocr_engine,
-    create_save_file_dialog_port, create_screen_capture_port, write_png_to_os_clipboard,
-    write_text_to_os_clipboard,
+    configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
+    configure_scroll_hud_window, create_native_ocr_engine, create_save_file_dialog_port,
+    create_screen_capture_port, position_capture_overlay_window_physical,
+    write_png_to_os_clipboard, write_text_to_os_clipboard,
 };
 pub use hotkey::NativeHotkeyController;
 pub use single_instance::SingleInstanceGuard;
@@ -700,6 +701,59 @@ pub fn classify_target_input_kind(
     TargetInputKind::RichOrUnknown
 }
 
+/// Pure classifier identifying ghost, invisible, shell-host, or click-through Windows top-level
+/// window classes that must be skipped during screenshot window & UI-element snapping (`G02`).
+///
+/// Specifically eliminates fullscreen invisible Windows 10/11 system windows such as
+/// `Windows.UI.Core.CoreWindow` (`TextInputHost.exe`), `Progman`, `WorkerW`, IME/DWM helpers,
+/// `WS_EX_TRANSPARENT` overlays, and untitled `WS_EX_TOOLWINDOW` helpers that otherwise sit at
+/// `z_order = 0` and shadow every real application window beneath them.
+pub fn is_ignored_windows_snap_class(class_name: &str, ex_style: u32, has_title: bool) -> bool {
+    const WS_EX_TRANSPARENT_BIT: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+
+    if (ex_style & WS_EX_TRANSPARENT_BIT) != 0 {
+        return true;
+    }
+
+    let cls = class_name.trim();
+    if matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Windows.UI.Core.CoreWindow"
+            | "EdgeUiInputTopWndClass"
+            | "EdgeUiInputWndClass"
+            | "DummyDWMListenerWindow"
+            | "ApplicationManager_ImmersiveShellWindow"
+            | "ForegroundStaging"
+            | "Shell_LightDismissOverlay"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "MultitaskingViewFrame"
+            | "Xaml_WindowedPopupClass"
+            | "NarratorHelperWindow"
+            | "IME"
+            | "MSCTFIME UI"
+            | "Default IME"
+            | "Ghost"
+            | "tooltips_class32"
+            | "SysShadow"
+    ) {
+        return true;
+    }
+
+    // Keep the Windows taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) and titled floating
+    // toolbars, while skipping invisible untitled helper tool windows (Electron/Chromium/tray apps).
+    if (ex_style & WS_EX_TOOLWINDOW_BIT) != 0
+        && !has_title
+        && !matches!(cls, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    {
+        return true;
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use snipark_application::TargetInputKind;
@@ -827,5 +881,71 @@ mod tests {
             ),
             TargetInputKind::RichOrUnknown
         );
+    }
+
+    #[test]
+    fn filters_windows_ghost_and_invisible_system_snap_classes() {
+        use super::is_ignored_windows_snap_class;
+
+        assert!(is_ignored_windows_snap_class("Progman", 0, false));
+        assert!(is_ignored_windows_snap_class("WorkerW", 0, false));
+        assert!(is_ignored_windows_snap_class(
+            "Windows.UI.Core.CoreWindow",
+            0,
+            true
+        ));
+        assert!(is_ignored_windows_snap_class(
+            "EdgeUiInputTopWndClass",
+            0,
+            false
+        ));
+        assert!(is_ignored_windows_snap_class(
+            "DummyDWMListenerWindow",
+            0,
+            false
+        ));
+        assert!(is_ignored_windows_snap_class(
+            "ApplicationManager_ImmersiveShellWindow",
+            0,
+            false
+        ));
+        assert!(is_ignored_windows_snap_class("ForegroundStaging", 0, false));
+        assert!(is_ignored_windows_snap_class("IME", 0, false));
+        assert!(is_ignored_windows_snap_class("MSCTFIME UI", 0, false));
+        // WS_EX_TRANSPARENT (0x20) click-through overlay must be ignored
+        assert!(is_ignored_windows_snap_class(
+            "Chrome_WidgetWin_1",
+            0x0000_0020,
+            true
+        ));
+        // Untitled WS_EX_TOOLWINDOW (0x80) helper window must be ignored
+        assert!(is_ignored_windows_snap_class(
+            "SomeElectronHelper",
+            0x0000_0080,
+            false
+        ));
+
+        // Real desktop apps and taskbar must be preserved
+        assert!(!is_ignored_windows_snap_class(
+            "Chrome_WidgetWin_1",
+            0,
+            true
+        ));
+        assert!(!is_ignored_windows_snap_class("CabinetWClass", 0, true));
+        assert!(!is_ignored_windows_snap_class(
+            "ApplicationFrameWindow",
+            0,
+            true
+        ));
+        assert!(!is_ignored_windows_snap_class(
+            "Shell_TrayWnd",
+            0x0000_0080,
+            false
+        ));
+        assert!(!is_ignored_windows_snap_class(
+            "FloatingToolbar",
+            0x0000_0080,
+            true
+        ));
     }
 }

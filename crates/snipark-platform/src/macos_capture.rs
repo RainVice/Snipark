@@ -1,10 +1,13 @@
-use std::ffi::c_void;
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_void};
+use std::os::raw::c_char;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSavePanel,
-    NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGEvent, CGEventTapLocation, CGImage, CGPreflightScreenCaptureAccess,
@@ -19,14 +22,14 @@ use snipark_capture::{
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FfiCgPoint {
     x: f64,
     y: f64,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FfiCgSize {
     width: f64,
     height: f64,
@@ -45,7 +48,26 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
     fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: *const c_void,
+        attribute: *const c_void,
+        value: *mut *const c_void,
+    ) -> i32;
+    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -61,7 +83,13 @@ unsafe extern "C" {
     fn CGImageGetDataProvider(image: *const CGImage) -> *const c_void;
     fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    fn CGWarpMouseCursorPosition(new_cursor_position: FfiCgPoint) -> i32;
 }
+
+const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 struct CfOwned(*const c_void);
 
@@ -72,6 +100,14 @@ impl Drop for CfOwned {
             unsafe { CFRelease(self.0) };
         }
     }
+}
+
+fn cf_str(cstr: &CStr) -> Option<CfOwned> {
+    // SAFETY: `cstr` is a valid NUL-terminated UTF-8 static literal.
+    let ptr = unsafe {
+        CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+    };
+    (!ptr.is_null()).then_some(CfOwned(ptr))
 }
 
 pub struct PlatformScreenCapture;
@@ -126,7 +162,12 @@ impl ScreenCapturePort for PlatformScreenCapture {
                 frame.size.width as f32,
                 frame.size.height as f32,
             );
-            let scale = screen.backingScaleFactor() as f32;
+            let raw_scale = screen.backingScaleFactor() as f32;
+            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                raw_scale
+            } else {
+                1.0
+            };
             let desc = screen.deviceDescription();
             let key = NSString::from_str("NSScreenNumber");
             // SAFETY: Reads the CGDirectDisplayID NSNumber associated with this NSScreen.
@@ -149,14 +190,17 @@ impl ScreenCapturePort for PlatformScreenCapture {
             }
             let _img_guard = CfOwned(raw_img.cast());
             let image = cg_image_to_pixel_buffer(raw_img)?;
+            let physical_bounds = PixelRect::new(
+                (logical_bounds.origin.x * scale).round() as i32,
+                (logical_bounds.origin.y * scale).round() as i32,
+                image.width,
+                image.height,
+            );
             snapshots.push(DisplaySnapshot {
                 id: format!("cgdisplay:{display_id}"),
                 logical_bounds,
-                scale_factor: if scale.is_finite() && scale > 0.0 {
-                    scale
-                } else {
-                    1.0
-                },
+                physical_bounds,
+                scale_factor: scale,
                 is_primary: idx == 0,
                 image,
             });
@@ -205,6 +249,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
         let _list_guard = CfOwned(list);
 
         let mut windows = Vec::new();
+        let mut ax_seeds: Vec<(i32, u64, i32, Rect)> = Vec::new();
         // SAFETY: Iterates NSDictionary entries returned by `CGWindowListCopyWindowInfo`.
         unsafe {
             let count = CFArrayGetCount(list);
@@ -215,11 +260,15 @@ impl ScreenCapturePort for PlatformScreenCapture {
                     continue;
                 }
                 let pid = ns_dict_i64(raw_dict, "kCGWindowOwnerPID").unwrap_or(-1);
-                if pid as u32 == exclude_pid {
+                if pid <= 0 || pid as u32 == exclude_pid {
                     continue;
                 }
                 let layer = ns_dict_i64(raw_dict, "kCGWindowLayer").unwrap_or(0);
                 if layer != 0 {
+                    continue;
+                }
+                let alpha = ns_dict_f64(raw_dict, "kCGWindowAlpha").unwrap_or(1.0);
+                if alpha <= 0.01 {
                     continue;
                 }
                 let wid = ns_dict_i64(raw_dict, "kCGWindowNumber").unwrap_or(0) as u64;
@@ -229,22 +278,43 @@ impl ScreenCapturePort for PlatformScreenCapture {
                 {
                     windows.push(WindowSnapRect {
                         window_id: wid,
+                        parent_window_id: None,
+                        depth: 0,
                         logical_bounds: bounds_rect,
+                        physical_bounds: None,
                         z_order,
                         title: None,
                     });
+                    if ax_seeds.len() < 4 && !ax_seeds.iter().any(|s| s.0 == pid as i32) {
+                        ax_seeds.push((pid as i32, wid, z_order, bounds_rect));
+                    }
                     z_order += 1;
                 }
             }
         }
+
+        // Optional bounded Accessibility pass when user already granted Accessibility trust
+        // (zero extra prompt; adds PixPin-style UI element snapping on macOS).
+        if !ax_seeds.is_empty() && unsafe { AXIsProcessTrusted() } {
+            windows.extend(collect_ax_snap_elements(&ax_seeds));
+        }
+
         windows
     }
 
     fn send_scroll_wheel_at(
         &self,
-        _logical_pt: Point,
+        _phys_pt: (i32, i32),
+        logical_pt: Point,
         delta_lines: i32,
     ) -> Result<(), CaptureError> {
+        // SAFETY: Warps cursor to target capture center so scroll wheel reaches the target view.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(FfiCgPoint {
+                x: logical_pt.x as f64,
+                y: logical_pt.y as f64,
+            });
+        }
         let Some(evt) =
             CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, delta_lines, 0, 0)
         else {
@@ -329,6 +399,8 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
     }
 }
 
+pub fn position_capture_overlay_window_physical(_raw: RawWindowHandle, _phys_rect: PixelRect) {}
+
 pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: bool) {
     let RawWindowHandle::AppKit(handle) = raw else {
         return;
@@ -347,6 +419,219 @@ pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: b
             win.setIgnoresMouseEvents(click_through);
             win.orderFrontRegardless();
         }
+    }
+}
+
+pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    // SAFETY: Keeps floating Scroll HUD on top and excluded from CoreGraphics capture.
+    unsafe {
+        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
+        if let Some(win) = view.window() {
+            let win: &NSWindow = &win;
+            win.setLevel(1000);
+            win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            win.setSharingType(NSWindowSharingType::None);
+            win.orderFrontRegardless();
+        }
+    }
+}
+
+pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    // SAFETY: Makes scroll capture border click-through and excluded from screen capture.
+    unsafe {
+        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
+        if let Some(win) = view.window() {
+            let win: &NSWindow = &win;
+            win.setLevel(999);
+            win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
+            );
+            win.setSharingType(NSWindowSharingType::None);
+            win.setIgnoresMouseEvents(true);
+            win.orderFrontRegardless();
+        }
+    }
+}
+
+fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRect> {
+    let mut out = Vec::new();
+    let Some(attr_windows) = cf_str(c"AXWindows") else {
+        return out;
+    };
+    let Some(attr_children) = cf_str(c"AXChildren") else {
+        return out;
+    };
+    let Some(attr_pos) = cf_str(c"AXPosition") else {
+        return out;
+    };
+    let Some(attr_size) = cf_str(c"AXSize") else {
+        return out;
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(55);
+    const MAX_TOTAL: usize = 160;
+    const MAX_DEPTH: u16 = 3;
+    let mut next_id = 0x8000_0000_0000_0000u64;
+
+    for &(pid, parent_wid, parent_z, parent_rect) in seeds {
+        if Instant::now() >= deadline || out.len() >= MAX_TOTAL {
+            break;
+        }
+        // SAFETY: Caller owns the returned AXUIElementRef and frees it via `CfOwned`.
+        let app_ptr = unsafe { AXUIElementCreateApplication(pid) };
+        if app_ptr.is_null() {
+            continue;
+        }
+        let app_ax = CfOwned(app_ptr);
+        // SAFETY: Sets tight 25ms IPC timeout on live AXUIElementRef.
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(app_ax.0, 0.025);
+        }
+
+        let mut wins_ptr: *const c_void = std::ptr::null();
+        // SAFETY: Reads `AXWindows` array owned by caller via `CfOwned`.
+        if unsafe { AXUIElementCopyAttributeValue(app_ax.0, attr_windows.0, &mut wins_ptr) }
+            != K_AX_ERROR_SUCCESS
+            || wins_ptr.is_null()
+        {
+            continue;
+        }
+        let wins_arr = CfOwned(wins_ptr);
+
+        let mut queue: VecDeque<(CfOwned, u16)> = VecDeque::new();
+        // SAFETY: Iterates `AXWindows` CFArray and retains first matching window.
+        let win_count = unsafe { CFArrayGetCount(wins_arr.0) }.min(4);
+        for i in 0..win_count {
+            let w_ptr = unsafe { CFArrayGetValueAtIndex(wins_arr.0, i) };
+            if w_ptr.is_null() {
+                continue;
+            }
+            if let Some(wr) = ax_element_rect(w_ptr, attr_pos.0, attr_size.0)
+                && (wr.origin.x - parent_rect.origin.x).abs() <= 24.0
+                && (wr.origin.y - parent_rect.origin.y).abs() <= 24.0
+            {
+                let retained = unsafe { CFRetain(w_ptr) };
+                if !retained.is_null() {
+                    queue.push_back((CfOwned(retained), 0));
+                    break;
+                }
+            }
+        }
+
+        while let Some((elem, depth)) = queue.pop_front() {
+            if Instant::now() >= deadline || out.len() >= MAX_TOTAL || depth >= MAX_DEPTH {
+                continue;
+            }
+            let mut kids_ptr: *const c_void = std::ptr::null();
+            // SAFETY: Reads `AXChildren` CFArray owned via `CfOwned`.
+            if unsafe { AXUIElementCopyAttributeValue(elem.0, attr_children.0, &mut kids_ptr) }
+                != K_AX_ERROR_SUCCESS
+                || kids_ptr.is_null()
+            {
+                continue;
+            }
+            let kids_arr = CfOwned(kids_ptr);
+            let kcount = unsafe { CFArrayGetCount(kids_arr.0) }.min(28);
+            for i in 0..kcount {
+                if Instant::now() >= deadline || out.len() >= MAX_TOTAL {
+                    break;
+                }
+                let kid = unsafe { CFArrayGetValueAtIndex(kids_arr.0, i) };
+                if kid.is_null() {
+                    continue;
+                }
+                if let Some(kr) = ax_element_rect(kid, attr_pos.0, attr_size.0) {
+                    let x0 = kr.left().max(parent_rect.left());
+                    let y0 = kr.top().max(parent_rect.top());
+                    let x1 = kr.right().min(parent_rect.right());
+                    let y1 = kr.bottom().min(parent_rect.bottom());
+                    let w = x1 - x0;
+                    let h = y1 - y0;
+                    let same_as_parent = (x0 - parent_rect.left()).abs() <= 3.0
+                        && (y0 - parent_rect.top()).abs() <= 3.0
+                        && (x1 - parent_rect.right()).abs() <= 3.0
+                        && (y1 - parent_rect.bottom()).abs() <= 3.0;
+                    if w >= 14.0 && h >= 14.0 && !same_as_parent {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1);
+                        out.push(WindowSnapRect {
+                            window_id: id,
+                            parent_window_id: Some(parent_wid),
+                            depth: depth + 1,
+                            logical_bounds: Rect::new(x0, y0, w, h),
+                            physical_bounds: None,
+                            z_order: parent_z,
+                            title: None,
+                        });
+                        if depth + 1 < MAX_DEPTH && queue.len() < 80 {
+                            let retained = unsafe { CFRetain(kid) };
+                            if !retained.is_null() {
+                                queue.push_back((CfOwned(retained), depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ax_element_rect(
+    elem: *const c_void,
+    attr_pos: *const c_void,
+    attr_size: *const c_void,
+) -> Option<Rect> {
+    let mut pos_ptr: *const c_void = std::ptr::null();
+    let mut size_ptr: *const c_void = std::ptr::null();
+    // SAFETY: Queries `AXPosition` and `AXSize` AXValueRefs and unpacks CGPoint/CGSize.
+    unsafe {
+        if AXUIElementCopyAttributeValue(elem, attr_pos, &mut pos_ptr) != K_AX_ERROR_SUCCESS
+            || pos_ptr.is_null()
+        {
+            return None;
+        }
+        let pos_ref = CfOwned(pos_ptr);
+        if AXUIElementCopyAttributeValue(elem, attr_size, &mut size_ptr) != K_AX_ERROR_SUCCESS
+            || size_ptr.is_null()
+        {
+            return None;
+        }
+        let size_ref = CfOwned(size_ptr);
+
+        let mut pt = FfiCgPoint::default();
+        let mut sz = FfiCgSize::default();
+        if !AXValueGetValue(
+            pos_ref.0,
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut _).cast(),
+        ) || !AXValueGetValue(
+            size_ref.0,
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut _).cast(),
+        ) {
+            return None;
+        }
+        if !pt.x.is_finite() || !pt.y.is_finite() || !sz.width.is_finite() || !sz.height.is_finite()
+        {
+            return None;
+        }
+        Some(Rect::new(
+            pt.x as f32,
+            pt.y as f32,
+            sz.width as f32,
+            sz.height as f32,
+        ))
     }
 }
 
