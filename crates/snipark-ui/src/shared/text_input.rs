@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -12,8 +13,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::shared::theme::{RADIUS_ROW, ThemeTokens};
 
 type ChangeCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
-type SubmitCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
-type EscapeCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+type SubmitCallback = Rc<dyn Fn(&str, &mut Window, &mut App) + 'static>;
+type EscapeCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
 
 /// Native GPUI single-line text input with full CJK IME composition (`EntityInputHandler`),
 /// caret editing, selection, password masking, and zero double-typing.
@@ -70,11 +79,11 @@ impl TextInput {
     }
 
     pub fn set_on_submit(&mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) {
-        self.on_submit = Some(Box::new(cb));
+        self.on_submit = Some(Rc::new(cb));
     }
 
     pub fn set_on_escape(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
-        self.on_escape = Some(Box::new(cb));
+        self.on_escape = Some(Rc::new(cb));
     }
 
     pub fn set_placeholder(
@@ -240,8 +249,10 @@ impl TextInput {
 
         match ks.key.as_str() {
             "escape" => {
-                if let Some(cb) = &self.on_escape {
-                    cb(window, cx);
+                if let Some(cb) = self.on_escape.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
                     cx.stop_propagation();
                 }
             }
@@ -306,7 +317,9 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "c" if primary && !self.selected_range.is_empty() && !self.masked => {
-                let slice = self.content[self.selected_range.clone()].to_string();
+                let s = clamp_char_boundary(&self.content, self.selected_range.start);
+                let e = clamp_char_boundary(&self.content, self.selected_range.end).max(s);
+                let slice = self.content[s..e].to_string();
                 cx.write_to_clipboard(ClipboardItem::new_string(slice));
                 cx.stop_propagation();
             }
@@ -318,9 +331,11 @@ impl TextInput {
                 cx.stop_propagation();
             }
             "enter" if !ks.modifiers.shift && !primary => {
-                if let Some(cb) = &self.on_submit {
+                if let Some(cb) = self.on_submit.clone() {
                     let val = self.content.to_string();
-                    cb(&val, window, cx);
+                    window.defer(cx, move |window, cx| {
+                        cb(&val, window, cx);
+                    });
                     cx.stop_propagation();
                 }
             }
@@ -444,8 +459,8 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
@@ -476,8 +491,8 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end).max(start);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);

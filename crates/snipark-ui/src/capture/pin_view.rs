@@ -1,7 +1,7 @@
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, ScrollDelta, ScrollEvent, Window,
-    WindowControlArea, canvas, div, img, prelude::*, px, rgb, rgba,
+    App, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Window, WindowControlArea, canvas, div, img, prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
@@ -14,7 +14,9 @@ use snipark_platform::configure_pin_window;
 use std::sync::Arc;
 
 use crate::capture::controller::CaptureCoordinator;
-use crate::capture::overlay_view::{AnnotationViewport, paint_annotation_items};
+use crate::capture::overlay_view::{
+    AnnotationViewport, mosaic_block_size_for_stroke, paint_annotation_items,
+};
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image};
 use crate::shared::icons::{Icon, icon};
@@ -44,6 +46,7 @@ pub struct PinWindowView {
     double_click_closes: bool,
 
     image_tex: Option<Arc<RenderImage>>,
+    image_pixels: Option<Arc<PixelBuffer>>,
     focus_handle: FocusHandle,
     show_menu: bool,
 
@@ -90,9 +93,10 @@ impl PinWindowView {
                 let _ =
                     self_weak_submit.update(cx, |v, cx| v.commit_text_annotation(text, win, cx));
             });
-            ti.set_on_escape(move |_win, cx| {
+            ti.set_on_escape(move |win, cx| {
                 let _ = self_weak_esc.update(cx, |v, cx| {
                     v.pending_text_pos = None;
+                    v.focus_handle.focus(win, cx);
                     cx.notify();
                 });
             });
@@ -105,6 +109,7 @@ impl PinWindowView {
             theme_mode,
             double_click_closes,
             image_tex,
+            image_pixels: None,
             focus_handle: cx.focus_handle(),
             show_menu: false,
             annot_mode: false,
@@ -118,6 +123,19 @@ impl PinWindowView {
             ocr_loading: false,
             show_ocr_panel: false,
             translation_state: InlineTranslationState::Idle,
+        }
+    }
+
+    fn ensure_image_pixels(&mut self) -> Option<Arc<PixelBuffer>> {
+        if let Some(cached) = &self.image_pixels {
+            return Some(cached.clone());
+        }
+        if let PinContent::Image(buf) = &self.item.content {
+            let arc = Arc::new(buf.clone());
+            self.image_pixels = Some(arc.clone());
+            Some(arc)
+        } else {
+            None
         }
     }
 
@@ -143,6 +161,7 @@ impl PinWindowView {
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         drop_render_image(&mut self.image_tex, Some(window), cx);
+        self.image_pixels = None;
     }
 
     fn export_image(&self) -> Option<PixelBuffer> {
@@ -188,7 +207,11 @@ impl PinWindowView {
                 },
             );
         }
-        self.text_input.update(cx, |ti, cx| ti.clear(window, cx));
+        let ti = self.text_input.clone();
+        window.defer(cx, move |window, cx| {
+            ti.update(cx, |ti, cx| ti.clear(window, cx));
+        });
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -248,6 +271,13 @@ impl PinWindowView {
 
         if self.annot_mode && matches!(self.item.content, PinContent::Image(_)) {
             cx.stop_propagation();
+            if self.pending_text_pos.is_some() {
+                let existing = self.text_input.read(cx).text().to_string();
+                self.commit_text_annotation(existing, window, cx);
+                if self.active_tool == AnnotationTool::Text {
+                    return;
+                }
+            }
             let (sx, sy) = self.scale_xy();
             let px_x = ev.position.x.as_f32() * sx;
             let px_y = ev.position.y.as_f32() * sy;
@@ -377,7 +407,7 @@ impl PinWindowView {
                 y0: start.1,
                 x1: cur.0,
                 y1: cur.1,
-                block_size: (12.0 * sx).round().max(6.0) as u32,
+                block_size: mosaic_block_size_for_stroke(self.active_stroke, sx),
             },
             AnnotationTool::SolidRedact => AnnotationKind::SolidRedact {
                 x0: start.0,
@@ -527,6 +557,7 @@ impl PinWindowView {
 impl Drop for PinWindowView {
     fn drop(&mut self) {
         self.image_tex = None;
+        self.image_pixels = None;
     }
 }
 
@@ -543,6 +574,19 @@ impl Render for PinWindowView {
         let inv_sx = 1.0 / sx.max(0.01);
         let inv_sy = 1.0 / sy.max(0.01);
         let is_image = matches!(self.item.content, PinContent::Image(_));
+        let is_drawing = !matches!(self.drag, PinDrag::None);
+        let needs_mosaic_pixels = self
+            .item
+            .annotations
+            .items
+            .iter()
+            .chain(self.draft_item.as_ref())
+            .any(|it| matches!(it.kind, AnnotationKind::Mosaic { .. }));
+        let pin_pixels = if is_image && needs_mosaic_pixels {
+            self.ensure_image_pixels()
+        } else {
+            None
+        };
         let can_drag = !self.annot_mode
             && !self.show_menu
             && !self.show_ocr_panel
@@ -587,6 +631,7 @@ impl Render for PinWindowView {
                 let ann_items = self.item.annotations.items.clone();
                 let draft_clone = self.draft_item.clone();
                 let sel_id = self.item.annotations.selected_id;
+                let view_weak_drag = cx.entity().downgrade();
                 root = root.child(
                     canvas(
                         |_, _, _| (),
@@ -602,7 +647,45 @@ impl Render for PinWindowView {
                                     scale_x: inv_sx,
                                     scale_y: inv_sy,
                                 },
+                                pin_pixels.as_deref(),
                             );
+                            let weak_move = view_weak_drag.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let handled = weak_move
+                                        .update(cx, |v, cx| {
+                                            if !matches!(v.drag, PinDrag::None) {
+                                                v.handle_mouse_move(ev, window, cx);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if handled {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            });
+                            let weak_up = view_weak_drag.clone();
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left
+                                {
+                                    let handled = weak_up
+                                        .update(cx, |v, cx| {
+                                            if !matches!(v.drag, PinDrag::None) {
+                                                v.handle_mouse_up(ev, window, cx);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if handled {
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            });
                         },
                     )
                     .absolute()
@@ -655,14 +738,19 @@ impl Render for PinWindowView {
             PinContent::Text(txt) => {
                 root = root.child(
                     div()
-                        .id("pin-text-scroll")
+                        .id(("pin-text-scroll", self.item.id.0 as usize))
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .min_h_0()
                         .size_full()
                         .bg(theme.solid_card_bg)
                         .p(px(14.0))
                         .overflow_y_scroll()
                         .text_size(px(13.5))
+                        .line_height(px(20.0))
                         .text_color(theme.text_primary)
-                        .child(txt.clone()),
+                        .child(div().w_full().child(txt.clone())),
                 );
             }
             PinContent::Color { hex, r, g, b } => {
@@ -730,18 +818,20 @@ impl Render for PinWindowView {
                     .absolute()
                     .left(px(tx * inv_sx))
                     .top(px(ty * inv_sy))
-                    .w(px(190.0))
+                    .w(px(210.0))
                     .p(px(3.0))
                     .rounded(px(5.0))
                     .bg(theme.solid_card_bg)
                     .border_1()
                     .border_color(theme.accent)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.text_input.clone()),
             );
         }
 
-        // Compact floating mini toolbar while annotating a pinned image
-        if self.annot_mode && is_image {
+        // Compact floating mini toolbar while annotating a pinned image (hidden during active stroke)
+        if self.annot_mode && is_image && !is_drawing {
             let mut bar = div()
                 .absolute()
                 .left(px(6.0))

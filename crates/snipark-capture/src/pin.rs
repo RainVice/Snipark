@@ -101,6 +101,44 @@ pub fn parse_color_pin_text(raw: &str) -> Option<(String, u8, u8, u8)> {
     None
 }
 
+pub const MAX_PIN_TEXT_CHARS: usize = 16_000;
+
+/// Normalizes clipboard text for safe PinWindow rendering (`\r\n`/`\r` -> `\n`, removes NUL and
+/// non-printable control characters, and caps extreme multi-megabyte pastes so text shaping never stalls).
+pub fn sanitize_pin_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_PIN_TEXT_CHARS * 2));
+    let mut chars = raw.chars().peekable();
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    while let Some(ch) = chars.next() {
+        let mapped = if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            Some('\n')
+        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+            Some(ch)
+        } else {
+            None
+        };
+
+        if let Some(c) = mapped {
+            if count >= MAX_PIN_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +160,17 @@ mod tests {
         assert_eq!(parse_color_pin_text("not a color"), None);
         assert_eq!(clamp_pin_scale(99.0), MAX_PIN_SCALE);
         assert_eq!(clamp_pin_opacity(0.01), MIN_PIN_OPACITY);
+    }
+
+    #[test]
+    fn sanitizes_pin_text_crlf_control_chars_and_extreme_length() {
+        assert_eq!(
+            sanitize_pin_text("line1\r\nline2\r\x00\x07\tline3"),
+            "line1\nline2\n\tline3"
+        );
+        let huge = "中".repeat(MAX_PIN_TEXT_CHARS + 500);
+        let clean = sanitize_pin_text(&huge);
+        assert_eq!(clean.chars().count(), MAX_PIN_TEXT_CHARS + 1);
+        assert!(clean.ends_with('…'));
     }
 }

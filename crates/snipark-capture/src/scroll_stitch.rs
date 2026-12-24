@@ -234,29 +234,38 @@ impl ScrollStitcher {
         }
     }
 
-    /// Builds a lightweight downscaled preview directly from `body_rgba` without cloning the
-    /// full stitched RGBA buffer (prevents 20–100MB per-tick allocations during scrolling capture).
-    pub fn preview_thumbnail(&self, max_dim: u32) -> PixelBuffer {
+    /// Builds a fixed-width live preview strip directly from `body_rgba` without cloning the full
+    /// stitched buffer. While scaled height fits within `max_height`, renders the entire stitched
+    /// image at exact 1:1 proportion so the floating preview window grows taller naturally; once
+    /// stitched length exceeds `max_height`, crops the latest bottom tail at full readable width
+    /// instead of squishing the image horizontally.
+    pub fn preview_strip_tail(&self, target_width: u32, max_height: u32) -> PixelBuffer {
         let src_w = self.width;
         let src_h = self.body_rows;
-        let longest = src_w.max(src_h);
-        if max_dim == 0 || src_w == 0 || src_h == 0 {
+        if target_width == 0 || max_height == 0 || src_w == 0 || src_h == 0 {
             return PixelBuffer::solid(1, 1, 0, 0, 0, 255);
         }
-        let (dst_w, dst_h) = if longest <= max_dim {
-            (src_w, src_h)
+        let dst_w = target_width;
+        let full_scaled_h = ((src_h as f32 * dst_w as f32) / src_w as f32)
+            .round()
+            .max(1.0) as u32;
+        let dst_h = full_scaled_h.min(max_height);
+        let (src_y_start, src_h_span) = if full_scaled_h <= max_height {
+            (0u32, src_h)
         } else {
-            let ratio = max_dim as f32 / longest as f32;
-            (
-                ((src_w as f32 * ratio).round() as u32).max(1),
-                ((src_h as f32 * ratio).round() as u32).max(1),
-            )
+            let covered = ((dst_h as f32 * src_w as f32) / dst_w as f32)
+                .round()
+                .clamp(1.0, src_h as f32) as u32;
+            let start = src_h.saturating_sub(covered);
+            (start, src_h.saturating_sub(start).max(1))
         };
+
         let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
         for dy in 0..dst_h {
-            let sy = ((dy as f32 + 0.5) * src_h as f32 / dst_h as f32)
+            let rel_y = ((dy as f32 + 0.5) * src_h_span as f32 / dst_h as f32)
                 .floor()
-                .min((src_h - 1) as f32) as usize;
+                .min((src_h_span - 1) as f32) as u32;
+            let sy = (src_y_start + rel_y).min(src_h - 1) as usize;
             let src_row = sy * src_w as usize;
             let dst_row = dy as usize * dst_w as usize;
             for dx in 0..dst_w {
@@ -290,6 +299,31 @@ impl ScrollStitcher {
             rgba: self.body_rgba,
         }
     }
+}
+
+pub const SCROLL_PREVIEW_CHROME_PX: f32 = 6.0;
+
+/// Computes the logical `(width, height)` of the live scrolling preview strip window so it
+/// keeps a fixed readable preview width and grows smoothly taller as frames stitch, clamping
+/// cleanly only once reaching `max_window_height` (never squishing width).
+pub fn compute_scroll_preview_window_size(
+    image_width: u32,
+    total_image_height: u32,
+    logical_capture_width: f32,
+    max_window_height: f32,
+) -> (f32, f32) {
+    let inner_w = (logical_capture_width * 0.42).clamp(160.0, 260.0);
+    let aspect_h = if image_width == 0 {
+        inner_w
+    } else {
+        inner_w * (total_image_height.max(1) as f32 / image_width as f32)
+    };
+    let max_h = max_window_height.max(120.0);
+    let win_w = (inner_w + SCROLL_PREVIEW_CHROME_PX).round();
+    let win_h = (aspect_h + SCROLL_PREVIEW_CHROME_PX)
+        .clamp(64.0, max_h)
+        .round();
+    (win_w, win_h)
 }
 
 fn row_mean_abs_diff(a: &PixelBuffer, b: &PixelBuffer, y_a: u32, y_b: u32, step_x: usize) -> f32 {
@@ -503,31 +537,63 @@ mod tests {
     }
 
     #[test]
-    fn preview_thumbnail_downscales_directly_without_corrupting_stitched_buffer() {
-        let doc = make_long_doc(200, 500);
+    fn scroll_preview_strip_grows_without_squishing_and_tails_when_taller_than_screen() {
+        let doc = make_long_doc(200, 900);
         let f0 = slice_with_sticky_bars(&doc, 0, 160, 20, 16);
-        let f1 = slice_with_sticky_bars(&doc, 60, 160, 20, 16);
-        let f2 = slice_with_sticky_bars(&doc, 120, 160, 20, 16);
+        let f1 = slice_with_sticky_bars(&doc, 80, 160, 20, 16);
+        let f2 = slice_with_sticky_bars(&doc, 160, 160, 20, 16);
+        let f3 = slice_with_sticky_bars(&doc, 240, 160, 20, 16);
 
         let mut stitcher = ScrollStitcher::new(f0, StitchConfig::default());
+        let (w0, h0) =
+            compute_scroll_preview_window_size(200, stitcher.current_height(), 400.0, 720.0);
         assert!(matches!(
             stitcher.push_frame(&f1),
             StitchStepOutcome::Appended { .. }
         ));
+        let (w1, h1) =
+            compute_scroll_preview_window_size(200, stitcher.current_height(), 400.0, 720.0);
         assert!(matches!(
             stitcher.push_frame(&f2),
             StitchStepOutcome::Appended { .. }
         ));
+        let (w2, h2) =
+            compute_scroll_preview_window_size(200, stitcher.current_height(), 400.0, 720.0);
+        assert!(matches!(
+            stitcher.push_frame(&f3),
+            StitchStepOutcome::Appended { .. }
+        ));
+        let (w3, h3) =
+            compute_scroll_preview_window_size(200, stitcher.current_height(), 400.0, 720.0);
 
-        let thumb = stitcher.preview_thumbnail(120);
-        assert!(thumb.width <= 120 && thumb.height <= 120);
-        assert_eq!(thumb.height, 120);
-        assert!(thumb.width >= 70 && thumb.width <= 95);
-        // Top row of thumbnail must still reflect sticky blue header
-        assert_eq!(thumb.sample_rgba(10, 1), [24, 84, 180, 255]);
+        // Width stays fixed and readable while height grows smoothly with stitched length!
+        assert_eq!(w0, w1);
+        assert_eq!(w1, w2);
+        assert_eq!(w2, w3);
+        assert!(h1 > h0 && h2 > h1 && h3 > h2);
+        // Very tall capture clamps height to screen budget without shrinking width
+        let (w_huge, h_huge) = compute_scroll_preview_window_size(200, 4000, 400.0, 720.0);
+        assert_eq!(w_huge, w0);
+        assert_eq!(h_huge, 720.0);
+
+        // Full proportional strip when under max_height preserves width & sticky top header
+        let full_strip = stitcher.preview_strip_tail(160, 600);
+        assert_eq!(full_strip.width, 160);
+        assert_eq!(full_strip.height, 320); // 400 * 160 / 200
+        assert_eq!(full_strip.sample_rgba(10, 1), [24, 84, 180, 255]);
+        assert_eq!(
+            full_strip.sample_rgba(10, full_strip.height as i32 - 2),
+            [30, 35, 45, 255]
+        );
+
+        // Tail crop when scaled height exceeds max_height keeps full width and shows bottom tail
+        let tail_strip = stitcher.preview_strip_tail(160, 180);
+        assert_eq!(tail_strip.width, 160);
+        assert_eq!(tail_strip.height, 180);
+        assert_eq!(tail_strip.sample_rgba(10, 178), [30, 35, 45, 255]);
 
         let final_img = stitcher.finalize();
         assert_eq!(final_img.width, 200);
-        assert_eq!(final_img.height, 280);
+        assert_eq!(final_img.height, 400);
     }
 }

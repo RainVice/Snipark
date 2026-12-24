@@ -15,8 +15,9 @@ use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
     AnnotationDocument, AnnotationTool, DEFAULT_PALETTE, DisplaySnapshot, OcrEnginePort, OcrError,
     OcrResult, PermissionState, PinClipboardContent, PinContent, PinId, PinItemState, PixelBuffer,
-    PixelRect, RgbaColor, SaveFileDialogPort, ScreenCapturePort, ScrollStitcher, StitchConfig,
-    StitchStepOutcome, parse_color_pin_text,
+    PixelRect, RgbaColor, SCROLL_PREVIEW_CHROME_PX, SaveFileDialogPort, ScreenCapturePort,
+    ScrollStitcher, StitchConfig, StitchStepOutcome, compute_scroll_preview_window_size,
+    parse_color_pin_text, sanitize_pin_text,
 };
 use snipark_domain::{
     CaptureSettings, EntryId, GlassSettings, Point, Rect, ResolvedLocale, ThemeMode,
@@ -31,7 +32,7 @@ use snipark_platform::{
 
 use crate::capture::overlay_view::CaptureOverlayView;
 use crate::capture::pin_view::PinWindowView;
-use crate::capture::scroll_hud_view::{ScrollFrameView, ScrollHudView};
+use crate::capture::scroll_hud_view::{ScrollFrameView, ScrollPreviewView, ScrollToolbarView};
 use crate::shared::theme::ThemeTokens;
 use crate::shared::translation::{
     InlineTranslationState, SharedTranslator, format_translation_error,
@@ -75,9 +76,14 @@ struct PinWindowEntry {
     view: Entity<PinWindowView>,
 }
 
-struct ScrollHudEntry {
+struct ScrollPreviewEntry {
     handle: AnyWindowHandle,
-    view: Entity<ScrollHudView>,
+    view: Entity<ScrollPreviewView>,
+}
+
+struct ScrollToolbarEntry {
+    handle: AnyWindowHandle,
+    _view: Entity<ScrollToolbarView>,
 }
 
 /// Manages per-monitor fullscreen screenshot overlays, scrolling stitching loops,
@@ -108,7 +114,8 @@ pub struct CaptureCoordinator {
     scroll_stop_flag: Option<Arc<AtomicBool>>,
     scroll_cancel_flag: Option<Arc<AtomicBool>>,
     scroll_auto_flag: Option<Arc<AtomicBool>>,
-    scroll_hud: Option<ScrollHudEntry>,
+    scroll_preview: Option<ScrollPreviewEntry>,
+    scroll_toolbar: Option<ScrollToolbarEntry>,
     scroll_frame: Option<AnyWindowHandle>,
     scroll_epoch: u64,
 
@@ -145,7 +152,8 @@ impl CaptureCoordinator {
             scroll_stop_flag: None,
             scroll_cancel_flag: None,
             scroll_auto_flag: None,
-            scroll_hud: None,
+            scroll_preview: None,
+            scroll_toolbar: None,
             scroll_frame: None,
             scroll_epoch: 0,
             permission_window: None,
@@ -508,12 +516,20 @@ impl CaptureCoordinator {
 
     fn close_scroll_windows(&mut self, cx: &mut Context<Self>) {
         self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
-        if let Some(hud) = self.scroll_hud.take() {
-            let h = hud.handle;
-            let view = hud.view;
+        if let Some(prev) = self.scroll_preview.take() {
+            let h = prev.handle;
+            let view = prev.view;
             cx.defer(move |cx| {
                 let _ = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                });
+            });
+        }
+        if let Some(tb) = self.scroll_toolbar.take() {
+            let h = tb.handle;
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, window, _| {
                     window.remove_window();
                 });
             });
@@ -537,7 +553,10 @@ impl CaptureCoordinator {
                 if let Some((hex, r, g, b)) = parse_color_pin_text(&text) {
                     self.create_pin(PinContent::Color { hex, r, g, b }, None, None, cx);
                 } else {
-                    self.create_pin(PinContent::Text(text), None, None, cx);
+                    let clean = sanitize_pin_text(&text);
+                    if !clean.trim().is_empty() {
+                        self.create_pin(PinContent::Text(clean), None, None, cx);
+                    }
                 }
             }
             Ok(None) => {
@@ -1000,9 +1019,12 @@ impl CaptureCoordinator {
     /// Starts vertical scrolling screenshot capture inside `phys_rect` (`doc/12-capture.md`).
     ///
     /// Immediately closes all fullscreen opaque capture overlays so the real target application
-    /// underneath is visible and directly scrollable (both manually and via auto-scroll), shows a
-    /// click-through capture-excluded border frame + draggable floating HUD, and runs all frame
-    /// capture & `ScrollStitcher` processing strictly on background threads.
+    /// underneath is visible and directly scrollable (both manually and via auto-scroll), opens:
+    /// 1. Click-through capture-excluded cyan frame border (`ScrollFrameView`),
+    /// 2. Pure live preview strip (`ScrollPreviewView`) beside the frame that dynamically grows
+    ///    taller as frames stitch without squishing width or displaying verbose copy, and
+    /// 3. Separate horizontal screenshot-style floating toolbar (`ScrollToolbarView`) anchored
+    ///    directly below the capture frame.
     pub fn start_scroll_capture(
         &mut self,
         phys_rect: PixelRect,
@@ -1024,20 +1046,41 @@ impl CaptureCoordinator {
         self.scroll_auto_flag = Some(auto_flag.clone());
         let expected_scroll_epoch = self.scroll_epoch;
 
-        let hud_w = 248.0f32;
-        let hud_h = 310.0f32;
-        let hud_x = if logical_rect.right() + 14.0 + hud_w <= display_logical.right() {
-            logical_rect.right() + 14.0
-        } else if logical_rect.left() - 14.0 - hud_w >= display_logical.left() {
-            logical_rect.left() - 14.0 - hud_w
-        } else {
-            (display_logical.right() - hud_w - 16.0).max(display_logical.left() + 8.0)
-        };
-        let hud_y = logical_rect.top().clamp(
-            display_logical.top() + 12.0,
-            (display_logical.bottom() - hud_h - 16.0).max(display_logical.top() + 12.0),
+        let max_preview_win_h = (display_logical.size.height - 48.0).clamp(180.0, 960.0);
+        let (prev_w, init_prev_h) = compute_scroll_preview_window_size(
+            phys_rect.width,
+            phys_rect.height,
+            logical_rect.size.width,
+            max_preview_win_h,
         );
-        let hud_rect = Rect::new(hud_x, hud_y, hud_w, hud_h);
+        let prev_x = if logical_rect.right() + 14.0 + prev_w <= display_logical.right() {
+            logical_rect.right() + 14.0
+        } else if logical_rect.left() - 14.0 - prev_w >= display_logical.left() {
+            logical_rect.left() - 14.0 - prev_w
+        } else {
+            (display_logical.right() - prev_w - 16.0).max(display_logical.left() + 8.0)
+        };
+        let prev_y = logical_rect.top().clamp(
+            display_logical.top() + 12.0,
+            (display_logical.bottom() - init_prev_h - 16.0).max(display_logical.top() + 12.0),
+        );
+        let init_prev_rect = Rect::new(prev_x, prev_y, prev_w, init_prev_h);
+
+        // Screenshot-style horizontal toolbar anchored directly below the capture frame.
+        let tb_w = 276.0f32.min((display_logical.size.width - 16.0).max(220.0));
+        let tb_h = 38.0f32;
+        let tb_x = (logical_rect.left() + (logical_rect.size.width - tb_w) * 0.5).clamp(
+            display_logical.left() + 8.0,
+            (display_logical.right() - tb_w - 8.0).max(display_logical.left() + 8.0),
+        );
+        let tb_y = if logical_rect.bottom() + 10.0 + tb_h <= display_logical.bottom() - 8.0 {
+            logical_rect.bottom() + 10.0
+        } else if logical_rect.top() - 10.0 - tb_h >= display_logical.top() + 8.0 {
+            logical_rect.top() - 10.0 - tb_h
+        } else {
+            (display_logical.bottom() - tb_h - 12.0).max(display_logical.top() + 8.0)
+        };
+        let tb_rect = Rect::new(tb_x, tb_y, tb_w, tb_h);
 
         // Outset click-through frame by 3 logical px so its border sits outside `phys_rect`.
         let frame_rect = Rect::new(
@@ -1050,7 +1093,6 @@ impl CaptureCoordinator {
         let defer_show = cfg!(target_os = "windows");
         let coord = cx.entity();
         let locale = self.locale;
-        let theme_mode = self.theme_mode;
 
         // 1. Open transparent click-through capture-excluded frame border.
         let frame_bounds = Bounds {
@@ -1114,23 +1156,25 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 2. Open draggable capture-excluded Scroll HUD window.
-        let hud_bounds = Bounds {
+        // 2. Open pure dynamic-height capture-excluded preview strip beside the capture frame.
+        let prev_bounds = Bounds {
             origin: GpuiPoint {
-                x: px(hud_rect.origin.x),
-                y: px(hud_rect.origin.y),
+                x: px(init_prev_rect.origin.x),
+                y: px(init_prev_rect.origin.y),
             },
             size: GpuiSize {
-                width: px(hud_rect.size.width),
-                height: px(hud_rect.size.height),
+                width: px(init_prev_rect.size.width),
+                height: px(init_prev_rect.size.height),
             },
         };
-        let hud_slot: Arc<Mutex<Option<WeakEntity<ScrollHudView>>>> = Arc::new(Mutex::new(None));
-        let hud_slot_open = hud_slot.clone();
-        let coord_hud = coord.clone();
+        type PreviewSlot =
+            Arc<Mutex<Option<(AnyWindowHandle, WeakEntity<ScrollPreviewView>, Rect)>>>;
+        let preview_slot: PreviewSlot = Arc::new(Mutex::new(None));
+        let preview_slot_open = preview_slot.clone();
+        let coord_prev = coord.clone();
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(hud_bounds)),
+                window_bounds: Some(WindowBounds::Windowed(prev_bounds)),
                 titlebar: None,
                 focus: false,
                 show: !defer_show,
@@ -1145,19 +1189,17 @@ impl CaptureCoordinator {
                 if let Ok(raw) = HasWindowHandle::window_handle(window) {
                     let raw_handle = raw.as_raw();
                     configure_scroll_hud_window(raw_handle);
-                    position_floating_window(raw_handle, hud_rect, scale_factor);
+                    position_floating_window(raw_handle, init_prev_rect, scale_factor);
                     window.bounds_changed(cx);
                     if defer_show {
                         prepare_cloaked_floating_window(raw_handle);
                     }
                 }
-                let view = cx.new(|cx| {
-                    ScrollHudView::new(coord_hud.clone(), locale, theme_mode, phys_rect.height, cx)
-                });
+                let view = cx.new(|cx| ScrollPreviewView::new(coord_prev.clone(), cx));
                 let handle = gpui::Window::window_handle(window);
-                let still_active = coord_hud.update(cx, |c, _| {
+                let still_active = coord_prev.update(cx, |c, _| {
                     if c.scroll_epoch == expected_scroll_epoch {
-                        c.scroll_hud = Some(ScrollHudEntry {
+                        c.scroll_preview = Some(ScrollPreviewEntry {
                             handle,
                             view: view.clone(),
                         });
@@ -1167,11 +1209,11 @@ impl CaptureCoordinator {
                     }
                 });
                 if still_active {
-                    if let Ok(mut guard) = hud_slot_open.lock() {
-                        *guard = Some(view.downgrade());
+                    if let Ok(mut guard) = preview_slot_open.lock() {
+                        *guard = Some((handle, view.downgrade(), init_prev_rect));
                     }
                     if defer_show {
-                        let coord_rev = coord_hud.clone();
+                        let coord_rev = coord_prev.clone();
                         window.refresh();
                         window.on_next_frame(move |window, cx| {
                             if coord_rev.read(cx).scroll_epoch == expected_scroll_epoch
@@ -1190,7 +1232,81 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 3. Background capture & stitching loop (zero heavy work on the UI thread!).
+        // 3. Open separate screenshot-style horizontal floating toolbar directly below the frame.
+        let tb_bounds = Bounds {
+            origin: GpuiPoint {
+                x: px(tb_rect.origin.x),
+                y: px(tb_rect.origin.y),
+            },
+            size: GpuiSize {
+                width: px(tb_rect.size.width),
+                height: px(tb_rect.size.height),
+            },
+        };
+        let toolbar_slot: Arc<Mutex<Option<WeakEntity<ScrollToolbarView>>>> =
+            Arc::new(Mutex::new(None));
+        let toolbar_slot_open = toolbar_slot.clone();
+        let coord_tb = coord.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(tb_bounds)),
+                titlebar: None,
+                focus: false,
+                show: !defer_show,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                    let raw_handle = raw.as_raw();
+                    configure_scroll_hud_window(raw_handle);
+                    position_floating_window(raw_handle, tb_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    if defer_show {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
+                }
+                let view = cx.new(|cx| ScrollToolbarView::new(coord_tb.clone(), locale, cx));
+                let handle = gpui::Window::window_handle(window);
+                let still_active = coord_tb.update(cx, |c, _| {
+                    if c.scroll_epoch == expected_scroll_epoch {
+                        c.scroll_toolbar = Some(ScrollToolbarEntry {
+                            handle,
+                            _view: view.clone(),
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if still_active {
+                    if let Ok(mut guard) = toolbar_slot_open.lock() {
+                        *guard = Some(view.downgrade());
+                    }
+                    if defer_show {
+                        let coord_rev = coord_tb.clone();
+                        window.refresh();
+                        window.on_next_frame(move |window, cx| {
+                            if coord_rev.read(cx).scroll_epoch == expected_scroll_epoch
+                                && let Ok(raw) = HasWindowHandle::window_handle(window)
+                            {
+                                reveal_floating_window(raw.as_raw(), false);
+                            }
+                        });
+                    }
+                } else {
+                    window.remove_window();
+                }
+                view
+            },
+        )
+        .detach();
+
+        // 4. Background capture & stitching loop (zero heavy work on the UI thread!).
         let capture_port = self.capture_port.clone();
         let stop_worker = stop_flag;
         let cancel_worker = cancel_flag;
@@ -1203,6 +1319,12 @@ impl CaptureCoordinator {
             x: logical_rect.left() + logical_rect.size.width * 0.5,
             y: logical_rect.top() + logical_rect.size.height * 0.5,
         };
+        let render_scale = scale_factor.clamp(1.0, 2.0);
+        let strip_px_w =
+            ((prev_w - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round() as u32;
+        let strip_max_px_h = ((max_preview_win_h - SCROLL_PREVIEW_CHROME_PX).max(64.0)
+            * render_scale)
+            .round() as u32;
 
         cx.spawn(async move |this, cx| {
             // Wait for the closed opaque capture overlay HWNDs to leave the DWM compositor.
@@ -1220,7 +1342,7 @@ impl CaptureCoordinator {
                 .spawn(async move {
                     let initial = cap_init.capture_screen_pixel_rect(phys_rect)?;
                     let stitcher = ScrollStitcher::new(initial, StitchConfig::default());
-                    let preview = stitcher.preview_thumbnail(240);
+                    let preview = stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
                     let h = stitcher.current_height();
                     Ok::<_, snipark_capture::CaptureError>((stitcher, preview, h))
                 })
@@ -1242,21 +1364,70 @@ impl CaptureCoordinator {
                 }
             };
 
-            let push_hud = |frames: u32,
-                            height: u32,
-                            preview: Option<PixelBuffer>,
-                            budget_hit: bool,
-                            auto_on: bool,
-                            cx: &mut gpui::AsyncApp| {
-                let weak_opt = hud_slot.lock().ok().and_then(|g| g.clone());
-                if let Some(weak) = weak_opt {
-                    let _ = weak.update(cx, |hud, cx| {
-                        hud.update_progress(frames, height, preview, budget_hit, auto_on, cx);
+            let push_scroll_ui = |height: u32,
+                                  preview: Option<PixelBuffer>,
+                                  budget_hit: bool,
+                                  auto_on: bool,
+                                  cx: &mut gpui::AsyncApp| {
+                if let Some(prev_buf) = preview {
+                    let (next_w, next_h) = compute_scroll_preview_window_size(
+                        phys_rect.width,
+                        height,
+                        logical_rect.size.width,
+                        max_preview_win_h,
+                    );
+                    let slot_snapshot = preview_slot.lock().ok().and_then(|mut guard| {
+                        let (handle, weak, cur_rect) = guard.as_mut()?;
+                        let resized = (next_h - cur_rect.size.height).abs() >= 1.0
+                            || (next_w - cur_rect.size.width).abs() >= 1.0;
+                        let next_y = cur_rect.origin.y.min(
+                            (display_logical.bottom() - next_h - 16.0)
+                                .max(display_logical.top() + 12.0),
+                        );
+                        let next_rect = Rect::new(cur_rect.origin.x, next_y, next_w, next_h);
+                        if resized {
+                            *cur_rect = next_rect;
+                        }
+                        Some((*handle, weak.clone(), next_rect, resized))
+                    });
+                    if let Some((handle, weak, next_rect, resized)) = slot_snapshot {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if resized {
+                                if cfg!(target_os = "windows") {
+                                    if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                                        position_floating_window(
+                                            raw.as_raw(),
+                                            next_rect,
+                                            scale_factor,
+                                        );
+                                    }
+                                } else {
+                                    window.resize(gpui::size(
+                                        px(next_rect.size.width),
+                                        px(next_rect.size.height),
+                                    ));
+                                }
+                                window.bounds_changed(cx);
+                            }
+                            let _ = weak.update(cx, |pv, cx| {
+                                pv.update_preview(prev_buf, window, cx);
+                            });
+                        });
+                    }
+                }
+                let tb_opt = toolbar_slot.lock().ok().and_then(|g| g.clone());
+                if let Some(tb_weak) = tb_opt {
+                    let _ = tb_weak.update(cx, |tb, cx| tb.set_auto_running(auto_on, cx));
+                }
+                if budget_hit {
+                    let _ = this.update(cx, |c, cx| {
+                        let msg = t(locale, TextKey::CaptureScrollBudgetHit).to_string();
+                        (c.callbacks.on_toast)(msg, false, cx);
                     });
                 }
             };
 
-            push_hud(1, init_h, Some(init_preview), false, false, cx);
+            push_scroll_ui(init_h, Some(init_preview), false, false, cx);
 
             let mut last_auto_tick = std::time::Instant::now();
             while !stop_worker.load(Ordering::Relaxed) {
@@ -1291,9 +1462,9 @@ impl CaptureCoordinator {
                         let outcome = stitcher.push_frame(&frame);
                         match outcome {
                             StitchStepOutcome::Appended { total_height, .. } => {
-                                let preview = stitcher.preview_thumbnail(240);
+                                let preview =
+                                    stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
                                 Some((
-                                    stitcher.frame_count(),
                                     total_height,
                                     Some(preview),
                                     false,
@@ -1302,38 +1473,23 @@ impl CaptureCoordinator {
                                 ))
                             }
                             StitchStepOutcome::BudgetReached { total_height } => {
-                                let preview = stitcher.preview_thumbnail(240);
-                                Some((
-                                    stitcher.frame_count(),
-                                    total_height,
-                                    Some(preview),
-                                    true,
-                                    false,
-                                    true,
-                                ))
+                                let preview =
+                                    stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
+                                Some((total_height, Some(preview), true, false, true))
                             }
                             StitchStepOutcome::DuplicateOrStopped
                                 if stitcher.is_scroll_stopped() =>
                             {
                                 auto_flag_step.store(false, Ordering::Relaxed);
-                                Some((
-                                    stitcher.frame_count(),
-                                    stitcher.current_height(),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                ))
+                                Some((stitcher.current_height(), None, false, false, false))
                             }
                             _ => None,
                         }
                     })
                     .await;
 
-                if let Some((frames, total_h, preview, budget_hit, auto_on, should_break)) =
-                    step_out
-                {
-                    push_hud(frames, total_h, preview, budget_hit, auto_on, cx);
+                if let Some((total_h, preview, budget_hit, auto_on, should_break)) = step_out {
+                    push_scroll_ui(total_h, preview, budget_hit, auto_on, cx);
                     if should_break {
                         break;
                     }

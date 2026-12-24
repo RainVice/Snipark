@@ -383,28 +383,90 @@ fn fill_triangle(
     }
 }
 
-fn apply_mosaic(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, block: u32) {
-    let lx = x0.min(x1).floor().max(0.0) as u32;
-    let rx = x0.max(x1).ceil().min(buf.width as f32) as u32;
-    let ty = y0.min(y1).floor().max(0.0) as u32;
-    let by = y0.max(y1).ceil().min(buf.height as f32) as u32;
+/// Single averaged-color mosaic tile in physical image pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MosaicBlock {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color: RgbaColor,
+}
+
+/// Computes real pixel-averaged mosaic tiles covering `(x0, y0)..(x1, y1)` in `src`.
+/// Shared by both live overlay/pin rendering and flattened image export so preview and output match 1:1.
+/// Narrow 1D drags (e.g. swiping horizontally across a single line of text) automatically expand
+/// to at least one `block_size` band centered on the drag so mosaic strokes are always immediately visible.
+pub fn compute_mosaic_blocks(
+    src: &PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    block_size: u32,
+    max_blocks: Option<usize>,
+) -> Vec<MosaicBlock> {
+    if src.width == 0 || src.height == 0 {
+        return Vec::new();
+    }
+    let min_block = block_size.max(4);
+    let min_span = min_block as f32;
+
+    let raw_lx = x0.min(x1);
+    let raw_rx = x0.max(x1);
+    let raw_ty = y0.min(y1);
+    let raw_by = y0.max(y1);
+
+    let (adj_lx, adj_rx) = if raw_rx - raw_lx < min_span {
+        let mid = (raw_lx + raw_rx) * 0.5;
+        (mid - min_span * 0.5, mid + min_span * 0.5)
+    } else {
+        (raw_lx, raw_rx)
+    };
+    let (adj_ty, adj_by) = if raw_by - raw_ty < min_span {
+        let mid = (raw_ty + raw_by) * 0.5;
+        (mid - min_span * 0.5, mid + min_span * 0.5)
+    } else {
+        (raw_ty, raw_by)
+    };
+
+    let lx = adj_lx.floor().clamp(0.0, src.width as f32) as u32;
+    let rx = adj_rx.ceil().clamp(0.0, src.width as f32) as u32;
+    let ty = adj_ty.floor().clamp(0.0, src.height as f32) as u32;
+    let by = adj_by.ceil().clamp(0.0, src.height as f32) as u32;
     if lx >= rx || ty >= by {
-        return;
+        return Vec::new();
     }
 
+    let mut step = min_block;
+    if let Some(limit) = max_blocks
+        && limit > 0
+    {
+        let span_w = rx - lx;
+        let span_h = by - ty;
+        let bump = (min_block / 2).max(1);
+        while (span_w.div_ceil(step) as usize).saturating_mul(span_h.div_ceil(step) as usize)
+            > limit
+        {
+            step = step.saturating_add(bump);
+        }
+    }
+
+    let est = ((rx - lx).div_ceil(step) as usize).saturating_mul((by - ty).div_ceil(step) as usize);
+    let mut blocks = Vec::with_capacity(est);
     let mut y = ty;
     while y < by {
-        let bh = (by - y).min(block);
+        let bh = (by - y).min(step);
         let mut x = lx;
         while x < rx {
-            let bw = (rx - x).min(block);
+            let bw = (rx - x).min(step);
             let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
             for py in y..y + bh {
                 for px in x..x + bw {
-                    let i = (py as usize * buf.width as usize + px as usize) * 4;
-                    sr += buf.rgba[i] as u64;
-                    sg += buf.rgba[i + 1] as u64;
-                    sb += buf.rgba[i + 2] as u64;
+                    let i = (py as usize * src.width as usize + px as usize) * 4;
+                    sr += src.rgba[i] as u64;
+                    sg += src.rgba[i + 1] as u64;
+                    sb += src.rgba[i + 2] as u64;
                     count += 1;
                 }
             }
@@ -413,20 +475,33 @@ fn apply_mosaic(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, block
                 sg.checked_div(count),
                 sb.checked_div(count),
             ) {
-                let (ar, ag, ab) = (ar as u8, ag as u8, ab as u8);
-                for py in y..y + bh {
-                    for px in x..x + bw {
-                        let i = (py as usize * buf.width as usize + px as usize) * 4;
-                        buf.rgba[i] = ar;
-                        buf.rgba[i + 1] = ag;
-                        buf.rgba[i + 2] = ab;
-                        buf.rgba[i + 3] = 255;
-                    }
-                }
+                blocks.push(MosaicBlock {
+                    x,
+                    y,
+                    width: bw,
+                    height: bh,
+                    color: RgbaColor::rgb(ar as u8, ag as u8, ab as u8),
+                });
             }
-            x += block;
+            x += step;
         }
-        y += block;
+        y += step;
+    }
+    blocks
+}
+
+fn apply_mosaic(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, block: u32) {
+    let blocks = compute_mosaic_blocks(buf, x0, y0, x1, y1, block, None);
+    for b in blocks {
+        for py in b.y..b.y + b.height {
+            for px in b.x..b.x + b.width {
+                let i = (py as usize * buf.width as usize + px as usize) * 4;
+                buf.rgba[i] = b.color.r;
+                buf.rgba[i + 1] = b.color.g;
+                buf.rgba[i + 2] = b.color.b;
+                buf.rgba[i + 3] = 255;
+            }
+        }
     }
 }
 
@@ -644,6 +719,7 @@ fn escape_xml(input: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if c < ' ' && c != '\t' && c != '\n' && c != '\r' => {}
             _ => out.push(ch),
         }
     }
@@ -867,6 +943,73 @@ mod tests {
         assert!(
             red_pixels > 150,
             "expected substantial antialiased CJK+Latin glyph coverage, got {red_pixels} red pixels"
+        );
+    }
+
+    #[test]
+    fn compute_mosaic_blocks_averages_real_pixels_handles_thin_swipes_and_matches_export() {
+        let mut base = PixelBuffer::solid(240, 120, 20, 40, 200, 255);
+        for y in 0..120 {
+            for x in 120..240 {
+                let i = (y * 240 + x) * 4;
+                base.rgba[i..i + 4].copy_from_slice(&[220, 30, 30, 255]);
+            }
+        }
+
+        // Reverse-dragged rect spanning both blue and red halves
+        let blocks = compute_mosaic_blocks(&base, 220.0, 90.0, 20.0, 10.0, 10, Some(2400));
+        assert!(!blocks.is_empty());
+        // Left blocks must sample blue, right blocks must sample red (real image pixels, not fake gray!)
+        let left_block = blocks
+            .iter()
+            .find(|b| b.x == 20 && b.y == 10)
+            .expect("left mosaic tile");
+        assert!(left_block.color.b > 180 && left_block.color.r < 40);
+        let right_block = blocks
+            .iter()
+            .find(|b| b.x >= 180 && b.y == 10)
+            .expect("right mosaic tile");
+        assert!(right_block.color.r > 200 && right_block.color.b < 50);
+
+        // Full coverage under tight block budget (no 36x36 cut-off)
+        let capped = compute_mosaic_blocks(&base, 0.0, 0.0, 240.0, 120.0, 4, Some(60));
+        assert!(capped.len() <= 60);
+        let max_right = capped.iter().map(|b| b.x + b.width).max().unwrap_or(0);
+        let max_bottom = capped.iter().map(|b| b.y + b.height).max().unwrap_or(0);
+        assert_eq!(max_right, 240);
+        assert_eq!(max_bottom, 120);
+
+        // Thin horizontal swipe (y0 == y1) must still expand to a visible mosaic band matching export
+        let swipe = compute_mosaic_blocks(&base, 40.0, 60.0, 200.0, 60.0, 12, Some(2400));
+        assert!(!swipe.is_empty());
+        assert!(swipe.iter().all(|b| b.height >= 12));
+
+        let mut doc = AnnotationDocument::new();
+        doc.add_item(
+            DEFAULT_PALETTE[0],
+            3.0,
+            AnnotationKind::Mosaic {
+                x0: 40.0,
+                y0: 60.0,
+                x1: 200.0,
+                y1: 60.0,
+                block_size: 12,
+            },
+        );
+        // Add a bright horizontal stripe inside y=54..66 to confirm flatten_annotations blurs it
+        let mut striped = base.clone();
+        for y in 54..66 {
+            for x in 40..200 {
+                let i = (y * 240 + x) * 4;
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                striped.rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let flat = flatten_annotations(&striped, &doc, None);
+        let px_mid = flat.sample_rgba(100, 60);
+        assert!(
+            (px_mid[0] as i32 - 127).abs() <= 6,
+            "thin swipe export must average pixels to mid-gray, got {px_mid:?}"
         );
     }
 }
