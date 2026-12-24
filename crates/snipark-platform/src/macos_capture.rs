@@ -7,8 +7,7 @@ use objc2_app_kit::{
     NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
 };
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGEventCreateScrollWheelEvent2, CGEventPost, CGEventTapLocation, CGImage,
-    CGImageGetBytesPerRow, CGImageGetHeight, CGImageGetWidth, CGPreflightScreenCaptureAccess,
+    CGDirectDisplayID, CGEvent, CGEventTapLocation, CGImage, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess, CGScrollEventUnit, CGWindowListOption, kCGNullWindowID,
 };
 use objc2_foundation::{NSData, NSString, NSURL};
@@ -247,13 +246,13 @@ impl ScreenCapturePort for PlatformScreenCapture {
         delta_lines: i32,
     ) -> Result<(), CaptureError> {
         let Some(evt) =
-            CGEventCreateScrollWheelEvent2(None, CGScrollEventUnit::Line, 1, delta_lines, 0, 0)
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, delta_lines, 0, 0)
         else {
             return Err(CaptureError::Internal(
-                "CGEventCreateScrollWheelEvent2 failed".into(),
+                "CGEvent::new_scroll_wheel_event2 failed".into(),
             ));
         };
-        CGEventPost(CGEventTapLocation::HIDEventTap, Some(&evt));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&evt));
         Ok(())
     }
 
@@ -381,9 +380,9 @@ fn cg_image_to_pixel_buffer(raw_img: *const CGImage) -> Result<PixelBuffer, Capt
     // SAFETY: `raw_img` is a valid retained CGImage owned by the caller.
     unsafe {
         let img = &*raw_img;
-        let w = CGImageGetWidth(Some(img)) as u32;
-        let h = CGImageGetHeight(Some(img)) as u32;
-        let bpr = CGImageGetBytesPerRow(Some(img));
+        let w = CGImage::width(Some(img)) as u32;
+        let h = CGImage::height(Some(img)) as u32;
+        let bpr = CGImage::bytes_per_row(Some(img));
         let provider = CGImageGetDataProvider(raw_img);
         if provider.is_null() {
             return Err(CaptureError::InvalidImage(

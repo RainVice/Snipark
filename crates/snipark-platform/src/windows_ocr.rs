@@ -78,7 +78,7 @@ impl OcrEnginePort for WindowsNativeOcr {
             let Ok(line) = lines_view.GetAt(li) else {
                 continue;
             };
-            let text = line.Text().map(|s| s.to_string()).unwrap_or_default();
+            let text = line.Text().map(|s| s.to_string_lossy()).unwrap_or_default();
             let mut words_out = Vec::new();
             let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, 0.0f32, 0.0f32);
             if let Ok(words_view) = line.Words()
@@ -88,7 +88,7 @@ impl OcrEnginePort for WindowsNativeOcr {
                     let Ok(word) = words_view.GetAt(wi) else {
                         continue;
                     };
-                    let w_text = word.Text().map(|s| s.to_string()).unwrap_or_default();
+                    let w_text = word.Text().map(|s| s.to_string_lossy()).unwrap_or_default();
                     let Ok(br) = word.BoundingRect() else {
                         continue;
                     };

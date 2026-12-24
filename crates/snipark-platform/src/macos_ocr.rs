@@ -1,5 +1,5 @@
 use objc2::msg_send;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
 use snipark_capture::{OcrEnginePort, OcrError, OcrLine, OcrResult, OcrWord, PixelBuffer};
 use snipark_domain::Rect;
@@ -44,7 +44,7 @@ impl OcrEnginePort for MacosVisionOcr {
             }
             // VNRequestTextRecognitionLevelAccurate = 0
             let _: () = msg_send![req, setRecognitionLevel: 0isize];
-            let _: () = msg_send![req, setUsesLanguageCorrection: true];
+            let _: () = msg_send![req, setUsesLanguageCorrection: Bool::YES];
             let l_zh_hans = NSString::from_str("zh-Hans");
             let l_zh_hant = NSString::from_str("zh-Hant");
             let l_en = NSString::from_str("en-US");
@@ -69,11 +69,12 @@ impl OcrEnginePort for MacosVisionOcr {
                 arrayWithObject: req
             ];
             let mut err_ptr: *mut AnyObject = std::ptr::null_mut();
-            let ok: bool = msg_send![
+            let ok_raw: Bool = msg_send![
                 handler,
                 performRequests: req_array,
                 error: &mut err_ptr as *mut *mut AnyObject
             ];
+            let ok = ok_raw.as_bool();
 
             let mut out_lines = Vec::new();
             if ok {

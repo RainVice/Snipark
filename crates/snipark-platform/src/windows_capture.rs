@@ -8,7 +8,7 @@ use snipark_capture::{
     SaveFileDialogPort, ScreenCapturePort, WindowSnapRect,
 };
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
-use windows::Win32::Foundation::{BOOL, COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 pub struct PlatformScreenCapture;
 
