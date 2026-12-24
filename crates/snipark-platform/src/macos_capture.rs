@@ -614,11 +614,11 @@ fn ax_element_rect(
         if !AXValueGetValue(
             pos_ref.0,
             K_AX_VALUE_CGPOINT_TYPE,
-            (&mut pt as *mut _).cast(),
+            std::ptr::from_mut(&mut pt).cast(),
         ) || !AXValueGetValue(
             size_ref.0,
             K_AX_VALUE_CGSIZE_TYPE,
-            (&mut sz as *mut _).cast(),
+            std::ptr::from_mut(&mut sz).cast(),
         ) {
             return None;
         }

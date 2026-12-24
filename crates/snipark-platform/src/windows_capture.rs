@@ -542,13 +542,13 @@ unsafe fn disable_dwm_chrome(hwnd: HWND) {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY,
-            (&policy as *const _).cast(),
+            std::ptr::from_ref(&policy).cast(),
             std::mem::size_of_val(&policy) as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const _).cast(),
+            std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
         );
     }
