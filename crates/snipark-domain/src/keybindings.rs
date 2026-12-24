@@ -25,6 +25,8 @@ pub enum BindingScope {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum CommandId {
     TogglePanel,
+    StartScreenshot,
+    PinClipboard,
     PasteSelected,
     PastePlainText,
     PasteKeepOpen,
@@ -265,6 +267,17 @@ impl KeybindingProfile {
                 command: CommandId::TogglePanel,
                 scope: BindingScope::Global,
                 chords: vec![KeyChord::new(Modifiers::ctrl(), "Backquote")],
+            },
+            // M7 / D26: Ctrl+1 Screenshot, Ctrl+2 Pin Clipboard on both Windows and macOS
+            KeyBindingEntry {
+                command: CommandId::StartScreenshot,
+                scope: BindingScope::Global,
+                chords: vec![KeyChord::new(Modifiers::ctrl(), "1")],
+            },
+            KeyBindingEntry {
+                command: CommandId::PinClipboard,
+                scope: BindingScope::Global,
+                chords: vec![KeyChord::new(Modifiers::ctrl(), "2")],
             },
             KeyBindingEntry {
                 command: CommandId::PasteSelected,

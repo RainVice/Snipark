@@ -22,25 +22,26 @@ use snipark_platform::{
     BackdropRgba, capture_own_window_region_rgba, capture_window_backdrop_downsampled,
 };
 
-use crate::icons::{Icon, icon};
-use crate::liquid_glass::{
+use crate::clipboard::preview_view::{
+    content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
+};
+use crate::clipboard::workspace::{
+    WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
+    schedule_dual_window_blur_check, spawn_idle_memory_trim,
+};
+use crate::shared::config_store::{DismissPanel, resolve_adaptive_panel_dark};
+use crate::shared::event_wake::{keystroke_to_chord, replace_render_image};
+use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile,
     SPRING_GLASS_PRESS, SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE,
     SPRING_SOLID_SNAP, backdrop_fingerprint, measure_average_luminance,
     synthesize_live_window_glass, synthesize_popover_glass_image,
     synthesize_segmented_lens_droplet,
 };
-use crate::preview_view::{
-    content_kind_icon, format_entry_meta, format_relative_time, render_preview_body,
-};
-use crate::text_input::TextInput;
-use crate::theme::{
+use crate::shared::text_input::TextInput;
+use crate::shared::theme::{
     DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_PANEL, RADIUS_ROW, ThemeTokens,
-};
-use crate::workspace::{
-    DismissPanel, WorkspaceModel, close_panel_and_preview_from, handle_panel_window_moved,
-    keystroke_to_chord, open_settings_window, replace_render_image, resolve_adaptive_panel_dark,
-    schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 
 const CAT_TRACK_HEIGHT: f32 = 34.0;
@@ -968,7 +969,10 @@ impl MainPanelView {
                         ws.quick_paste_visible(index, Some(window), cx);
                     });
                 }
-                CommandId::TogglePanel | CommandId::OpenCategory { .. } => {}
+                CommandId::TogglePanel
+                | CommandId::StartScreenshot
+                | CommandId::PinClipboard
+                | CommandId::OpenCategory { .. } => {}
             }
             cx.stop_propagation();
             return;
@@ -1364,7 +1368,7 @@ impl MainPanelView {
                             cx.stop_propagation();
                             this.pressed_btn = Some("open-settings-btn");
                             cx.notify();
-                            open_settings_window(ws_cfg.clone(), cx);
+                            crate::clipboard::workspace::request_open_settings(&ws_cfg, cx);
                         }),
                     )
                     .child(
@@ -2600,6 +2604,62 @@ impl MainPanelView {
                             }),
                         ))
                     })
+                    .when(entry.kind == ContentKind::Image, |el| {
+                        let pin_id = entry.id.clone();
+                        let edit_id = entry.id.clone();
+                        let ocr_id = entry.id.clone();
+                        el.child(menu_item(
+                            "ctx-pin-screen",
+                            Icon::Pin,
+                            t(locale, TextKey::CmdPinImage).into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                let cb = this
+                                    .workspace
+                                    .read(cx)
+                                    .host_callbacks
+                                    .on_pin_image_entry
+                                    .clone();
+                                if let Some(f) = cb {
+                                    f(pin_id.clone(), cx);
+                                }
+                            }),
+                        ))
+                        .child(menu_item(
+                            "ctx-reannotate",
+                            Icon::Pencil,
+                            t(locale, TextKey::CmdReannotateImage).into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                let cb = this
+                                    .workspace
+                                    .read(cx)
+                                    .host_callbacks
+                                    .on_reannotate_image_entry
+                                    .clone();
+                                if let Some(f) = cb {
+                                    f(edit_id.clone(), cx);
+                                }
+                            }),
+                        ))
+                        .child(menu_item(
+                            "ctx-ocr-image",
+                            Icon::ScanText,
+                            t(locale, TextKey::CmdRunOcr).into(),
+                            false,
+                            Box::new(move |this, _, cx| {
+                                let cb = this
+                                    .workspace
+                                    .read(cx)
+                                    .host_callbacks
+                                    .on_run_ocr_entry
+                                    .clone();
+                                if let Some(f) = cb {
+                                    f(ocr_id.clone(), cx);
+                                }
+                            }),
+                        ))
+                    })
                     .child(div().my(px(4.0)).h(px(1.0)).bg(theme.divider))
                     .child(menu_item(
                         "ctx-cat",
@@ -3342,7 +3402,10 @@ impl Render for MainPanelView {
                                         .text_size(px(11.5))
                                         .text_color(theme.text_primary)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            open_settings_window(ws_onb_priv.clone(), cx);
+                                            crate::clipboard::workspace::request_open_settings(
+                                                &ws_onb_priv,
+                                                cx,
+                                            );
                                         })
                                         .child(t(locale, TextKey::OnboardingPrivacyBtn)),
                                 ),
@@ -3389,6 +3452,7 @@ impl Render for MainPanelView {
                                         let _ = ws.service.resume_capture();
                                         ws.settings = ws.service.settings();
                                         ws.request_tray_refresh();
+                                        ws.notify_config_refreshed(cx);
                                         cx.notify();
                                     });
                                 })

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 snipark-application.workspace = true
+snipark-capture.workspace = true
 snipark-domain.workspace = true
 chrono.workspace = true
 directories.workspace = true

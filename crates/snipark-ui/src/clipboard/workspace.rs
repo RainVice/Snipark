@@ -1,156 +1,64 @@
-use std::cell::RefCell;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, KeyBinding, Keystroke,
-    Point as GpuiPoint, QuitMode, RenderImage, Size as GpuiSize, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, actions, prelude::*, px,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Point as GpuiPoint, RenderImage,
+    Size as GpuiSize, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, prelude::*, px,
 };
-
-actions!(snipark, [DismissPanel]);
 
 use snipark_application::{
     ClipboardService, PasteResult, TargetWindowContext, TranslationSession, TranslationViewState,
     compute_panel_bounds, compute_preview_bounds, positioner::resolve_display_for_panel,
 };
 use snipark_domain::{
-    AppSettings, Category, CategoryFilter, ContentKind, Entry, EntryId, GlassEngine, IngestOutcome,
-    KeyChord, KeybindingProfile, Modifiers, PanelPlacementMode, PlacementSide, Point,
-    PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory,
-    current_platform_tag, normalize_key_name, unshift_key_symbol,
+    AppSettings, Category, CategoryFilter, ContentKind, Entry, EntryId, GlassEngine,
+    KeybindingProfile, PanelPlacementMode, PlacementSide, Point, PreviewDisplayMode, Rect,
+    ResolvedLocale, Size, SourceFilter, SystemCategory, current_platform_tag,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
-    BackdropRgba, ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction,
-    TrayStatus, capture_screen_region_rgba, capture_window_backdrop_downsampled,
-    configure_floating_window, configure_settings_window, display_id_from_work_area,
-    force_activate_floating_window, is_any_floating_window_foreground, native_window_token,
-    position_floating_window, prepare_cloaked_floating_window, reveal_floating_window,
-    sample_floating_pointer_click,
+    BackdropRgba, TrayStatus, capture_screen_region_rgba, capture_window_backdrop_downsampled,
+    configure_floating_window, display_id_from_work_area, force_activate_floating_window,
+    is_any_floating_window_foreground, native_window_token, position_floating_window,
+    prepare_cloaked_floating_window, reveal_floating_window,
 };
 use snipark_storage::{EntryQuery, SourceFacet};
 use snipark_translation::TranslationRequest;
 
-use crate::liquid_glass::{
+use crate::clipboard::panel_view::MainPanelView;
+use crate::clipboard::preview_view::PreviewBubbleView;
+use crate::shared::config_store::resolve_adaptive_panel_dark;
+use crate::shared::event_wake::{EventWake, ToastNotice, drop_render_image, replace_render_image};
+use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, build_monitor_glass_backdrop,
     measure_average_luminance, synthesize_liquid_glass_image, synthesize_live_window_glass,
     synthesize_realtime_window_glass,
 };
-use crate::panel_view::MainPanelView;
-use crate::preview_view::PreviewBubbleView;
-use crate::settings_view::SettingsWindowView;
-use crate::theme::{DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
+use crate::shared::theme::{DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
 
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
-/// Zero-dependency async wakeup primitive used so the background controller sleeps at 0 Hz
-/// when all windows are closed, while waking instantaneously on clipboard/hotkey/tray events.
+pub type EntryHostCallback = Rc<dyn Fn(EntryId, &mut App)>;
+pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
+pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
+
+/// Narrow upward callbacks emitted by Clipboard UI when the user requests an external action
+/// (e.g. Open Settings, Persist Settings, Pin image, Re-annotate image, Run OCR, Start Screenshot).
+/// Implemented strictly by `app_controller.rs` so `clipboard/` NEVER imports `capture/` or `settings/`.
 #[derive(Clone, Default)]
-pub struct EventWake(Arc<Mutex<EventWakeState>>);
-
-#[derive(Default)]
-struct EventWakeState {
-    notified: bool,
-    waker: Option<Waker>,
-}
-
-impl EventWake {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn notify(&self) {
-        let waker = if let Ok(mut st) = self.0.lock() {
-            st.notified = true;
-            st.waker.take()
-        } else {
-            None
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    }
-
-    pub fn notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let cloned = self.clone();
-        Arc::new(move || cloned.notify())
-    }
-
-    pub fn notified(&self) -> EventWakeFuture {
-        EventWakeFuture(self.clone())
-    }
-}
-
-pub struct EventWakeFuture(EventWake);
-
-impl Future for EventWakeFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-        if let Ok(mut st) = self.0.0.lock() {
-            if st.notified {
-                st.notified = false;
-                return Poll::Ready(());
-            }
-            st.waker = Some(cx.waker().clone());
-        }
-        Poll::Pending
-    }
-}
-
-/// Immediately drops an optional `RenderImage` from GPUI's GPU/CPU sprite atlas.
-pub fn drop_render_image(
-    slot: &mut Option<Arc<RenderImage>>,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    if let Some(old) = slot.take() {
-        cx.drop_image(old, window);
-    }
-}
-
-/// Replaces an optional `RenderImage`, immediately freeing the previous atlas tile.
-pub fn replace_render_image(
-    slot: &mut Option<Arc<RenderImage>>,
-    next: Option<Arc<RenderImage>>,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    if let Some(old) = std::mem::replace(slot, next) {
-        cx.drop_image(old, window);
-    }
-}
-
-/// Converts a GPUI `Keystroke`'s modifiers into domain `Modifiers`.
-pub fn keystroke_to_mods(ks: &Keystroke) -> Modifiers {
-    Modifiers {
-        ctrl: ks.modifiers.control,
-        alt: ks.modifiers.alt,
-        shift: ks.modifiers.shift,
-        meta: ks.modifiers.platform,
-    }
-}
-
-/// Converts a GPUI `Keystroke` into a canonical `KeyChord`, restoring `Shift` when Windows GPUI
-/// collapses `Shift+digit/punctuation` into shifted symbols like `"!"` or `"~"`.
-pub fn keystroke_to_chord(ks: &Keystroke) -> KeyChord {
-    let mut mods = keystroke_to_mods(ks);
-    let key = if let Some(base) = unshift_key_symbol(&ks.key) {
-        mods.shift = true;
-        base.to_string()
-    } else {
-        normalize_key_name(&ks.key)
-    };
-    KeyChord::new(mods, key)
+pub struct ClipboardHostCallbacks {
+    pub on_open_settings: Option<UnitHostCallback>,
+    pub on_persist_settings: Option<PersistSettingsCallback>,
+    pub on_refresh_config: Option<UnitHostCallback>,
+    pub on_pin_image_entry: Option<EntryHostCallback>,
+    pub on_reannotate_image_entry: Option<EntryHostCallback>,
+    pub on_run_ocr_entry: Option<EntryHostCallback>,
+    pub on_start_screenshot: Option<UnitHostCallback>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,15 +68,7 @@ pub enum BubbleAnimPhase {
     Opening,
 }
 
-#[derive(Debug, Clone)]
-pub struct ToastNotice {
-    pub message: String,
-    pub is_error: bool,
-    pub show_undo: bool,
-    pub expires_at: Instant,
-}
-
-/// Shared reactive state observed by MainPanelView, PreviewBubbleView, and SettingsWindowView.
+/// Shared reactive state observed by MainPanelView and PreviewBubbleView.
 pub struct WorkspaceModel {
     pub service: Arc<ClipboardService>,
     pub data_dir: PathBuf,
@@ -195,13 +95,10 @@ pub struct WorkspaceModel {
     // Dual-window coordination (P08 / Q05 / D13 / D14 / D15 / D17)
     pub panel_window: Option<AnyWindowHandle>,
     pub preview_window: Option<AnyWindowHandle>,
-    pub settings_window: Option<AnyWindowHandle>,
     pub panel_native_token: Option<usize>,
     pub preview_native_token: Option<usize>,
-    pub settings_native_token: Option<usize>,
     pub panel_capture_excluded: bool,
     pub preview_capture_excluded: bool,
-    pub settings_capture_excluded: bool,
     pub opening_panel: bool,
     pub opening_preview: bool,
     pub panel_bounds: Rect,
@@ -221,7 +118,6 @@ pub struct WorkspaceModel {
     // Optical Liquid Glass live buffers (allocated ONLY while window is visible, dropped on close)
     pub resolved_dark: bool,
     pub panel_monitor_backdrop: Option<MonitorGlassBackdrop>,
-    pub settings_monitor_backdrop: Option<MonitorGlassBackdrop>,
     pub panel_backdrop: Option<BackdropRgba>,
     pub panel_glass_image: Option<Arc<RenderImage>>,
     pub bubble_backdrop: Option<BackdropRgba>,
@@ -232,11 +128,12 @@ pub struct WorkspaceModel {
     pub bubble_transition_epoch: u64,
     pub bubble_displayed_entry_id: Option<EntryId>,
 
-    // Main-thread OS hotkey controller + idle event-pump flags
-    hotkeys: Option<Rc<RefCell<NativeHotkeyController>>>,
-    event_wake: Option<EventWake>,
-    any_window_open: Arc<AtomicBool>,
-    tray_dirty: Arc<AtomicBool>,
+    // Idle event-pump coordination flags (shared with AppConfigStore via app_controller.rs)
+    pub event_wake: Option<EventWake>,
+    pub any_window_open: Arc<AtomicBool>,
+    pub settings_window_open: Arc<AtomicBool>,
+    pub tray_dirty: Arc<AtomicBool>,
+    pub host_callbacks: ClipboardHostCallbacks,
     pub last_read_error: bool,
 }
 
@@ -269,13 +166,10 @@ impl WorkspaceModel {
             toast: None,
             panel_window: None,
             preview_window: None,
-            settings_window: None,
             panel_native_token: None,
             preview_native_token: None,
-            settings_native_token: None,
             panel_capture_excluded: false,
             preview_capture_excluded: false,
-            settings_capture_excluded: false,
             opening_panel: false,
             opening_preview: false,
             panel_bounds: Rect::new(120.0, 120.0, 480.0, 440.0),
@@ -293,7 +187,6 @@ impl WorkspaceModel {
             idle_trim_generation: 0,
             resolved_dark: false,
             panel_monitor_backdrop: None,
-            settings_monitor_backdrop: None,
             panel_backdrop: None,
             panel_glass_image: None,
             bubble_backdrop: None,
@@ -301,10 +194,11 @@ impl WorkspaceModel {
             bubble_anim_phase: BubbleAnimPhase::Idle,
             bubble_transition_epoch: 0,
             bubble_displayed_entry_id: None,
-            hotkeys: None,
             event_wake: None,
             any_window_open: Arc::new(AtomicBool::new(false)),
+            settings_window_open: Arc::new(AtomicBool::new(false)),
             tray_dirty: Arc::new(AtomicBool::new(false)),
+            host_callbacks: ClipboardHostCallbacks::default(),
             last_read_error: false,
         }
     }
@@ -349,61 +243,18 @@ impl WorkspaceModel {
         }
     }
 
-    /// Atomically validates, registers with the OS, persists to SQLite, and commits `next`.
-    /// On any failure, OS bindings and `self.keybindings` remain at their previous valid state.
-    pub fn apply_keybindings_atomic(&mut self, next: KeybindingProfile) -> Result<(), String> {
-        next.validate(current_platform_tag())
-            .map_err(|e| e.to_string())?;
-
-        if let Some(hotkeys) = &self.hotkeys
-            && let Err(err) = hotkeys.borrow_mut().apply_profile(&next)
-        {
-            let label = next
-                .primary_label(&err.command)
-                .unwrap_or_else(|| "—".into());
-            let key = if err.unsupported {
-                TextKey::ToastHotkeyUnsupported
-            } else {
-                TextKey::ToastHotkeyRegFailed
-            };
-            tracing::warn!(
-                "global hotkey apply failed for {:?} ({label}): {}",
-                err.command,
-                err.detail
-            );
-            return Err(t_args(self.locale, key, &[("hotkey", &label)]));
+    /// Notifies `AppConfigStore` (via `app_controller.rs`) when clipboard actions mutate
+    /// persisted settings directly through `ClipboardService` (e.g. blacklist, resume, geometry).
+    pub fn notify_config_refreshed(&self, cx: &mut Context<Self>) {
+        if let Some(cb) = self.host_callbacks.on_refresh_config.clone() {
+            cx.defer(move |cx| cb(cx));
         }
+    }
 
-        if let Err(err) = self.service.save_keybindings(&next) {
-            // Roll OS registration back to previous committed profile if persistence failed.
-            if let Some(hotkeys) = &self.hotkeys {
-                let _ = hotkeys.borrow_mut().apply_profile(&self.keybindings);
-            }
-            return Err(err.to_string());
-        }
-
+    /// Syncs committed keybindings pushed down from `AppConfigStore`.
+    pub fn sync_keybindings(&mut self, next: KeybindingProfile, cx: &mut Context<Self>) {
         self.keybindings = next;
-        Ok(())
-    }
-
-    /// Temporarily unregisters active OS global hotkeys while recording a new binding in Settings.
-    pub fn suspend_global_hotkeys(&self) {
-        if let Some(hotkeys) = &self.hotkeys {
-            hotkeys.borrow_mut().unregister_all();
-        }
-    }
-
-    /// Re-registers the committed global hotkey profile after recording ends or cancels.
-    pub fn resume_global_hotkeys(&self) {
-        if let Some(hotkeys) = &self.hotkeys
-            && let Err(err) = hotkeys.borrow_mut().apply_profile(&self.keybindings)
-        {
-            tracing::warn!(
-                "failed to resume global hotkeys for {:?}: {}",
-                err.command,
-                err.detail
-            );
-        }
+        cx.notify();
     }
 
     pub fn floating_window_tokens(&self) -> Vec<usize> {
@@ -514,12 +365,15 @@ impl WorkspaceModel {
         self.settings.privacy.is_paused_at(Utc::now())
     }
 
-    pub fn has_any_window_open(&self) -> bool {
+    pub fn has_clipboard_window_open(&self) -> bool {
         self.panel_window.is_some()
             || self.preview_window.is_some()
-            || self.settings_window.is_some()
             || self.opening_panel
             || self.opening_preview
+    }
+
+    pub fn has_any_window_open(&self) -> bool {
+        self.has_clipboard_window_open() || self.settings_window_open.load(Ordering::Acquire)
     }
 
     pub fn reload_data(&mut self, preserve_selected_id: bool) {
@@ -604,6 +458,7 @@ impl WorkspaceModel {
                 CategoryFilter::Custom(id) => id.clone(),
             });
             let _ = self.service.update_settings(self.settings.clone(), false);
+            self.notify_config_refreshed(cx);
         }
         // Switching category preserves search_query & source_filter and jumps to first result (02-interaction.md)
         self.reload_data(false);
@@ -693,6 +548,9 @@ impl WorkspaceModel {
         false
     }
 
+    /// Requests persistence of an updated `AppSettings` snapshot via `AppConfigStore`
+    /// (wired by `app_controller.rs`), updating the local cache immediately so synchronous
+    /// follow-up actions (e.g. translation consent -> immediate translate) observe it at once.
     pub fn apply_settings(
         &mut self,
         mut new_settings: AppSettings,
@@ -700,195 +558,179 @@ impl WorkspaceModel {
         cx: &mut Context<Self>,
     ) {
         new_settings.glass = new_settings.glass.clamped();
-        let old_locale = self.locale;
-        let old_paused = self.is_paused();
-        let prev_allow_capture = self.settings.glass.allow_screen_capture;
         let visual_changed =
             self.settings.theme != new_settings.theme || self.settings.glass != new_settings.glass;
-        let layout_changed = self.settings.preview_mode != new_settings.preview_mode
-            || (self.settings.panel_width - new_settings.panel_width).abs() > 0.5
-            || (self.settings.panel_height - new_settings.panel_height).abs() > 0.5
-            || (self.settings.preview_width - new_settings.preview_width).abs() > 0.5;
+        if let Some(cb) = self.host_callbacks.on_persist_settings.clone() {
+            self.settings = new_settings.clone();
+            self.locale = resolve_locale(self.settings.language);
+            cx.defer(move |cx| cb(new_settings, apply_prune, cx));
+            cx.notify();
+            return;
+        }
         if self
             .service
             .update_settings(new_settings.clone(), apply_prune)
             .is_ok()
         {
-            self.settings = new_settings;
-            self.locale = resolve_locale(self.settings.language);
-            if self.locale != old_locale || self.is_paused() != old_paused {
-                self.request_tray_refresh();
-            }
-            if layout_changed && self.panel_window.is_some() {
-                let desired = effective_panel_size(&self.settings);
-                let displays = self.service.platform().current_displays();
-                let anchor_pos = Some((self.panel_bounds.origin.x, self.panel_bounds.origin.y));
-                let next_panel_rect = compute_panel_bounds(
-                    snipark_domain::PanelPlacementMode::RememberLast,
-                    desired,
-                    None,
-                    None,
-                    anchor_pos,
-                    &displays,
-                );
-                self.panel_bounds = next_panel_rect;
-                let preview_probe = compute_preview_bounds(
-                    next_panel_rect,
-                    100.0,
-                    self.settings.preview_width,
-                    220.0,
-                    self.settings.preview_mode,
-                    &displays,
-                );
-                self.preview_side = preview_probe.side;
-                let next_win_rect = inflate_for_shadow(next_panel_rect);
-                let scale = self.target_scale;
-                if self.settings.glass.engine != GlassEngine::Solid {
-                    self.rebuild_panel_glass_image();
-                }
-                if let Some(panel_h) = self.panel_window {
-                    cx.defer(move |cx| {
-                        let _ = panel_h.update(cx, |_, window, _| {
-                            window.resize(GpuiSize::new(
-                                px(next_win_rect.size.width),
-                                px(next_win_rect.size.height),
-                            ));
-                            if let Ok(raw) =
-                                raw_window_handle::HasWindowHandle::window_handle(window)
-                            {
-                                position_floating_window(raw.as_raw(), next_win_rect, scale);
-                            }
-                        });
-                    });
-                }
-            }
-            if visual_changed {
-                let entering_snapshot_compat = !prev_allow_capture
-                    && self.settings.glass.allow_screen_capture
-                    && self.settings.glass.engine != GlassEngine::Solid;
-                // Capture clean monitor snapshots BEFORE disabling WDA_EXCLUDEFROMCAPTURE so
-                // switching into Screenshot/Recording Compatibility mode never captures Snipark!
-                if entering_snapshot_compat && cfg!(target_os = "windows") {
-                    let displays = self.service.platform().current_displays();
-                    if self.panel_window.is_some() {
-                        let center = Point {
-                            x: self.panel_bounds.origin.x + self.panel_bounds.size.width * 0.5,
-                            y: self.panel_bounds.origin.y + self.panel_bounds.size.height * 0.5,
-                        };
-                        let disp = displays
-                            .iter()
-                            .find(|d| d.work_area.contains_point(center))
-                            .or_else(|| displays.iter().find(|d| d.is_primary))
-                            .or_else(|| displays.first());
-                        if let Some(d) = disp {
-                            self.panel_monitor_backdrop =
-                                build_monitor_glass_backdrop(d.work_area, d.scale_factor);
-                        }
-                    }
-                    if self.settings_window.is_some() {
-                        let disp = displays
-                            .iter()
-                            .find(|d| d.is_primary)
-                            .or_else(|| displays.first());
-                        if let Some(d) = disp {
-                            self.settings_monitor_backdrop =
-                                build_monitor_glass_backdrop(d.work_area, d.scale_factor);
-                        }
-                    }
-                }
-                match self.settings.theme {
-                    snipark_domain::ThemeMode::Light => self.resolved_dark = false,
-                    snipark_domain::ThemeMode::Dark => self.resolved_dark = true,
-                    snipark_domain::ThemeMode::System => {}
-                }
-                self.rebuild_panel_glass_image();
-                self.rebuild_bubble_glass_image();
-                let panel_h = self.panel_window;
-                let preview_h = self.preview_window;
-                let settings_h = self.settings_window;
-                let glass_cfg = self.settings.glass;
-                let theme_mode = self.settings.theme;
-                let ws_vis = cx.entity();
-                if panel_h.is_some() || preview_h.is_some() || settings_h.is_some() {
-                    cx.defer(move |cx| {
-                        if let Some(h) = panel_h {
-                            let panel_res = h
-                                .update(cx, |_, window, _| {
-                                    let excluded = if let Ok(raw) =
-                                        raw_window_handle::HasWindowHandle::window_handle(window)
-                                    {
-                                        configure_floating_window(raw.as_raw(), false, &glass_cfg)
-                                    } else {
-                                        false
-                                    };
-                                    (window.appearance(), excluded)
-                                })
-                                .ok();
-                            if let Some((app, excluded)) = panel_res {
-                                ws_vis.update(cx, |ws, cx| {
-                                    ws.panel_capture_excluded = excluded;
-                                    ws.sync_resolved_appearance(app);
-                                    cx.notify();
-                                });
-                            }
-                        }
-                        if let Some(h) = preview_h {
-                            let preview_ex = h
-                                .update(cx, |_, window, _| {
-                                    if let Ok(raw) =
-                                        raw_window_handle::HasWindowHandle::window_handle(window)
-                                    {
-                                        configure_floating_window(raw.as_raw(), true, &glass_cfg)
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .ok();
-                            if let Some(excluded) = preview_ex {
-                                ws_vis.update(cx, |ws, _| {
-                                    ws.preview_capture_excluded = excluded;
-                                });
-                            }
-                        }
-                        if let Some(h) = settings_h {
-                            let settings_ex = h
-                                .update(cx, |_, window, _| {
-                                    let is_glass = glass_cfg.engine != GlassEngine::Solid;
-                                    let is_dark =
-                                        ThemeTokens::is_dark_mode(theme_mode, window.appearance());
-                                    window.set_background_appearance(settings_window_background(
-                                        is_glass,
-                                    ));
-                                    if let Ok(raw) =
-                                        raw_window_handle::HasWindowHandle::window_handle(window)
-                                    {
-                                        configure_settings_window(
-                                            raw.as_raw(),
-                                            is_glass,
-                                            is_dark,
-                                            glass_cfg.allow_screen_capture,
-                                        )
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .ok();
-                            if let Some(excluded) = settings_ex {
-                                ws_vis.update(cx, |ws, cx| {
-                                    ws.settings_capture_excluded = excluded;
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    });
-                }
-            }
-            if self.panel_window.is_some() {
-                self.reload_data(true);
-                schedule_preview_bubble_sync(cx.entity(), cx);
-            }
-            cx.notify();
+            self.sync_from_config(new_settings, visual_changed, cx);
         }
+    }
+
+    /// Applies committed `AppSettings` pushed down from `AppConfigStore` to the floating
+    /// MainPanel and PreviewBubble windows without touching `SettingsWindowView`.
+    pub fn sync_from_config(
+        &mut self,
+        mut new_settings: AppSettings,
+        visual_changed_hint: bool,
+        cx: &mut Context<Self>,
+    ) {
+        new_settings.glass = new_settings.glass.clamped();
+        let visual_changed = visual_changed_hint
+            || self.settings.theme != new_settings.theme
+            || self.settings.glass != new_settings.glass;
+        if self.settings == new_settings && !visual_changed {
+            return;
+        }
+
+        let old_locale = self.locale;
+        let old_paused = self.is_paused();
+        let prev_allow_capture = self.settings.glass.allow_screen_capture;
+        let layout_changed = self.settings.preview_mode != new_settings.preview_mode
+            || (self.settings.panel_width - new_settings.panel_width).abs() > 0.5
+            || (self.settings.panel_height - new_settings.panel_height).abs() > 0.5
+            || (self.settings.preview_width - new_settings.preview_width).abs() > 0.5;
+
+        self.settings = new_settings;
+        self.locale = resolve_locale(self.settings.language);
+        if self.locale != old_locale || self.is_paused() != old_paused {
+            self.request_tray_refresh();
+        }
+        if layout_changed && self.panel_window.is_some() {
+            let desired = effective_panel_size(&self.settings);
+            let displays = self.service.platform().current_displays();
+            let anchor_pos = Some((self.panel_bounds.origin.x, self.panel_bounds.origin.y));
+            let next_panel_rect = compute_panel_bounds(
+                snipark_domain::PanelPlacementMode::RememberLast,
+                desired,
+                None,
+                None,
+                anchor_pos,
+                &displays,
+            );
+            self.panel_bounds = next_panel_rect;
+            let preview_probe = compute_preview_bounds(
+                next_panel_rect,
+                100.0,
+                self.settings.preview_width,
+                220.0,
+                self.settings.preview_mode,
+                &displays,
+            );
+            self.preview_side = preview_probe.side;
+            let next_win_rect = inflate_for_shadow(next_panel_rect);
+            let scale = self.target_scale;
+            if self.settings.glass.engine != GlassEngine::Solid {
+                self.rebuild_panel_glass_image();
+            }
+            if let Some(panel_h) = self.panel_window {
+                cx.defer(move |cx| {
+                    let _ = panel_h.update(cx, |_, window, _| {
+                        window.resize(GpuiSize::new(
+                            px(next_win_rect.size.width),
+                            px(next_win_rect.size.height),
+                        ));
+                        if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                            position_floating_window(raw.as_raw(), next_win_rect, scale);
+                        }
+                    });
+                });
+            }
+        }
+        if visual_changed {
+            let entering_snapshot_compat = !prev_allow_capture
+                && self.settings.glass.allow_screen_capture
+                && self.settings.glass.engine != GlassEngine::Solid;
+            // Capture clean monitor snapshots BEFORE disabling WDA_EXCLUDEFROMCAPTURE so
+            // switching into Screenshot/Recording Compatibility mode never captures Snipark!
+            if entering_snapshot_compat
+                && cfg!(target_os = "windows")
+                && self.panel_window.is_some()
+            {
+                let displays = self.service.platform().current_displays();
+                let center = Point {
+                    x: self.panel_bounds.origin.x + self.panel_bounds.size.width * 0.5,
+                    y: self.panel_bounds.origin.y + self.panel_bounds.size.height * 0.5,
+                };
+                let disp = displays
+                    .iter()
+                    .find(|d| d.work_area.contains_point(center))
+                    .or_else(|| displays.iter().find(|d| d.is_primary))
+                    .or_else(|| displays.first());
+                if let Some(d) = disp {
+                    self.panel_monitor_backdrop =
+                        build_monitor_glass_backdrop(d.work_area, d.scale_factor);
+                }
+            }
+            match self.settings.theme {
+                snipark_domain::ThemeMode::Light => self.resolved_dark = false,
+                snipark_domain::ThemeMode::Dark => self.resolved_dark = true,
+                snipark_domain::ThemeMode::System => {}
+            }
+            self.rebuild_panel_glass_image();
+            self.rebuild_bubble_glass_image();
+            let panel_h = self.panel_window;
+            let preview_h = self.preview_window;
+            let glass_cfg = self.settings.glass;
+            let ws_vis = cx.entity();
+            if panel_h.is_some() || preview_h.is_some() {
+                cx.defer(move |cx| {
+                    if let Some(h) = panel_h {
+                        let panel_res = h
+                            .update(cx, |_, window, _| {
+                                let excluded = if let Ok(raw) =
+                                    raw_window_handle::HasWindowHandle::window_handle(window)
+                                {
+                                    configure_floating_window(raw.as_raw(), false, &glass_cfg)
+                                } else {
+                                    false
+                                };
+                                (window.appearance(), excluded)
+                            })
+                            .ok();
+                        if let Some((app, excluded)) = panel_res {
+                            ws_vis.update(cx, |ws, cx| {
+                                ws.panel_capture_excluded = excluded;
+                                ws.sync_resolved_appearance(app);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    if let Some(h) = preview_h {
+                        let preview_ex = h
+                            .update(cx, |_, window, _| {
+                                if let Ok(raw) =
+                                    raw_window_handle::HasWindowHandle::window_handle(window)
+                                {
+                                    configure_floating_window(raw.as_raw(), true, &glass_cfg)
+                                } else {
+                                    false
+                                }
+                            })
+                            .ok();
+                        if let Some(excluded) = preview_ex {
+                            ws_vis.update(cx, |ws, _| {
+                                ws.preview_capture_excluded = excluded;
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        if self.panel_window.is_some() {
+            self.reload_data(true);
+            schedule_preview_bubble_sync(cx.entity(), cx);
+        }
+        cx.notify();
     }
 
     pub fn return_translation_to_original(&mut self, cx: &mut Context<Self>) {
@@ -941,34 +783,25 @@ impl WorkspaceModel {
         };
 
         let ts = &self.settings.translation;
-        if ts.offline_only {
-            self.translation.set_state(TranslationViewState::Error {
-                message: t(self.locale, TextKey::PreviewTranslateOfflineBlocked).into(),
-                retryable: false,
-            });
-            cx.notify();
-            schedule_preview_bubble_sync(cx.entity(), cx);
-            return;
-        }
-
-        if !ts.enabled || ts.endpoint_url.trim().is_empty() {
-            self.translation.set_state(TranslationViewState::Error {
-                message: t(self.locale, TextKey::PreviewTranslateNotConfigured).into(),
-                retryable: false,
-            });
-            cx.notify();
-            schedule_preview_bubble_sync(cx.entity(), cx);
-            return;
-        }
-
-        if !ts.consent_accepted {
-            self.translation
-                .set_state(TranslationViewState::NeedsConsent {
-                    endpoint: ts.endpoint_url.clone(),
+        match crate::shared::translation::check_translation_preflight(ts, self.locale) {
+            crate::shared::translation::TranslationPreflight::OfflineBlocked(message)
+            | crate::shared::translation::TranslationPreflight::NotConfigured(message) => {
+                self.translation.set_state(TranslationViewState::Error {
+                    message,
+                    retryable: false,
                 });
-            cx.notify();
-            schedule_preview_bubble_sync(cx.entity(), cx);
-            return;
+                cx.notify();
+                schedule_preview_bubble_sync(cx.entity(), cx);
+                return;
+            }
+            crate::shared::translation::TranslationPreflight::NeedsConsent { endpoint } => {
+                self.translation
+                    .set_state(TranslationViewState::NeedsConsent { endpoint });
+                cx.notify();
+                schedule_preview_bubble_sync(cx.entity(), cx);
+                return;
+            }
+            crate::shared::translation::TranslationPreflight::Ready => {}
         }
 
         // D07 & T02: Sensitive items are blocked by default until explicit secondary confirmation
@@ -1242,6 +1075,7 @@ impl WorkspaceModel {
         {
             let _ = self.service.add_to_blacklist(&app.display_name);
             self.settings = self.service.settings();
+            self.notify_config_refreshed(cx);
             let msg = t_args(
                 self.locale,
                 TextKey::ToastBlacklistAdded,
@@ -1252,305 +1086,13 @@ impl WorkspaceModel {
     }
 }
 
-/// Top-level window coordinator driving MainPanelView, PreviewBubbleView, SettingsWindowView,
-/// native tray menu, global hotkeys, and background clipboard listener events.
-pub struct SniparkAppController;
-
-impl SniparkAppController {
-    pub fn bootstrap(
-        service: Arc<ClipboardService>,
-        data_dir: PathBuf,
-        listener_rx: Receiver<ListenerEvent>,
-        stop_flag: Arc<AtomicBool>,
-        event_wake: EventWake,
-        open_panel_on_start: bool,
-        cx: &mut App,
-    ) {
-        // Keep background tray + hotkey + clipboard listener alive indefinitely when all windows close
-        cx.set_quit_mode(QuitMode::Explicit);
-        cx.bind_keys([KeyBinding::new("escape", DismissPanel, None)]);
-
-        let workspace = cx.new(|_| WorkspaceModel::new(service.clone(), data_dir));
-
-        let (initial_locale, initial_status, initial_bindings, any_window_open, tray_dirty) = {
-            let ws = workspace.read(cx);
-            (
-                ws.locale,
-                ws.tray_status(),
-                ws.keybindings.clone(),
-                ws.any_window_open.clone(),
-                ws.tray_dirty.clone(),
-            )
-        };
-
-        let tray = NativeTrayController::new_with_wake(
-            initial_locale,
-            initial_status,
-            event_wake.notifier(),
-        );
-        let hotkeys = Rc::new(RefCell::new(NativeHotkeyController::new_with_wake(
-            event_wake.notifier(),
-        )));
-        let init_hk_err = hotkeys.borrow_mut().apply_profile(&initial_bindings).err();
-        workspace.update(cx, |ws, cx| {
-            ws.hotkeys = Some(hotkeys.clone());
-            ws.event_wake = Some(event_wake.clone());
-            if let Some(err) = init_hk_err {
-                let label = initial_bindings
-                    .primary_label(&err.command)
-                    .unwrap_or_else(|| "Ctrl+`".into());
-                let key = if err.unsupported {
-                    TextKey::ToastHotkeyUnsupported
-                } else {
-                    TextKey::ToastHotkeyRegFailed
-                };
-                tracing::warn!(
-                    "initial global hotkey apply failed for {:?} ({label}): {}",
-                    err.command,
-                    err.detail
-                );
-                let msg = t_args(ws.locale, key, &[("hotkey", &label)]);
-                ws.show_toast(msg, true, false, cx);
-            }
-        });
-
-        if open_panel_on_start {
-            open_or_toggle_panel(workspace.clone(), None, cx);
-        } else {
-            schedule_idle_memory_trim(workspace.clone(), cx);
-        }
-
-        // Idle-zero event pump:
-        // - When ALL windows are closed: parks on `event_wake.notified().await` (0 Hz, 0% CPU,
-        //   zero `WorkspaceModel` page touches so OS working-set trimming stays effective!).
-        // - When ANY window is open: polls every 16ms for outside-click dismiss, foreground
-        //   watchdog, and toast expiry.
-        let ws_poll = workspace.clone();
-        let stop_poll = stop_flag.clone();
-        cx.spawn(async move |cx| {
-            let mut tray = tray;
-            let mut outside_fg_ticks: u8 = 0;
-            let mut was_mouse_down = false;
-
-            while !stop_poll.load(Ordering::Relaxed) {
-                let win_open = any_window_open.load(Ordering::Acquire);
-                if win_open {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                } else {
-                    event_wake.notified().await;
-                }
-
-                if stop_poll.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // 1. Drain clipboard snapshots from native listener
-                let mut snapshots = Vec::new();
-                let mut had_read_err = false;
-                while let Ok(evt) = listener_rx.try_recv() {
-                    match evt {
-                        ListenerEvent::Snapshot(snap) => snapshots.push(snap),
-                        ListenerEvent::ReadFailed => had_read_err = true,
-                    }
-                }
-
-                // 2. Drain global hotkeys & tray actions
-                let hotkey_actions = hotkeys.borrow().poll_pressed();
-                let tray_actions = tray.poll_actions();
-                let refresh_tray_flag = tray_dirty.swap(false, Ordering::AcqRel);
-                let active_window_now = any_window_open.load(Ordering::Acquire);
-
-                let has_events = !snapshots.is_empty()
-                    || had_read_err
-                    || !hotkey_actions.is_empty()
-                    || !tray_actions.is_empty()
-                    || refresh_tray_flag;
-
-                // Fast idle path: never touch GPUI `App` or `WorkspaceModel` when asleep with no events.
-                if !has_events && !active_window_now {
-                    continue;
-                }
-
-                cx.update(|cx| {
-                    if has_events {
-                        for snap in snapshots {
-                            match service.ingest(snap) {
-                                Ok(IngestOutcome::Created(_))
-                                | Ok(IngestOutcome::Deduplicated(_)) => {
-                                    ws_poll.update(cx, |ws, cx| {
-                                        ws.last_read_error = false;
-                                        // Only keep in-memory entry list hydrated while panel is open
-                                        if ws.panel_window.is_some() {
-                                            ws.reload_data(true);
-                                            cx.notify();
-                                            schedule_preview_bubble_sync(cx.entity(), cx);
-                                        }
-                                    });
-                                }
-                                Ok(IngestOutcome::SkippedSizeExceeded { .. }) => {
-                                    ws_poll.update(cx, |ws, cx| {
-                                        let msg = t(ws.locale, TextKey::ToastSizeFuseSkipped);
-                                        ws.show_toast(msg, false, false, cx);
-                                    });
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    tracing::warn!("clipboard ingest error: {err}");
-                                }
-                            }
-                        }
-
-                        if had_read_err {
-                            service.record_read_failure();
-                            ws_poll.update(cx, |ws, _| {
-                                ws.last_read_error = true;
-                                ws.request_tray_refresh();
-                            });
-                        }
-
-                        for action in hotkey_actions {
-                            match action {
-                                snipark_platform::hotkey::GlobalHotkeyAction::TogglePanel => {
-                                    open_or_toggle_panel(ws_poll.clone(), None, cx);
-                                }
-                                snipark_platform::hotkey::GlobalHotkeyAction::OpenCategory(cid) => {
-                                    open_or_toggle_panel(
-                                        ws_poll.clone(),
-                                        Some(CategoryFilter::Custom(cid)),
-                                        cx,
-                                    );
-                                }
-                            }
-                        }
-
-                        for action in tray_actions {
-                            match action {
-                                TrayAction::OpenPanel => {
-                                    open_or_toggle_panel(ws_poll.clone(), None, cx);
-                                }
-                                TrayAction::Pause5m => {
-                                    let _ = service.pause_capture(Some(5));
-                                    sync_after_pause_change(&ws_poll, cx);
-                                }
-                                TrayAction::Pause15m => {
-                                    let _ = service.pause_capture(Some(15));
-                                    sync_after_pause_change(&ws_poll, cx);
-                                }
-                                TrayAction::Pause60m => {
-                                    let _ = service.pause_capture(Some(60));
-                                    sync_after_pause_change(&ws_poll, cx);
-                                }
-                                TrayAction::PauseManual => {
-                                    let _ = service.pause_capture(None);
-                                    sync_after_pause_change(&ws_poll, cx);
-                                }
-                                TrayAction::Resume => {
-                                    let _ = service.resume_capture();
-                                    sync_after_pause_change(&ws_poll, cx);
-                                }
-                                TrayAction::OpenSettings => {
-                                    open_settings_window(ws_poll.clone(), cx);
-                                }
-                                TrayAction::Quit => {
-                                    stop_poll.store(true, Ordering::Relaxed);
-                                    event_wake.notify();
-                                    service.shutdown_checkpoint();
-                                    cx.quit();
-                                    return;
-                                }
-                            }
-                        }
-                    }
-
-                    let do_tray_refresh =
-                        refresh_tray_flag || tray_dirty.swap(false, Ordering::AcqRel);
-                    if do_tray_refresh {
-                        let (locale, status) = {
-                            let ws = ws_poll.read(cx);
-                            (ws.locale, ws.tray_status())
-                        };
-                        tray.update(locale, status);
-                    }
-
-                    if !any_window_open.load(Ordering::Acquire) {
-                        outside_fg_ticks = 0;
-                        was_mouse_down = false;
-                        return;
-                    }
-
-                    // Expire toasts while any window is open
-                    ws_poll.update(cx, |ws, cx| {
-                        if ws.expire_toast_if_needed() {
-                            cx.notify();
-                        }
-                    });
-
-                    // OS-authoritative click-outside + foreground watchdog (D15 / D17):
-                    // 1) Immediate dismiss on any fresh pointer press outside the visible floating
-                    //    cards (handles transparent shadow apron, desktop, taskbar, elevated apps).
-                    // 2) Foreground ownership check catches Alt+Tab / Win+D / keyboard switches.
-                    let (watch_tokens, can_auto_dismiss) = {
-                        let ws = ws_poll.read(cx);
-                        let past_settle = ws
-                            .last_open_instant
-                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(160));
-                        let eligible = ws.panel_window.is_some()
-                            && !ws.opening_panel
-                            && !ws.panel_dragging
-                            && !ws.settings.pinned_window
-                            && past_settle;
-                        if eligible {
-                            (ws.floating_window_tokens(), true)
-                        } else {
-                            (Vec::new(), false)
-                        }
-                    };
-
-                    if can_auto_dismiss && !watch_tokens.is_empty() {
-                        let (btn_down, cursor_outside) =
-                            sample_floating_pointer_click(&watch_tokens, GLASS_SHADOW_PAD);
-                        let fresh_outside_click = btn_down && !was_mouse_down && cursor_outside;
-                        was_mouse_down = btn_down;
-
-                        if fresh_outside_click {
-                            outside_fg_ticks = 0;
-                            let trim_gen = ws_poll.update(cx, |ws, cx| {
-                                close_panel_and_preview(ws, false, cx);
-                                ws.bump_idle_trim_generation()
-                            });
-                            spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
-                        } else if !is_any_floating_window_foreground(&watch_tokens) {
-                            outside_fg_ticks = outside_fg_ticks.saturating_add(1);
-                            if outside_fg_ticks >= 2 {
-                                outside_fg_ticks = 0;
-                                let trim_gen = ws_poll.update(cx, |ws, cx| {
-                                    close_panel_and_preview(ws, false, cx);
-                                    ws.bump_idle_trim_generation()
-                                });
-                                spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
-                            }
-                        } else {
-                            outside_fg_ticks = 0;
-                        }
-                    } else {
-                        outside_fg_ticks = 0;
-                        was_mouse_down = false;
-                    }
-                });
-            }
-        })
-        .detach();
+/// Invokes the host-wired callback to open the Settings window without `clipboard/`
+/// importing `settings/` directly.
+pub fn request_open_settings(workspace: &Entity<WorkspaceModel>, cx: &mut App) {
+    let cb = workspace.read(cx).host_callbacks.on_open_settings.clone();
+    if let Some(cb) = cb {
+        cb(cx);
     }
-}
-
-fn sync_after_pause_change(workspace: &Entity<WorkspaceModel>, cx: &mut App) {
-    workspace.update(cx, |ws, cx| {
-        ws.settings = ws.service.settings();
-        ws.request_tray_refresh();
-        cx.notify();
-    });
 }
 
 /// ALWAYS closes a sibling window handle asynchronously via `cx.defer` so Win32 `DestroyWindow`
@@ -1635,77 +1177,6 @@ fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance
     }
 }
 
-/// Resolves floating MainPanel/PreviewBubble adaptive dark vs light polarity from desktop
-/// backdrop luminance (Apple Liquid Glass adaptive legibility).
-///
-/// - Explicit `Light` / `Dark` user choices always override backdrop luminance.
-/// - In `System` mode with a backdrop luminance sample:
-///   - When dragging (`prev_dark = Some(prev)`): uses `[0.40, 0.54]` hysteresis to prevent flicker.
-///   - On open/appearance sync (`prev_dark = None`): `< 0.44` -> Dark glass + white text,
-///     `> 0.58` -> Light glass + dark ink, mid-tones fall back to `os_dark`.
-pub fn resolve_adaptive_panel_dark(
-    theme_mode: snipark_domain::ThemeMode,
-    backdrop_luma: Option<f32>,
-    os_dark: bool,
-    prev_dark: Option<bool>,
-) -> bool {
-    match theme_mode {
-        snipark_domain::ThemeMode::Light => false,
-        snipark_domain::ThemeMode::Dark => true,
-        snipark_domain::ThemeMode::System => {
-            let Some(luma) = backdrop_luma else {
-                return os_dark;
-            };
-            if let Some(prev) = prev_dark {
-                if !prev && luma < 0.40 {
-                    true
-                } else if prev && luma > 0.54 {
-                    false
-                } else {
-                    prev
-                }
-            } else if luma < 0.44 {
-                true
-            } else if luma > 0.58 {
-                false
-            } else {
-                os_dark
-            }
-        }
-    }
-}
-
-pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = is_glass;
-        // Transparent DirectComposition swapchain on Windows (zero Acrylic lag, identical to
-        // MainPanel) so both Liquid Glass and Solid modes render smooth 18px antialiased rounded
-        // corners + soft drop shadow consistently across Windows 10 and Windows 11.
-        WindowBackgroundAppearance::Transparent
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !is_glass {
-            WindowBackgroundAppearance::Opaque
-        } else if snipark_platform::has_native_liquid_glass() {
-            // macOS 26+ attaches native NSGlassEffectView directly; avoid stacking GPUI's
-            // NSVisualEffectView (`Blurred`) underneath it.
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Blurred
-        }
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        if is_glass {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        }
-    }
-}
-
 pub fn close_panel_and_preview_from(
     ws: &mut WorkspaceModel,
     current_window: Option<&mut Window>,
@@ -1747,7 +1218,7 @@ pub fn close_panel_and_preview_from(
     ws.entries.shrink_to_fit();
     ws.source_facets.clear();
     ws.source_facets.shrink_to_fit();
-    if ws.settings_window.is_none() {
+    if !ws.settings_window_open.load(Ordering::Acquire) {
         ws.custom_categories.clear();
         ws.custom_categories.shrink_to_fit();
     }
@@ -2392,6 +1863,7 @@ pub fn handle_panel_window_moved(
                 ws.settings.last_window_pos =
                     Some((ws.panel_bounds.origin.x, ws.panel_bounds.origin.y));
                 let _ = ws.service.update_settings(ws.settings.clone(), false);
+                ws.notify_config_refreshed(cx);
                 let displays = ws.service.platform().current_displays();
                 let probe = compute_preview_bounds(
                     ws.panel_bounds,
@@ -2695,152 +2167,19 @@ pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &m
     .detach();
 }
 
-pub fn open_settings_window(workspace: Entity<WorkspaceModel>, cx: &mut App) {
-    if let Some(existing) = workspace.read(cx).settings_window {
-        let ok = existing.update(cx, |_, window, _| {
-            window.activate_window();
-        });
-        if ok.is_ok() {
-            cx.activate(true);
-            return;
-        }
-    }
-
-    let shadow_pad = if cfg!(target_os = "windows") {
-        GLASS_SHADOW_PAD * 2.0
-    } else {
-        0.0
-    };
-    let bounds = Bounds::centered(
-        None,
-        gpui::size(px(840.0 + shadow_pad), px(600.0 + shadow_pad)),
-        cx,
-    );
-    let center_pt = Point {
-        x: bounds.center().x.as_f32(),
-        y: bounds.center().y.as_f32(),
-    };
-    let ws_clone = workspace.clone();
-    let (title, is_glass, theme_mode, allow_screen_capture, initial_luma) =
-        workspace.update(cx, |ws, _| {
-            let win_rect = Rect::new(
-                bounds.origin.x.as_f32(),
-                bounds.origin.y.as_f32(),
-                bounds.size.width.as_f32(),
-                bounds.size.height.as_f32(),
-            );
-            if cfg!(target_os = "windows") {
-                let displays = ws.service.platform().current_displays();
-                let target_disp = displays
-                    .iter()
-                    .find(|d| d.work_area.contains_point(center_pt))
-                    .or_else(|| displays.iter().find(|d| d.is_primary))
-                    .or_else(|| displays.first());
-                ws.settings_monitor_backdrop = target_disp
-                    .and_then(|d| build_monitor_glass_backdrop(d.work_area, d.scale_factor));
-            } else {
-                ws.settings_monitor_backdrop = None;
-            }
-            let luma = ws
-                .settings_monitor_backdrop
-                .as_ref()
-                .map(|m| m.measure_region_luminance(win_rect));
-            ws.custom_categories = ws.service.list_custom_categories().unwrap_or_default();
-            (
-                t(ws.locale, TextKey::SettingsTitle),
-                ws.settings.glass.engine != GlassEngine::Solid,
-                ws.settings.theme,
-                ws.settings.glass.allow_screen_capture,
-                luma,
-            )
-        });
-    let window_background = settings_window_background(is_glass);
-
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: (!cfg!(target_os = "windows"))
-                .then(|| GpuiSize::new(px(720.0), px(520.0))),
-            titlebar: Some(gpui::TitlebarOptions {
-                title: Some(title.into()),
-                appears_transparent: true,
-                traffic_light_position: Some(GpuiPoint::new(px(16.0), px(15.0))),
-            }),
-            focus: true,
-            show: true,
-            kind: WindowKind::Normal,
-            is_movable: true,
-            is_resizable: !cfg!(target_os = "windows"),
-            is_minimizable: true,
-            window_background,
-            ..Default::default()
-        },
-        move |window, cx| {
-            let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
-            let is_dark = if is_glass {
-                resolve_adaptive_panel_dark(theme_mode, initial_luma, os_dark, None)
-            } else {
-                os_dark
-            };
-            window.set_background_appearance(settings_window_background(is_glass));
-            let mut settings_token = None;
-            let mut settings_excluded = false;
-            if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                let raw_handle = raw.as_raw();
-                settings_excluded =
-                    configure_settings_window(raw_handle, is_glass, is_dark, allow_screen_capture);
-                settings_token = native_window_token(raw_handle);
-            }
-            #[cfg(target_os = "windows")]
-            window.bounds_changed(cx);
-            let handle = window.window_handle();
-            ws_clone.update(cx, |ws, _| {
-                ws.settings_window = Some(handle);
-                ws.sync_window_open_flag();
-                ws.settings_native_token = settings_token;
-                ws.settings_capture_excluded = settings_excluded;
-            });
-            cx.new(|cx| SettingsWindowView::new(ws_clone.clone(), window, cx))
-        },
-    )
-    .detach_and_log_err(cx);
-    cx.activate(true);
-}
-
-/// Unified cleanup path invoked whenever the Settings window closes.
-pub fn cleanup_settings_window_closed(
-    workspace: &Entity<WorkspaceModel>,
-    restore_hotkeys: bool,
-    cx: &mut App,
-) {
-    let trim_gen = workspace.update(cx, |ws, _| {
-        if restore_hotkeys {
-            ws.resume_global_hotkeys();
-        }
-        ws.settings_window = None;
-        ws.settings_native_token = None;
-        ws.settings_capture_excluded = false;
-        ws.settings_monitor_backdrop = None;
-        ws.sync_window_open_flag();
-        if !ws.has_any_window_open() {
-            ws.custom_categories.clear();
-            ws.custom_categories.shrink_to_fit();
-            ws.service.release_idle_memory();
-        }
-        ws.bump_idle_trim_generation()
-    });
-    spawn_idle_memory_trim(workspace.clone(), trim_gen, cx);
-}
-
 #[cfg(test)]
 mod tests {
+    use std::task::Poll;
+
     use chrono::Utc;
+    use gpui::Keystroke;
     use snipark_domain::{
         ContentKind, Entry, EntryId, ImageAttachment, PlacementSide, PreviewDisplayMode,
         Representation,
     };
 
     use super::*;
+    use crate::shared::event_wake::keystroke_to_chord;
 
     fn sample_entry(kind: ContentKind, char_count: usize, line_count: usize) -> Entry {
         let now = Utc::now();
@@ -2862,6 +2201,7 @@ mod tests {
             representations: Vec::new(),
             occurrences: Vec::new(),
             category_ids: Vec::new(),
+            ocr_text: None,
         }
     }
 
@@ -3029,45 +2369,6 @@ mod tests {
             let (fx, fy) = compute_open_anchor(mode, Some(caret), Some(cursor), panel);
             assert!((fx - 0.5).abs() < 0.001);
             assert!((fy - 0.5).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn settings_window_background_matches_platform_glass_contract() {
-        #[cfg(target_os = "windows")]
-        {
-            assert!(matches!(
-                settings_window_background(false),
-                WindowBackgroundAppearance::Transparent
-            ));
-            assert!(matches!(
-                settings_window_background(true),
-                WindowBackgroundAppearance::Transparent
-            ));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            assert!(matches!(
-                settings_window_background(false),
-                WindowBackgroundAppearance::Opaque
-            ));
-            let expected = if snipark_platform::has_native_liquid_glass() {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Blurred
-            };
-            assert_eq!(settings_window_background(true), expected);
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            assert!(matches!(
-                settings_window_background(false),
-                WindowBackgroundAppearance::Opaque
-            ));
-            assert!(matches!(
-                settings_window_background(true),
-                WindowBackgroundAppearance::Blurred
-            ));
         }
     }
 

@@ -1,13 +1,29 @@
+pub mod capture_os;
 pub mod hotkey;
 pub mod icon;
 pub mod single_instance;
 pub mod tray;
 
 #[cfg(target_os = "windows")]
+mod windows_capture;
+
+#[cfg(target_os = "windows")]
 mod windows_impl;
+
+#[cfg(target_os = "windows")]
+mod windows_ocr;
+
+#[cfg(target_os = "macos")]
+mod macos_capture;
 
 #[cfg(target_os = "macos")]
 mod macos_impl;
+
+#[cfg(target_os = "macos")]
+mod macos_ocr;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+mod linux_capture;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod linux_impl;
@@ -22,6 +38,11 @@ use raw_window_handle::RawWindowHandle;
 use snipark_application::PlatformClipboardBridge;
 use snipark_domain::ClipboardSnapshot;
 
+pub use capture_os::{
+    configure_capture_overlay_window, configure_pin_window, create_native_ocr_engine,
+    create_save_file_dialog_port, create_screen_capture_port, write_png_to_os_clipboard,
+    write_text_to_os_clipboard,
+};
 pub use hotkey::NativeHotkeyController;
 pub use single_instance::SingleInstanceGuard;
 pub use tray::{NativeTrayController, TrayAction, TrayStatus};

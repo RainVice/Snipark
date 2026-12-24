@@ -1,0 +1,872 @@
+use std::sync::{Arc, OnceLock};
+
+use crate::annotation::{AnnotationDocument, AnnotationKind, RgbaColor};
+use crate::model::PixelBuffer;
+
+/// Optional host text rasterizer override for testing or custom font engines.
+/// When `None` is passed to [`flatten_annotations`], the built-in system font rasterizer
+/// (`resvg` + OS system fonts) renders full CJK/Latin glyphs crisply at original pixel resolution.
+pub trait TextRasterizer {
+    fn draw_text(
+        &self,
+        canvas: &mut PixelBuffer,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_size: f32,
+        color: RgbaColor,
+    );
+}
+
+/// Flattens all vector annotations onto a copy of `base` strictly in original physical pixel space (`G03`).
+/// `SolidRedact` renders fully opaque flat blocks so sensitive content cannot be recovered.
+pub fn flatten_annotations(
+    base: &PixelBuffer,
+    doc: &AnnotationDocument,
+    text_rasterizer: Option<&dyn TextRasterizer>,
+) -> PixelBuffer {
+    let mut out = base.clone();
+    for item in &doc.items {
+        match &item.kind {
+            AnnotationKind::Mosaic {
+                x0,
+                y0,
+                x1,
+                y1,
+                block_size,
+            } => {
+                apply_mosaic(&mut out, *x0, *y0, *x1, *y1, (*block_size).max(4));
+            }
+            AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
+                let opaque = RgbaColor::rgb(item.color.r, item.color.g, item.color.b);
+                fill_rect(&mut out, *x0, *y0, *x1, *y1, opaque);
+            }
+            AnnotationKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled,
+            } => {
+                if *filled {
+                    fill_rect(&mut out, *x0, *y0, *x1, *y1, item.color);
+                } else {
+                    stroke_rect(&mut out, *x0, *y0, *x1, *y1, item.stroke_width, item.color);
+                }
+            }
+            AnnotationKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled,
+            } => {
+                draw_ellipse(
+                    &mut out,
+                    *x0,
+                    *y0,
+                    *x1,
+                    *y1,
+                    item.stroke_width,
+                    *filled,
+                    item.color,
+                );
+            }
+            AnnotationKind::Line { x0, y0, x1, y1 } => {
+                draw_thick_line(&mut out, *x0, *y0, *x1, *y1, item.stroke_width, item.color);
+            }
+            AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+                draw_arrow(&mut out, *x0, *y0, *x1, *y1, item.stroke_width, item.color);
+            }
+            AnnotationKind::Brush { points } => {
+                draw_polyline(&mut out, points, item.stroke_width, item.color);
+            }
+            AnnotationKind::Highlighter { points } => {
+                let hi = RgbaColor::rgba(item.color.r, item.color.g, item.color.b, 92);
+                draw_polyline(&mut out, points, (item.stroke_width * 3.5).max(12.0), hi);
+            }
+            AnnotationKind::Counter {
+                x,
+                y,
+                number,
+                radius,
+            } => {
+                draw_counter(&mut out, *x, *y, *radius, *number, item.color);
+            }
+            AnnotationKind::Text {
+                x,
+                y,
+                text,
+                font_size,
+            } => {
+                if let Some(raster) = text_rasterizer {
+                    raster.draw_text(&mut out, *x, *y, text, *font_size, item.color);
+                } else if !draw_system_font_text(&mut out, *x, *y, text, *font_size, item.color) {
+                    draw_builtin_ascii_text(&mut out, *x, *y, text, *font_size, item.color);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a `(2*radius + 1) x (2*radius + 1)` pixel patch centered on `(cx, cy)` for the magnifier loupe.
+pub fn extract_magnifier_patch(
+    src: &PixelBuffer,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+) -> (PixelBuffer, RgbaColor) {
+    let r = radius.clamp(2, 24);
+    let side = (r * 2 + 1) as u32;
+    let mut patch = PixelBuffer::solid(side, side, 16, 18, 24, 255);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let sx = cx + dx;
+            let sy = cy + dy;
+            if sx >= 0 && sy >= 0 && sx < src.width as i32 && sy < src.height as i32 {
+                let px = src.sample_rgba(sx, sy);
+                let di = (((dy + r) as u32) * side + ((dx + r) as u32)) as usize * 4;
+                patch.rgba[di..di + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    let center = src.sample_rgba(cx, cy);
+    (
+        patch,
+        RgbaColor::rgba(center[0], center[1], center[2], center[3]),
+    )
+}
+
+#[inline]
+fn blend_pixel(buf: &mut PixelBuffer, x: i32, y: i32, color: RgbaColor, coverage: f32) {
+    if x < 0 || y < 0 || x >= buf.width as i32 || y >= buf.height as i32 {
+        return;
+    }
+    let src_a = ((color.a as f32 / 255.0) * coverage).clamp(0.0, 1.0);
+    if src_a <= 0.001 {
+        return;
+    }
+    let idx = (y as usize * buf.width as usize + x as usize) * 4;
+    if src_a >= 0.999 {
+        buf.rgba[idx] = color.r;
+        buf.rgba[idx + 1] = color.g;
+        buf.rgba[idx + 2] = color.b;
+        buf.rgba[idx + 3] = 255;
+        return;
+    }
+    let inv_a = 1.0 - src_a;
+    buf.rgba[idx] = (color.r as f32 * src_a + buf.rgba[idx] as f32 * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    buf.rgba[idx + 1] = (color.g as f32 * src_a + buf.rgba[idx + 1] as f32 * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    buf.rgba[idx + 2] = (color.b as f32 * src_a + buf.rgba[idx + 2] as f32 * inv_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    buf.rgba[idx + 3] = 255;
+}
+
+fn fill_rect(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, color: RgbaColor) {
+    let lx = x0.min(x1).floor().max(0.0) as i32;
+    let rx = x0.max(x1).ceil().min(buf.width as f32) as i32;
+    let ty = y0.min(y1).floor().max(0.0) as i32;
+    let by = y0.max(y1).ceil().min(buf.height as f32) as i32;
+    for y in ty..by {
+        for x in lx..rx {
+            blend_pixel(buf, x, y, color, 1.0);
+        }
+    }
+}
+
+fn stroke_rect(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    color: RgbaColor,
+) {
+    let lx = x0.min(x1);
+    let rx = x0.max(x1);
+    let ty = y0.min(y1);
+    let by = y0.max(y1);
+    draw_thick_line(buf, lx, ty, rx, ty, stroke, color);
+    draw_thick_line(buf, rx, ty, rx, by, stroke, color);
+    draw_thick_line(buf, rx, by, lx, by, stroke, color);
+    draw_thick_line(buf, lx, by, lx, ty, stroke, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ellipse(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    filled: bool,
+    color: RgbaColor,
+) {
+    let rx = ((x1 - x0).abs() * 0.5).max(1.0);
+    let ry = ((y1 - y0).abs() * 0.5).max(1.0);
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let half_s = (stroke * 0.5).max(0.5);
+
+    let min_x = (cx - rx - half_s - 2.0).floor().max(0.0) as i32;
+    let max_x = (cx + rx + half_s + 2.0).ceil().min(buf.width as f32) as i32;
+    let min_y = (cy - ry - half_s - 2.0).floor().max(0.0) as i32;
+    let max_y = (cy + ry + half_s + 2.0).ceil().min(buf.height as f32) as i32;
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let nx = (x as f32 + 0.5 - cx) / rx;
+            let ny = (y as f32 + 0.5 - cy) / ry;
+            let norm = (nx * nx + ny * ny).sqrt();
+            // Approximate pixel distance from ellipse perimeter
+            let grad_len = (nx * nx / (rx * rx) + ny * ny / (ry * ry)).sqrt().max(1e-5);
+            let signed_dist = (norm - 1.0) / grad_len;
+            let cov = if filled {
+                (0.5 - signed_dist).clamp(0.0, 1.0)
+            } else {
+                (half_s + 0.5 - signed_dist.abs()).clamp(0.0, 1.0)
+            };
+            if cov > 0.01 {
+                blend_pixel(buf, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn draw_disc(buf: &mut PixelBuffer, cx: f32, cy: f32, radius: f32, color: RgbaColor) {
+    let min_x = (cx - radius - 1.5).floor().max(0.0) as i32;
+    let max_x = (cx + radius + 1.5).ceil().min(buf.width as f32) as i32;
+    let min_y = (cy - radius - 1.5).floor().max(0.0) as i32;
+    let max_y = (cy + radius + 1.5).ceil().min(buf.height as f32) as i32;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                blend_pixel(buf, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn draw_thick_line(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    color: RgbaColor,
+) {
+    let half = (stroke * 0.5).max(0.5);
+    let min_x = (x0.min(x1) - half - 1.5).floor().max(0.0) as i32;
+    let max_x = (x0.max(x1) + half + 1.5).ceil().min(buf.width as f32) as i32;
+    let min_y = (y0.min(y1) - half - 1.5).floor().max(0.0) as i32;
+    let max_y = (y0.max(y1) + half + 1.5).ceil().min(buf.height as f32) as i32;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len_sq = vx * vx + vy * vy;
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let t = if len_sq > 1e-4 {
+                (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + t * vx;
+            let cy = y0 + t * vy;
+            let d = ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt();
+            let cov = (half + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                blend_pixel(buf, x, y, color, cov);
+            }
+        }
+    }
+}
+
+fn draw_polyline(buf: &mut PixelBuffer, points: &[(f32, f32)], stroke: f32, color: RgbaColor) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        draw_disc(buf, points[0].0, points[0].1, stroke * 0.5, color);
+        return;
+    }
+    for win in points.windows(2) {
+        draw_thick_line(buf, win[0].0, win[0].1, win[1].0, win[1].1, stroke, color);
+    }
+}
+
+fn draw_arrow(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke: f32,
+    color: RgbaColor,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head_len = (stroke * 4.5).clamp(12.0, 34.0).min(len * 0.65);
+    let head_half_w = head_len * 0.58;
+
+    let shaft_end_x = x1 - ux * (head_len * 0.72);
+    let shaft_end_y = y1 - uy * (head_len * 0.72);
+    draw_thick_line(buf, x0, y0, shaft_end_x, shaft_end_y, stroke, color);
+
+    let px = -uy;
+    let py = ux;
+    let p1 = (x1, y1);
+    let p2 = (
+        x1 - ux * head_len + px * head_half_w,
+        y1 - uy * head_len + py * head_half_w,
+    );
+    let p3 = (
+        x1 - ux * head_len - px * head_half_w,
+        y1 - uy * head_len - py * head_half_w,
+    );
+    fill_triangle(buf, p1, p2, p3, color);
+}
+
+fn fill_triangle(
+    buf: &mut PixelBuffer,
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+    color: RgbaColor,
+) {
+    let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as i32;
+    let max_x = a.0.max(b.0).max(c.0).ceil().min(buf.width as f32) as i32;
+    let min_y = a.1.min(b.1).min(c.1).floor().max(0.0) as i32;
+    let max_y = a.1.max(b.1).max(c.1).ceil().min(buf.height as f32) as i32;
+
+    let edge = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| -> f32 {
+        (r.0 - p.0) * (q.1 - p.1) - (r.1 - p.1) * (q.0 - p.0)
+    };
+    let area = edge(a, b, c);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let p = (x as f32 + 0.5, y as f32 + 0.5);
+            let w0 = edge(b, c, p) * sign;
+            let w1 = edge(c, a, p) * sign;
+            let w2 = edge(a, b, p) * sign;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                blend_pixel(buf, x, y, color, 1.0);
+            }
+        }
+    }
+}
+
+fn apply_mosaic(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, block: u32) {
+    let lx = x0.min(x1).floor().max(0.0) as u32;
+    let rx = x0.max(x1).ceil().min(buf.width as f32) as u32;
+    let ty = y0.min(y1).floor().max(0.0) as u32;
+    let by = y0.max(y1).ceil().min(buf.height as f32) as u32;
+    if lx >= rx || ty >= by {
+        return;
+    }
+
+    let mut y = ty;
+    while y < by {
+        let bh = (by - y).min(block);
+        let mut x = lx;
+        while x < rx {
+            let bw = (rx - x).min(block);
+            let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
+            for py in y..y + bh {
+                for px in x..x + bw {
+                    let i = (py as usize * buf.width as usize + px as usize) * 4;
+                    sr += buf.rgba[i] as u64;
+                    sg += buf.rgba[i + 1] as u64;
+                    sb += buf.rgba[i + 2] as u64;
+                    count += 1;
+                }
+            }
+            if let (Some(ar), Some(ag), Some(ab)) = (
+                sr.checked_div(count),
+                sg.checked_div(count),
+                sb.checked_div(count),
+            ) {
+                let (ar, ag, ab) = (ar as u8, ag as u8, ab as u8);
+                for py in y..y + bh {
+                    for px in x..x + bw {
+                        let i = (py as usize * buf.width as usize + px as usize) * 4;
+                        buf.rgba[i] = ar;
+                        buf.rgba[i + 1] = ag;
+                        buf.rgba[i + 2] = ab;
+                        buf.rgba[i + 3] = 255;
+                    }
+                }
+            }
+            x += block;
+        }
+        y += block;
+    }
+}
+
+fn draw_counter(
+    buf: &mut PixelBuffer,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    number: u32,
+    color: RgbaColor,
+) {
+    draw_disc(buf, cx, cy, radius + 1.5, RgbaColor::rgb(255, 255, 255));
+    draw_disc(buf, cx, cy, radius, color);
+    let label = number.to_string();
+    let luma = 0.299 * color.r as f32 + 0.587 * color.g as f32 + 0.114 * color.b as f32;
+    let ink = if luma > 180.0 {
+        RgbaColor::rgb(17, 24, 39)
+    } else {
+        RgbaColor::rgb(255, 255, 255)
+    };
+    let font_size = (radius * 1.15).max(10.0);
+    let scale = (font_size / 7.0).max(1.0);
+    let text_w = label.len() as f32 * 6.0 * scale - scale;
+    let text_h = 7.0 * scale;
+    draw_builtin_ascii_text(
+        buf,
+        cx - text_w * 0.5,
+        cy - text_h * 0.5,
+        &label,
+        font_size,
+        ink,
+    );
+}
+
+/// Crisp 5x7 bitmap fallback font for counter digits and headless ASCII text rendering.
+fn draw_builtin_ascii_text(
+    buf: &mut PixelBuffer,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_size: f32,
+    color: RgbaColor,
+) {
+    let scale = (font_size / 7.0).round().max(1.0) as i32;
+    let mut cur_x = x.round() as i32;
+    let mut cur_y = y.round() as i32;
+    let origin_x = cur_x;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            cur_x = origin_x;
+            cur_y += 9 * scale;
+            continue;
+        }
+        let glyph = glyph_5x7(ch);
+        for (row_idx, &bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            blend_pixel(
+                                buf,
+                                cur_x + col * scale + sx,
+                                cur_y + row_idx as i32 * scale + sy,
+                                color,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cur_x += 6 * scale;
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        ' ' => [0; 7],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
+        ':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
+        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        _ => [
+            0b11110, 0b10010, 0b10010, 0b10010, 0b10010, 0b10010, 0b11110,
+        ],
+    }
+}
+
+fn system_font_db() -> Arc<resvg::usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+    .clone()
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders text (including CJK, symbols, and Latin) via the system font database and `resvg`.
+/// Returns `false` if no system fonts are installed so the caller can fall back to the 5×7 bitmap.
+fn draw_system_font_text(
+    canvas: &mut PixelBuffer,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_size: f32,
+    color: RgbaColor,
+) -> bool {
+    if text.is_empty() || canvas.width == 0 || canvas.height == 0 {
+        return true;
+    }
+    let fontdb = system_font_db();
+    if fontdb.is_empty() {
+        return false;
+    }
+
+    let fs = font_size.clamp(10.0, 256.0);
+    let line_h = fs * 1.32;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return true;
+    }
+
+    let pad = 6i32;
+    let ox = (x.floor() as i32 - pad).clamp(0, canvas.width as i32 - 1);
+    let oy = (y.floor() as i32 - pad).clamp(0, canvas.height as i32 - 1);
+    let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+    let est_w = ((max_chars * fs * 1.15) + fs * 2.0).ceil() as i32 + pad * 2;
+    let est_h = ((lines.len() as f32 * line_h) + fs * 0.8).ceil() as i32 + pad * 2;
+
+    let avail_w = (canvas.width as i32 - ox).max(0);
+    let avail_h = (canvas.height as i32 - oy).max(0);
+    let pw = est_w.min(avail_w).clamp(1, 4096) as u32;
+    let ph = est_h.min(avail_h).clamp(1, 4096) as u32;
+
+    let local_x = x - ox as f32;
+    let local_y = y - oy as f32;
+    let fill_hex = color.to_hex();
+    let opacity = (color.a as f32 / 255.0).clamp(0.0, 1.0);
+    let families = "PingFang SC, Hiragino Sans GB, Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC, WenQuanYi Zen Hei, Segoe UI, SF Pro Text, Helvetica Neue, DejaVu Sans, sans-serif";
+
+    let mut tspans = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let baseline_y = local_y + fs * 0.92 + (idx as f32) * line_h;
+        let esc = escape_xml(line);
+        // Subtle dark offset copy for high contrast over bright captures
+        tspans.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#000000\" fill-opacity=\"{:.2}\" font-family=\"{}\" font-size=\"{:.1}\" font-weight=\"600\" xml:space=\"preserve\">{}</text>",
+            local_x + 1.0,
+            baseline_y + 1.0,
+            opacity * 0.55,
+            families,
+            fs,
+            esc
+        ));
+        tspans.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{}\" fill-opacity=\"{:.2}\" font-family=\"{}\" font-size=\"{:.1}\" font-weight=\"600\" xml:space=\"preserve\">{}</text>",
+            local_x, baseline_y, fill_hex, opacity, families, fs, esc
+        ));
+    }
+
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw}\" height=\"{ph}\" viewBox=\"0 0 {pw} {ph}\">{tspans}</svg>"
+    );
+    let opts = resvg::usvg::Options {
+        fontdb,
+        ..Default::default()
+    };
+    let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opts) else {
+        return false;
+    };
+    let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(pw, ph) else {
+        return false;
+    };
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+
+    let src = pixmap.data();
+    let mut painted_any = false;
+    for py in 0..ph as usize {
+        let dy = oy as usize + py;
+        if dy >= canvas.height as usize {
+            break;
+        }
+        for px in 0..pw as usize {
+            let dx = ox as usize + px;
+            if dx >= canvas.width as usize {
+                break;
+            }
+            let si = (py * pw as usize + px) * 4;
+            let sa = src[si + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            painted_any = true;
+            let inv = 255 - sa;
+            let di = (dy * canvas.width as usize + dx) * 4;
+            canvas.rgba[di] =
+                ((src[si] as u32) + (canvas.rgba[di] as u32 * inv + 127) / 255).min(255) as u8;
+            canvas.rgba[di + 1] = ((src[si + 1] as u32)
+                + (canvas.rgba[di + 1] as u32 * inv + 127) / 255)
+                .min(255) as u8;
+            canvas.rgba[di + 2] = ((src[si + 2] as u32)
+                + (canvas.rgba[di + 2] as u32 * inv + 127) / 255)
+                .min(255) as u8;
+            canvas.rgba[di + 3] = 255;
+        }
+    }
+    painted_any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::DEFAULT_PALETTE;
+
+    #[test]
+    fn flatten_applies_opaque_redaction_mosaic_arrow_and_counter() {
+        let mut base = PixelBuffer::solid(120, 80, 240, 240, 240, 255);
+        // Put high-contrast stripe inside mosaic region
+        for y in 40..60 {
+            for x in 10..50 {
+                let i = (y * 120 + x) * 4;
+                let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                base.rgba[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+
+        let mut doc = AnnotationDocument::new();
+        doc.add_item(
+            RgbaColor::rgb(17, 24, 39),
+            2.0,
+            AnnotationKind::SolidRedact {
+                x0: 60.0,
+                y0: 10.0,
+                x1: 100.0,
+                y1: 30.0,
+            },
+        );
+        doc.add_item(
+            DEFAULT_PALETTE[0],
+            2.0,
+            AnnotationKind::Mosaic {
+                x0: 10.0,
+                y0: 40.0,
+                x1: 50.0,
+                y1: 60.0,
+                block_size: 8,
+            },
+        );
+        doc.add_item(
+            DEFAULT_PALETTE[4],
+            3.0,
+            AnnotationKind::Arrow {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 50.0,
+                y1: 25.0,
+            },
+        );
+        doc.add_item(
+            DEFAULT_PALETTE[0],
+            2.0,
+            AnnotationKind::Counter {
+                x: 90.0,
+                y: 55.0,
+                number: 1,
+                radius: 12.0,
+            },
+        );
+
+        let flat = flatten_annotations(&base, &doc, None);
+        // SolidRedact must be completely flat opaque dark ink
+        assert_eq!(flat.sample_rgba(80, 20), [17, 24, 39, 255]);
+        // Mosaic must average checkerboard to uniform mid-gray (~127)
+        let m = flat.sample_rgba(12, 42);
+        assert!((m[0] as i32 - 127).abs() <= 4);
+        // Arrow head tip near (50, 25) must be blue
+        assert!(flat.sample_rgba(48, 24)[2] > 180);
+
+        let (patch, center) = extract_magnifier_patch(&flat, 80, 20, 4);
+        assert_eq!(patch.width, 9);
+        assert_eq!(patch.height, 9);
+        assert_eq!(center, RgbaColor::rgb(17, 24, 39));
+    }
+
+    #[test]
+    fn flatten_renders_cjk_and_latin_text_via_system_fonts() {
+        let base = PixelBuffer::solid(320, 90, 255, 255, 255, 255);
+        let mut doc = AnnotationDocument::new();
+        doc.add_item(
+            RgbaColor::rgb(220, 38, 38),
+            2.0,
+            AnnotationKind::Text {
+                x: 12.0,
+                y: 16.0,
+                text: "中文标注 Hello 123".into(),
+                font_size: 24.0,
+            },
+        );
+
+        let flat = flatten_annotations(&base, &doc, None);
+        let red_pixels = flat
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] < 120 && px[2] < 120)
+            .count();
+        assert!(
+            red_pixels > 150,
+            "expected substantial antialiased CJK+Latin glyph coverage, got {red_pixels} red pixels"
+        );
+    }
+}

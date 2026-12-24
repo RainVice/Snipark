@@ -16,6 +16,10 @@ pub enum TrayStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenPanel,
+    StartScreenshot,
+    PinClipboard,
+    RestoreClickThroughPins,
+    CloseAllPins,
     Pause5m,
     Pause15m,
     Pause60m,
@@ -62,6 +66,10 @@ impl NativeTrayController {
             MenuEvent::set_event_handler(Some(Arc::new(move |evt: MenuEvent| {
                 let action = match evt.id().as_ref() {
                     "open" => Some(TrayAction::OpenPanel),
+                    "screenshot" => Some(TrayAction::StartScreenshot),
+                    "pin_clipboard" => Some(TrayAction::PinClipboard),
+                    "restore_pins" => Some(TrayAction::RestoreClickThroughPins),
+                    "close_pins" => Some(TrayAction::CloseAllPins),
                     "pause_5" => Some(TrayAction::Pause5m),
                     "pause_15" => Some(TrayAction::Pause15m),
                     "pause_60" => Some(TrayAction::Pause60m),
@@ -159,9 +167,37 @@ fn build_tray_menu(locale: ResolvedLocale, status: TrayStatus) -> tray_icon::men
     let menu = Menu::new();
     let status_item = MenuItem::with_id("status", status_label(locale, status), false, None);
     let open_item = MenuItem::with_id("open", t(locale, TextKey::TrayOpenPanel), true, None);
+    let screenshot_item = MenuItem::with_id(
+        "screenshot",
+        t(locale, TextKey::TrayStartScreenshot),
+        true,
+        None,
+    );
+    let pin_item = MenuItem::with_id(
+        "pin_clipboard",
+        t(locale, TextKey::TrayPinClipboard),
+        true,
+        None,
+    );
+    let restore_pins = MenuItem::with_id(
+        "restore_pins",
+        t(locale, TextKey::TrayRestoreClickThrough),
+        true,
+        None,
+    );
+    let close_pins = MenuItem::with_id(
+        "close_pins",
+        t(locale, TextKey::TrayCloseAllPins),
+        true,
+        None,
+    );
     let _ = menu.append(&status_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&open_item);
+    let _ = menu.append(&screenshot_item);
+    let _ = menu.append(&pin_item);
+    let _ = menu.append(&restore_pins);
+    let _ = menu.append(&close_pins);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     if status == TrayStatus::Paused {

@@ -6,44 +6,47 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage,
-    SpringAnimation, SpringPlayback, Subscription, Task, Window, WindowControlArea, div,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Point as GpuiPoint, RenderImage, Size as GpuiSize, SpringAnimation, SpringPlayback,
+    Subscription, Task, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
     ease_out_quint, img, prelude::*, px, rgb, rgba,
 };
 
 use snipark_domain::{
     BindingScope, CommandId, GlassEngine, GlassSettings, KeybindingProfile, LanguageSetting,
-    PanelPlacementMode, PreviewDisplayMode, Rect, ResolvedLocale, RetentionLimits, ThemeMode,
-    TranslationTargetLanguage, current_platform_tag,
+    PanelPlacementMode, Point, PreviewDisplayMode, Rect, ResolvedLocale, RetentionLimits,
+    ThemeMode, TranslationTargetLanguage, current_platform_tag,
 };
 use snipark_i18n::{TextKey, t, t_args};
 #[cfg(not(target_os = "macos"))]
 use snipark_platform::toggle_window_maximize;
 use snipark_platform::{
     BackdropRgba, capture_own_window_region_rgba, capture_window_backdrop_downsampled,
-    configure_settings_window,
+    configure_settings_window, native_window_token,
 };
 use snipark_storage::ClearRange;
 
-use crate::icons::{Icon, icon};
-use crate::liquid_glass::{
+use crate::shared::config_store::{
+    AppConfigStore, DismissPanel, cleanup_settings_window_closed, resolve_adaptive_panel_dark,
+    settings_window_background,
+};
+use crate::shared::event_wake::{
+    drop_render_image, format_bytes, keystroke_to_chord, replace_render_image,
+};
+use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, LENS_SHADOW_PAD, LiveGlassPreviewFrame, PREVIEW_BUBBLE_H,
     PREVIEW_BUBBLE_LEFT, PREVIEW_BUBBLE_TOP, PREVIEW_BUBBLE_W, PREVIEW_PANEL_H, PREVIEW_PANEL_LEFT,
     PREVIEW_PANEL_TOP, PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W,
     PreviewBackdropPreset, RealtimeGlassProfile, SPRING_GLASS_PRESS, SPRING_SLIDE_CAPSULE,
-    SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB, backdrop_fingerprint, measure_average_luminance,
-    synthesize_live_window_glass, synthesize_realtime_window_glass,
+    SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB, backdrop_fingerprint, build_monitor_glass_backdrop,
+    measure_average_luminance, synthesize_live_window_glass, synthesize_realtime_window_glass,
     synthesize_segmented_lens_droplet, synthesize_settings_glass_preview,
     synthesize_slider_lens_droplet, synthesize_switch_lens_droplet,
 };
-use crate::preview_view::format_bytes;
-use crate::text_input::TextInput;
-use crate::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
-use crate::workspace::{
-    DismissPanel, WorkspaceModel, cleanup_settings_window_closed, drop_render_image,
-    keystroke_to_chord, replace_render_image, resolve_adaptive_panel_dark,
-};
+use crate::shared::text_input::TextInput;
+use crate::shared::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 
 // Fixed single-row segmented control metrics (zero Y-axis or height wobble during drag)
 const SEG_TRACK_H: f32 = 34.0;
@@ -84,6 +87,7 @@ enum SettingsTab {
     General,
     Window,
     Preview,
+    Capture,
     Categories,
     History,
     Privacy,
@@ -93,10 +97,11 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::General,
         Self::Window,
         Self::Preview,
+        Self::Capture,
         Self::Categories,
         Self::History,
         Self::Privacy,
@@ -110,6 +115,7 @@ impl SettingsTab {
             Self::General => TextKey::SettingsTabGeneral,
             Self::Window => TextKey::SettingsTabWindow,
             Self::Preview => TextKey::SettingsTabPreview,
+            Self::Capture => TextKey::SettingsTabCapture,
             Self::Categories => TextKey::SettingsTabCategories,
             Self::History => TextKey::SettingsTabHistory,
             Self::Privacy => TextKey::SettingsTabPrivacy,
@@ -124,6 +130,7 @@ impl SettingsTab {
             Self::General => Icon::Sliders,
             Self::Window => Icon::AppWindow,
             Self::Preview => Icon::Eye,
+            Self::Capture => Icon::Crop,
             Self::Categories => Icon::Tag,
             Self::History => Icon::Clock,
             Self::Privacy => Icon::Shield,
@@ -138,6 +145,7 @@ impl SettingsTab {
             Self::General => 0x2563EB,
             Self::Window => 0x4F46E5,
             Self::Preview => 0x0891B2,
+            Self::Capture => 0x0284C7,
             Self::Categories => 0xEA580C,
             Self::History => 0x9333EA,
             Self::Privacy => 0x16A34A,
@@ -318,7 +326,7 @@ fn compute_segment_drag_geometry(
 /// hierarchy, and Snell's-law optical refraction droplets while dragging switches, sliders, and
 /// segmented controls. Reverts cleanly to crisp opaque Solid surfaces when `GlassEngine::Solid`.
 pub struct SettingsWindowView {
-    workspace: Entity<WorkspaceModel>,
+    workspace: Entity<AppConfigStore>,
     focus_handle: FocusHandle,
     active_tab: SettingsTab,
 
@@ -365,7 +373,7 @@ pub struct SettingsWindowView {
 
 impl SettingsWindowView {
     pub fn new(
-        workspace: Entity<WorkspaceModel>,
+        workspace: Entity<AppConfigStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1123,7 +1131,13 @@ impl SettingsWindowView {
         }
 
         let chord = keystroke_to_chord(ks);
-        let scope = if matches!(cmd, CommandId::TogglePanel | CommandId::OpenCategory { .. }) {
+        let scope = if matches!(
+            cmd,
+            CommandId::TogglePanel
+                | CommandId::StartScreenshot
+                | CommandId::PinClipboard
+                | CommandId::OpenCategory { .. }
+        ) {
             BindingScope::Global
         } else {
             BindingScope::Panel
@@ -1132,7 +1146,7 @@ impl SettingsWindowView {
         let result = self.workspace.update(cx, |ws, cx| {
             let mut next = ws.keybindings.clone();
             next.replace_command_chord(cmd, scope, chord);
-            let res = ws.apply_keybindings_atomic(next);
+            let res = ws.apply_keybindings_atomic(next, cx);
             if res.is_err() {
                 ws.resume_global_hotkeys();
             }
@@ -1166,6 +1180,7 @@ impl SettingsWindowView {
             SettingsTab::General => self.render_general(style, locale, cx),
             SettingsTab::Window => self.render_window(style, locale, cx),
             SettingsTab::Preview => self.render_preview(style, locale, cx),
+            SettingsTab::Capture => self.render_capture(style, locale, cx),
             SettingsTab::Categories => self.render_categories(style, locale, cx),
             SettingsTab::History => self.render_history(style, locale, cx),
             SettingsTab::Privacy => self.render_privacy(style, locale, cx),
@@ -2011,7 +2026,7 @@ impl SettingsWindowView {
                                                 .create_category(&name, "#1854B4", "tag")
                                                 .is_ok()
                                             {
-                                                ws.reload_data(true);
+                                                ws.reload_data(true, cx);
                                                 cx.notify();
                                             }
                                         });
@@ -2078,7 +2093,7 @@ impl SettingsWindowView {
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                             ws_c.update(cx, |ws, cx| {
                                                 let _ = ws.service.delete_category(&cid);
-                                                ws.reload_data(true);
+                                                ws.reload_data(true, cx);
                                                 cx.notify();
                                             });
                                         })
@@ -2361,7 +2376,7 @@ impl SettingsWindowView {
                                     cx.listener(move |this, _, _, cx| {
                                         this.workspace.update(cx, |ws, cx| {
                                             let _ = ws.service.clear_range(range);
-                                            ws.reload_data(false);
+                                            ws.reload_data(false, cx);
                                             cx.notify();
                                         });
                                         this.pending_clear_confirm = None;
@@ -2372,6 +2387,216 @@ impl SettingsWindowView {
                         ),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_capture(
+        &self,
+        style: &SettingsVisualStyle,
+        locale: ResolvedLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = style.theme;
+        let cap = self.workspace.read(cx).settings.capture.clone();
+        let ws_fmt_png = self.workspace.clone();
+        let ws_fmt_bmp = self.workspace.clone();
+        let ws_fmt_tiff = self.workspace.clone();
+        let ws_mag = self.workspace.clone();
+        let ws_excl = self.workspace.clone();
+        let ws_close = self.workspace.clone();
+        let ws_dbl = self.workspace.clone();
+        let ws_ocr_copy = self.workspace.clone();
+        let ws_ocr_bg = self.workspace.clone();
+
+        let format_chip = |id: &'static str,
+                           label: &'static str,
+                           active: bool,
+                           ws: Entity<AppConfigStore>,
+                           fmt: snipark_domain::CaptureSaveFormat| {
+            div()
+                .id(id)
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(RADIUS_CHIP))
+                .cursor_pointer()
+                .bg(if active { theme.accent } else { theme.chip_bg })
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.text_on_accent
+                } else {
+                    theme.text_primary
+                })
+                .on_click(move |_, _, cx| {
+                    ws.update(cx, |w, cx| {
+                        let mut next = w.settings.clone();
+                        next.capture.save_format = fmt;
+                        w.apply_settings(next, false, cx);
+                    });
+                })
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_label(
+                        theme,
+                        t(locale, TextKey::SettingCaptureSection),
+                    ))
+                    .child(setting_card(
+                        style,
+                        vec![
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(14.0))
+                                .py(px(11.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text_primary)
+                                        .child(t(locale, TextKey::SettingCaptureSaveFormat)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(format_chip(
+                                            "cap-fmt-png",
+                                            "PNG",
+                                            cap.save_format
+                                                == snipark_domain::CaptureSaveFormat::Png,
+                                            ws_fmt_png,
+                                            snipark_domain::CaptureSaveFormat::Png,
+                                        ))
+                                        .child(format_chip(
+                                            "cap-fmt-bmp",
+                                            "BMP",
+                                            cap.save_format
+                                                == snipark_domain::CaptureSaveFormat::Bmp,
+                                            ws_fmt_bmp,
+                                            snipark_domain::CaptureSaveFormat::Bmp,
+                                        ))
+                                        .child(format_chip(
+                                            "cap-fmt-tiff",
+                                            "TIFF",
+                                            cap.save_format
+                                                == snipark_domain::CaptureSaveFormat::Tiff,
+                                            ws_fmt_tiff,
+                                            snipark_domain::CaptureSaveFormat::Tiff,
+                                        )),
+                                )
+                                .into_any_element(),
+                            toggle_card_row(
+                                "toggle-cap-magnifier",
+                                t(locale, TextKey::SettingCaptureMagnifier),
+                                None,
+                                cap.show_magnifier,
+                                style,
+                                move |cx| {
+                                    ws_mag.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.show_magnifier = !next.capture.show_magnifier;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                            toggle_card_row(
+                                "toggle-cap-exclude-self",
+                                t(locale, TextKey::SettingCaptureExcludeSelf),
+                                None,
+                                cap.exclude_snipark_windows,
+                                style,
+                                move |cx| {
+                                    ws_excl.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.exclude_snipark_windows =
+                                            !next.capture.exclude_snipark_windows;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                            toggle_card_row(
+                                "toggle-cap-copy-closes",
+                                t(locale, TextKey::SettingCaptureCopyCloses),
+                                None,
+                                cap.copy_closes_overlay,
+                                style,
+                                move |cx| {
+                                    ws_close.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.copy_closes_overlay =
+                                            !next.capture.copy_closes_overlay;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                            toggle_card_row(
+                                "toggle-cap-pin-dblclose",
+                                t(locale, TextKey::SettingCapturePinDoubleClick),
+                                None,
+                                cap.pin_double_click_closes,
+                                style,
+                                move |cx| {
+                                    ws_dbl.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.pin_double_click_closes =
+                                            !next.capture.pin_double_click_closes;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                            toggle_card_row(
+                                "toggle-cap-ocr-autocopy",
+                                t(locale, TextKey::SettingCaptureOcrAutoCopy),
+                                None,
+                                cap.ocr_auto_copy,
+                                style,
+                                move |cx| {
+                                    ws_ocr_copy.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.ocr_auto_copy = !next.capture.ocr_auto_copy;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                            toggle_card_row(
+                                "toggle-cap-ocr-bg",
+                                t(locale, TextKey::SettingCaptureAutoOcrBg),
+                                None,
+                                cap.auto_ocr_background,
+                                style,
+                                move |cx| {
+                                    ws_ocr_bg.update(cx, |ws, cx| {
+                                        let mut next = ws.settings.clone();
+                                        next.capture.auto_ocr_background =
+                                            !next.capture.auto_ocr_background;
+                                        ws.apply_settings(next, false, cx);
+                                    });
+                                },
+                            ),
+                        ],
+                    )),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::SettingCaptureOcrEngineNote)),
+            )
             .into_any_element()
     }
 
@@ -2465,8 +2690,7 @@ impl SettingsWindowView {
                                             if !app.trim().is_empty() {
                                                 this.workspace.update(cx, |ws, cx| {
                                                     let _ = ws.service.add_to_blacklist(&app);
-                                                    ws.settings = ws.service.settings();
-                                                    cx.notify();
+                                                    ws.refresh_settings_from_service(cx);
                                                 });
                                                 this.blacklist_input
                                                     .update(cx, |i, cx| i.clear(window, cx));
@@ -2655,11 +2879,23 @@ impl SettingsWindowView {
             .trim()
             .to_string();
 
-        let global_rows = vec![render_hk_row(
-            "rec-hk-global-0".into(),
-            CommandId::TogglePanel,
-            t(locale, TextKey::TrayOpenPanel).to_string(),
-        )];
+        let global_rows = vec![
+            render_hk_row(
+                "rec-hk-global-0".into(),
+                CommandId::TogglePanel,
+                t(locale, TextKey::TrayOpenPanel).to_string(),
+            ),
+            render_hk_row(
+                "rec-hk-global-1".into(),
+                CommandId::StartScreenshot,
+                t(locale, TextKey::CmdStartScreenshot).to_string(),
+            ),
+            render_hk_row(
+                "rec-hk-global-2".into(),
+                CommandId::PinClipboard,
+                t(locale, TextKey::CmdPinClipboard).to_string(),
+            ),
+        ];
 
         let panel_cmds = [
             (
@@ -2751,7 +2987,7 @@ impl SettingsWindowView {
                                         current_platform_tag(),
                                     );
                                     let result = this.workspace.update(cx, |ws, cx| {
-                                        let res = ws.apply_keybindings_atomic(def);
+                                        let res = ws.apply_keybindings_atomic(def, cx);
                                         if res.is_err() && was_recording {
                                             ws.resume_global_hotkeys();
                                         }
@@ -3691,7 +3927,7 @@ impl Render for SettingsWindowView {
 
 #[cfg(not(target_os = "macos"))]
 fn render_mac_traffic_lights(
-    workspace: Entity<WorkspaceModel>,
+    workspace: Entity<AppConfigStore>,
     theme: ThemeTokens,
     window_active: bool,
 ) -> AnyElement {
@@ -5182,6 +5418,118 @@ fn glass_param_row(
                 ),
         )
         .into_any_element()
+}
+
+pub fn open_settings_window(config: Entity<AppConfigStore>, cx: &mut App) {
+    if let Some(existing) = config.read(cx).settings_window {
+        let ok = existing.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        if ok.is_ok() {
+            cx.activate(true);
+            return;
+        }
+    }
+
+    let shadow_pad = if cfg!(target_os = "windows") {
+        GLASS_SHADOW_PAD * 2.0
+    } else {
+        0.0
+    };
+    let bounds = Bounds::centered(
+        None,
+        gpui::size(px(840.0 + shadow_pad), px(600.0 + shadow_pad)),
+        cx,
+    );
+    let center_pt = Point {
+        x: bounds.center().x.as_f32(),
+        y: bounds.center().y.as_f32(),
+    };
+    let cfg_clone = config.clone();
+    let (title, is_glass, theme_mode, allow_screen_capture, initial_luma) =
+        config.update(cx, |cfg, _| {
+            let win_rect = Rect::new(
+                bounds.origin.x.as_f32(),
+                bounds.origin.y.as_f32(),
+                bounds.size.width.as_f32(),
+                bounds.size.height.as_f32(),
+            );
+            if cfg!(target_os = "windows") {
+                let displays = cfg.service.platform().current_displays();
+                let target_disp = displays
+                    .iter()
+                    .find(|d| d.work_area.contains_point(center_pt))
+                    .or_else(|| displays.iter().find(|d| d.is_primary))
+                    .or_else(|| displays.first());
+                cfg.settings_monitor_backdrop = target_disp
+                    .and_then(|d| build_monitor_glass_backdrop(d.work_area, d.scale_factor));
+            } else {
+                cfg.settings_monitor_backdrop = None;
+            }
+            let luma = cfg
+                .settings_monitor_backdrop
+                .as_ref()
+                .map(|m| m.measure_region_luminance(win_rect));
+            cfg.custom_categories = cfg.service.list_custom_categories().unwrap_or_default();
+            (
+                t(cfg.locale, TextKey::SettingsTitle),
+                cfg.settings.glass.engine != GlassEngine::Solid,
+                cfg.settings.theme,
+                cfg.settings.glass.allow_screen_capture,
+                luma,
+            )
+        });
+    let window_background = settings_window_background(is_glass);
+
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: (!cfg!(target_os = "windows"))
+                .then(|| GpuiSize::new(px(720.0), px(520.0))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: true,
+                traffic_light_position: Some(GpuiPoint::new(px(16.0), px(15.0))),
+            }),
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: !cfg!(target_os = "windows"),
+            is_minimizable: true,
+            window_background,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
+            let is_dark = if is_glass {
+                resolve_adaptive_panel_dark(theme_mode, initial_luma, os_dark, None)
+            } else {
+                os_dark
+            };
+            window.set_background_appearance(settings_window_background(is_glass));
+            let mut settings_token = None;
+            let mut settings_excluded = false;
+            if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                let raw_handle = raw.as_raw();
+                settings_excluded =
+                    configure_settings_window(raw_handle, is_glass, is_dark, allow_screen_capture);
+                settings_token = native_window_token(raw_handle);
+            }
+            #[cfg(target_os = "windows")]
+            window.bounds_changed(cx);
+            let handle = window.window_handle();
+            cfg_clone.update(cx, |cfg, _| {
+                cfg.settings_window = Some(handle);
+                cfg.settings_native_token = settings_token;
+                cfg.settings_capture_excluded = settings_excluded;
+            });
+            cfg_clone.read(cx).sync_window_open_flag(cx);
+            cx.new(|cx| SettingsWindowView::new(cfg_clone.clone(), window, cx))
+        },
+    )
+    .detach_and_log_err(cx);
+    cx.activate(true);
 }
 
 #[cfg(test)]

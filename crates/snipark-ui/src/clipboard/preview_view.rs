@@ -11,14 +11,16 @@ use snipark_application::TranslationViewState;
 use snipark_domain::{ContentKind, Entry, GlassEngine, PlacementSide, ResolvedLocale};
 use snipark_i18n::{TextKey, t, t_args};
 
-use crate::icons::{Icon, icon};
-use crate::liquid_glass::{GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP};
-use crate::rich_text::parse_rich_entry;
-use crate::theme::{RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
-use crate::workspace::{
-    BubbleAnimPhase, DismissPanel, WorkspaceModel, close_panel_and_preview_from,
-    open_settings_window, schedule_dual_window_blur_check, spawn_idle_memory_trim,
+use crate::clipboard::workspace::{
+    BubbleAnimPhase, WorkspaceModel, close_panel_and_preview_from, schedule_dual_window_blur_check,
+    spawn_idle_memory_trim,
 };
+use crate::shared::config_store::DismissPanel;
+use crate::shared::event_wake::{drop_render_image, format_bytes, keystroke_to_chord};
+use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP};
+use crate::shared::rich_text::parse_rich_entry;
+use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
 
 const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -65,7 +67,7 @@ impl PreviewBubbleView {
                 ws.opening_preview = false;
                 ws.bubble_bounds = None;
                 ws.bubble_backdrop = None;
-                crate::workspace::drop_render_image(&mut ws.bubble_glass_image, Some(window), cx);
+                drop_render_image(&mut ws.bubble_glass_image, Some(window), cx);
                 ws.sync_window_open_flag();
             });
             true
@@ -110,7 +112,7 @@ impl PreviewBubbleView {
             return;
         }
 
-        let chord_lookup = crate::workspace::keystroke_to_chord(ks);
+        let chord_lookup = keystroke_to_chord(ks);
         let matched = self.workspace.read(cx).keybindings.match_command(
             snipark_domain::BindingScope::Panel,
             chord_lookup.modifiers,
@@ -720,7 +722,9 @@ pub fn render_preview_body(
                                 true,
                                 false,
                                 theme,
-                                move |cx| open_settings_window(ws_cfg.clone(), cx),
+                                move |cx| {
+                                    crate::clipboard::workspace::request_open_settings(&ws_cfg, cx);
+                                },
                             ))
                         })
                         .when(retryable, |el| {
@@ -845,29 +849,60 @@ fn render_original_entry_content(
                 }
 
                 let full_path = data_dir.join("attachments").join(&att.rel_path);
+                let ocr_preview = entry
+                    .ocr_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 // Tight pure-content image frame: strictly bounded in both axes so large
                 // screenshots (e.g. 802x602, 1080x2400) always scale cleanly to 100% visibility.
-                return div()
+                let mut container = div()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .size_full()
                     .p(px(8.0))
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_col()
+                    .gap(px(6.0))
                     .overflow_hidden()
                     .child(
-                        img(full_path)
-                            .size_full()
+                        div()
+                            .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .max_w_full()
-                            .max_h_full()
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(px(11.0)),
-                    )
-                    .into_any_element();
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                img(full_path)
+                                    .size_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(11.0)),
+                            ),
+                    );
+                if let Some(ocr_txt) = ocr_preview {
+                    container = container.child(
+                        div()
+                            .id("preview-image-ocr-text")
+                            .max_h(px(72.0))
+                            .overflow_y_scroll()
+                            .rounded(px(RADIUS_ROW))
+                            .bg(theme.input_bg)
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(ocr_txt),
+                    );
+                }
+                return container.into_any_element();
             }
             div().flex_1().into_any_element()
         }
@@ -1051,18 +1086,6 @@ pub fn format_entry_meta(entry: &Entry, locale: ResolvedLocale) -> String {
                 ("lines", &entry.line_count.to_string()),
             ],
         ),
-    }
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    if bytes as f64 >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB)
-    } else {
-        format!("{bytes} B")
     }
 }
 

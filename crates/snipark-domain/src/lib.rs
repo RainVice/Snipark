@@ -19,7 +19,7 @@ pub use model::{
     compute_payload_hash,
 };
 pub use settings::{
-    AppSettings, GlassEngine, GlassSettings, LanguageSetting, PanelPlacementMode,
-    PreviewDisplayMode, PrivacySettings, ResolvedLocale, RetentionLimits, ThemeMode,
-    TranslationSettings, TranslationTargetLanguage,
+    AppSettings, CaptureSaveFormat, CaptureSettings, GlassEngine, GlassSettings, LanguageSetting,
+    PanelPlacementMode, PreviewDisplayMode, PrivacySettings, ResolvedLocale, RetentionLimits,
+    ThemeMode, TranslationSettings, TranslationTargetLanguage,
 };

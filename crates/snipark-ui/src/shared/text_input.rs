@@ -9,7 +9,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::theme::{RADIUS_ROW, ThemeTokens};
+use crate::shared::theme::{RADIUS_ROW, ThemeTokens};
 
 type ChangeCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;
 type SubmitCallback = Box<dyn Fn(&str, &mut Window, &mut App) + 'static>;

@@ -18,6 +18,8 @@ use global_hotkey::{
 #[derive(Debug, Clone)]
 pub enum GlobalHotkeyAction {
     TogglePanel,
+    StartScreenshot,
+    PinClipboard,
     OpenCategory(String),
 }
 
@@ -105,6 +107,8 @@ impl NativeHotkeyController {
                 }
                 let action = match &binding.command {
                     CommandId::TogglePanel => GlobalHotkeyAction::TogglePanel,
+                    CommandId::StartScreenshot => GlobalHotkeyAction::StartScreenshot,
+                    CommandId::PinClipboard => GlobalHotkeyAction::PinClipboard,
                     CommandId::OpenCategory { category_id } => {
                         GlobalHotkeyAction::OpenCategory(category_id.clone())
                     }

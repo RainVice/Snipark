@@ -5008,6 +5008,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "snipark-capture"
+version = "0.1.8"
+dependencies = [
+ "chrono",
+ "image",
+ "resvg",
+ "snipark-domain",
+ "thiserror",
+]
+
+[[package]]
 name = "snipark-desktop"
 version = "0.1.8"
 dependencies = [
@@ -5058,6 +5069,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "snipark-application",
+ "snipark-capture",
  "snipark-domain",
  "snipark-i18n",
  "thiserror",
@@ -5108,11 +5120,13 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "snipark-application",
+ "snipark-capture",
  "snipark-domain",
  "snipark-i18n",
  "snipark-platform",
  "snipark-storage",
  "snipark-translation",
+ "tempfile",
  "tracing",
  "unicode-segmentation",
 ]

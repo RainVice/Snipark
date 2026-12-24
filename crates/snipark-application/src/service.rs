@@ -35,6 +35,15 @@ struct SelfWriteRecord {
     recorded_at: Instant,
 }
 
+/// Raw image attachment bytes paired with dimensions and version for decoupled consumers.
+#[derive(Debug, Clone)]
+pub struct EntryImagePayload {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub content_version: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CaptureMetrics {
     pub total_captured: u64,
@@ -101,6 +110,14 @@ impl ClipboardService {
 
     pub fn platform(&self) -> &Arc<dyn PlatformClipboardBridge> {
         &self.platform
+    }
+
+    pub fn secret_store(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
+    pub fn translator(&self) -> OpenAiCompatibleTranslator {
+        self.translator.clone()
     }
 
     pub fn record_read_failure(&self) {
@@ -608,6 +625,100 @@ impl ClipboardService {
         } else {
             Ok(PasteResult::CopiedOnlyFallback("copy only".into()))
         }
+    }
+
+    /// Unified producer-agnostic image ingestion contract (`doc/04-architecture.md` & `D04`):
+    /// ingests image bytes via the single `ingest` path with `SourceMethod::InternalAction`,
+    /// and optionally writes the PNG to the OS clipboard with self-write echo suppression so
+    /// copying a screenshot produces exactly one history entry.
+    pub fn ingest_internal_image(
+        &self,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_app_key: &str,
+        source_display_name: &str,
+        write_to_clipboard: bool,
+    ) -> Result<(Option<EntryId>, bool), AppError> {
+        let rep = Representation::image_bytes(png_bytes.clone(), width, height, "image/png");
+        let payload_hash = compute_payload_hash(ContentKind::Image, std::slice::from_ref(&rep));
+        let snapshot = ClipboardSnapshot {
+            representations: vec![rep],
+            captured_at: Utc::now(),
+            source_app: Some(SourceApp {
+                app_key: source_app_key.to_string(),
+                display_name: source_display_name.to_string(),
+                icon_key: None,
+            }),
+            source_method: SourceMethod::InternalAction,
+            source_confidence: SourceConfidence::Exact,
+            is_sensitive: false,
+            sequence_number: None,
+            operation_token: None,
+        };
+        let entry_id = match self.ingest(snapshot)? {
+            IngestOutcome::Created(id) | IngestOutcome::Deduplicated(id) => Some(id),
+            _ => None,
+        };
+
+        let mut clipboard_written = false;
+        if write_to_clipboard {
+            let token = Uuid::new_v4().to_string();
+            let payload = ClipboardWritePayload {
+                plain_text: None,
+                html: None,
+                rtf: None,
+                image_png: Some(png_bytes),
+                file_paths: None,
+                operation_token: token,
+            };
+            let receipt = self
+                .platform
+                .write_clipboard(&payload, false)
+                .map_err(AppError::ClipboardFailed)?;
+            self.register_self_write(
+                receipt.operation_token,
+                receipt.sequence_number,
+                payload_hash,
+            );
+            clipboard_written = true;
+        }
+        Ok((entry_id, clipboard_written))
+    }
+
+    /// Reads the stored raw image attachment bytes for an entry so external UI coordinators
+    /// (e.g. pin / re-annotate / OCR) stay decoupled from storage internals.
+    pub fn read_entry_image_bytes(
+        &self,
+        id: &EntryId,
+    ) -> Result<Option<EntryImagePayload>, AppError> {
+        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+        let Some(entry) = storage.get_entry(id)? else {
+            return Ok(None);
+        };
+        let Some(att) = entry.image_attachment() else {
+            return Ok(None);
+        };
+        let bytes = storage.attachments().read_bytes(&att.rel_path)?;
+        Ok(Some(EntryImagePayload {
+            bytes,
+            width: att.width,
+            height: att.height,
+            content_version: entry.content_version,
+        }))
+    }
+
+    /// Attaches derived OCR text strictly matched to `(entry_id, expected_version)`.
+    /// Returns `Ok(false)` when dropped due to entry deletion or version mismatch.
+    pub fn attach_ocr_text(
+        &self,
+        entry_id: &EntryId,
+        expected_version: u64,
+        text: &str,
+        engine_id: &str,
+    ) -> Result<bool, AppError> {
+        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+        Ok(storage.save_ocr_result(entry_id, expected_version, text, engine_id)?)
     }
 
     // ---- Settings, Retention, Blacklist, Pause ----

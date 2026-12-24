@@ -137,6 +137,8 @@ impl Storage {
 
         if !existing_non_empty {
             init_schema(&conn)?;
+        } else {
+            ensure_ocr_results_table(&conn)?;
         }
 
         let attachments = AttachmentStore::new(attachments_dir)?;
@@ -628,7 +630,82 @@ impl Storage {
             entry.category_ids.push(cid?);
         }
 
+        entry.ocr_text = self
+            .conn
+            .query_row(
+                "SELECT text_body FROM ocr_results WHERE entry_id = ?1 AND content_version = ?2",
+                params![entry.id.as_str(), entry.content_version as i64],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+
         Ok(())
+    }
+
+    /// Saves derived OCR text strictly linked to `(entry_id, expected_version)` (`doc/04-architecture.md` & `G07`).
+    /// Returns `Ok(false)` (silently dropping the late result) if the entry was deleted or its
+    /// `content_version` changed, guaranteeing OCR never resurrects deleted items or replaces images.
+    pub fn save_ocr_result(
+        &mut self,
+        entry_id: &EntryId,
+        expected_version: u64,
+        text: &str,
+        engine_id: &str,
+    ) -> Result<bool, StorageError> {
+        let tx = self.conn.transaction()?;
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT content_version FROM entries WHERE id = ?1",
+                params![entry_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(ver) = current_version else {
+            return Ok(false);
+        };
+        if ver.max(1) as u64 != expected_version {
+            return Ok(false);
+        }
+
+        let trimmed = text.trim();
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO ocr_results (entry_id, content_version, text_body, engine_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(entry_id) DO UPDATE SET
+                content_version = excluded.content_version,
+                text_body = excluded.text_body,
+                engine_id = excluded.engine_id,
+                created_at = excluded.created_at",
+            params![
+                entry_id.as_str(),
+                expected_version as i64,
+                trimmed,
+                engine_id,
+                now
+            ],
+        )?;
+
+        let existing_search: String = tx
+            .query_row(
+                "SELECT searchable_text FROM search_index WHERE entry_id = ?1",
+                params![entry_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let base_search = existing_search
+            .split("\n[ocr]\n")
+            .next()
+            .unwrap_or(&existing_search);
+        let next_search = if trimmed.is_empty() {
+            base_search.to_string()
+        } else {
+            format!("{base_search}\n[ocr]\n{trimmed}")
+        };
+        update_search_index(&tx, entry_id.as_str(), &next_search)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_source_facets(&self) -> Result<Vec<SourceFacet>, StorageError> {
@@ -1345,6 +1422,21 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             tokenize='unicode61'
         );",
     )?;
+    ensure_ocr_results_table(conn)?;
+    Ok(())
+}
+
+fn ensure_ocr_results_table(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ocr_results (
+            entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+            content_version INTEGER NOT NULL,
+            text_body TEXT NOT NULL,
+            engine_id TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ocr_version ON ocr_results(entry_id, content_version);",
+    )?;
     Ok(())
 }
 
@@ -1433,6 +1525,7 @@ fn row_to_entry_shell(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         representations: Vec::new(),
         occurrences: Vec::new(),
         category_ids: Vec::new(),
+        ocr_text: None,
     })
 }
 
@@ -1584,5 +1677,69 @@ mod tests {
         storage.delete_custom_category(&c1.id).unwrap();
         let entry = storage.get_entry(&id).unwrap().unwrap();
         assert_eq!(entry.category_ids, vec![c2.id]);
+    }
+
+    #[test]
+    fn save_ocr_result_respects_version_deletion_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let (id, _) = storage
+            .store_captured_entry(
+                ContentKind::Image,
+                "img-hash-ocr",
+                "image 100x80",
+                0,
+                0,
+                4,
+                false,
+                Utc::now(),
+                vec![Representation::image_bytes(
+                    vec![1, 2, 3, 4],
+                    100,
+                    80,
+                    "image/png",
+                )],
+                None,
+                SourceMethod::InternalAction,
+                SourceConfidence::Exact,
+                true,
+            )
+            .unwrap();
+
+        // Stale content_version is silently dropped
+        assert!(
+            !storage
+                .save_ocr_result(&id, 99, "stale text", "test")
+                .unwrap()
+        );
+        assert_eq!(storage.get_entry(&id).unwrap().unwrap().ocr_text, None);
+
+        // Matching version attaches OCR text and indexes it for search
+        assert!(
+            storage
+                .save_ocr_result(&id, 1, "Invoice #2026 总计", "test")
+                .unwrap()
+        );
+        let hydrated = storage.get_entry(&id).unwrap().unwrap();
+        assert_eq!(hydrated.ocr_text.as_deref(), Some("Invoice #2026 总计"));
+
+        let hits = storage
+            .query_entries(&EntryQuery {
+                search_query: "Invoice".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+
+        // After delete, late OCR arrives and must NOT resurrect the deleted entry
+        storage.delete_entry(&id, false).unwrap();
+        assert!(
+            !storage
+                .save_ocr_result(&id, 1, "late text", "test")
+                .unwrap()
+        );
+        assert!(storage.get_entry(&id).unwrap().is_none());
     }
 }

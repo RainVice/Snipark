@@ -266,6 +266,8 @@ pub struct Entry {
     pub representations: Vec<Representation>,
     pub occurrences: Vec<Occurrence>,
     pub category_ids: Vec<String>,
+    #[serde(default)]
+    pub ocr_text: Option<String>,
 }
 
 impl Entry {

@@ -1,0 +1,685 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use gpui::{App, Entity, KeyBinding, QuitMode, prelude::*};
+use snipark_application::ClipboardService;
+use snipark_capture::PixelBuffer;
+use snipark_domain::{CategoryFilter, EntryId, IngestOutcome};
+use snipark_i18n::{TextKey, resolve_locale, t, t_args};
+use snipark_platform::hotkey::GlobalHotkeyAction;
+use snipark_platform::{
+    ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction, TrayStatus,
+    create_native_ocr_engine, create_save_file_dialog_port, create_screen_capture_port,
+    is_any_floating_window_foreground, sample_floating_pointer_click,
+};
+
+use crate::capture::{CaptureCoordinator, CaptureHostCallbacks};
+use crate::clipboard::workspace::{
+    ClipboardHostCallbacks, WorkspaceModel, close_panel_and_preview, open_or_toggle_panel,
+    schedule_idle_memory_trim, schedule_preview_bubble_sync, spawn_idle_memory_trim,
+};
+use crate::settings::open_settings_window;
+use crate::shared::config_store::{AppConfigStore, ConfigHostCallbacks, DismissPanel};
+use crate::shared::event_wake::EventWake;
+use crate::shared::liquid_glass::GLASS_SHADOW_PAD;
+use crate::shared::translation::SharedTranslator;
+
+/// Top-level composition coordinator.
+///
+/// This is the ONLY module in `snipark-ui` that connects `clipboard/`, `capture/`, and `settings/`.
+/// None of those three feature modules imports or calls another directly.
+pub struct SniparkAppController;
+
+impl SniparkAppController {
+    pub fn bootstrap(
+        service: Arc<ClipboardService>,
+        data_dir: PathBuf,
+        listener_rx: Receiver<ListenerEvent>,
+        stop_flag: Arc<AtomicBool>,
+        event_wake: EventWake,
+        open_panel_on_start: bool,
+        cx: &mut App,
+    ) {
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.bind_keys([KeyBinding::new("escape", DismissPanel, None)]);
+
+        let any_window_open = Arc::new(AtomicBool::new(false));
+        let settings_window_open = Arc::new(AtomicBool::new(false));
+        let tray_dirty = Arc::new(AtomicBool::new(false));
+
+        let config_store = cx.new(|_| {
+            AppConfigStore::new(
+                service.clone(),
+                data_dir.clone(),
+                any_window_open.clone(),
+                settings_window_open.clone(),
+                tray_dirty.clone(),
+                Some(event_wake.clone()),
+            )
+        });
+
+        let workspace = cx.new(|_| {
+            let mut ws = WorkspaceModel::new(service.clone(), data_dir);
+            ws.any_window_open = any_window_open.clone();
+            ws.settings_window_open = settings_window_open.clone();
+            ws.tray_dirty = tray_dirty.clone();
+            ws.event_wake = Some(event_wake.clone());
+            ws
+        });
+
+        let (
+            initial_locale,
+            initial_paused,
+            initial_bindings,
+            initial_capture_cfg,
+            initial_translation_cfg,
+            initial_theme,
+            initial_glass,
+        ) = {
+            let cfg = config_store.read(cx);
+            (
+                cfg.locale,
+                cfg.is_paused(),
+                cfg.keybindings.clone(),
+                cfg.settings.capture.clone(),
+                cfg.settings.translation.clone(),
+                cfg.settings.theme,
+                cfg.settings.glass,
+            )
+        };
+        let initial_status = if initial_paused {
+            TrayStatus::Paused
+        } else {
+            TrayStatus::Recording
+        };
+
+        // Shared decoupled translator reused by Capture/Pin OCR without ever touching the clipboard.
+        let shared_translator = Arc::new(SharedTranslator::new(
+            service.translator(),
+            service.secret_store(),
+            initial_translation_cfg,
+        ));
+
+        // Wire CaptureCoordinator upward callbacks -> ClipboardService / AppConfigStore / WorkspaceModel
+        let capture_callbacks = {
+            let ws_img = workspace.clone();
+            let svc_img = service.clone();
+            let svc_txt = service.clone();
+            let ws_ocr = workspace.clone();
+            let svc_ocr = service.clone();
+            let cfg_consent = config_store.clone();
+            let tr_consent = shared_translator.clone();
+            let cfg_settings = config_store.clone();
+            let ws_toast = workspace.clone();
+            let ws_excl = workspace.clone();
+
+            CaptureHostCallbacks {
+                on_store_and_optionally_copy_image: Rc::new(move |buf, copy_os, cx| {
+                    let png = match buf.to_png() {
+                        Ok(b) => b,
+                        Err(err) => {
+                            tracing::warn!("capture png encode failed: {err}");
+                            return;
+                        }
+                    };
+                    let _ = svc_img.ingest_internal_image(
+                        png,
+                        buf.width,
+                        buf.height,
+                        "io.github.rainvice.snipark.capture",
+                        "Snipark Capture",
+                        copy_os,
+                    );
+                    ws_img.update(cx, |ws, cx| {
+                        if ws.panel_window.is_some() {
+                            ws.reload_data(true);
+                            cx.notify();
+                            schedule_preview_bubble_sync(cx.entity(), cx);
+                        }
+                    });
+                }),
+                on_copy_text: Rc::new(move |text, _cx| {
+                    let _ = svc_txt.copy_or_paste_text(&text, false, None);
+                }),
+                on_attach_ocr: Rc::new(move |entry_id, version, text, engine_id, cx| {
+                    if let Ok(true) = svc_ocr.attach_ocr_text(&entry_id, version, &text, &engine_id)
+                    {
+                        ws_ocr.update(cx, |ws, cx| {
+                            let msg = t(ws.locale, TextKey::ToastOcrAttached).to_string();
+                            ws.show_toast(msg, false, false, cx);
+                            if ws.panel_window.is_some() {
+                                ws.reload_data(true);
+                                cx.notify();
+                                schedule_preview_bubble_sync(cx.entity(), cx);
+                            }
+                        });
+                    }
+                }),
+                on_accept_translation_consent: Rc::new(move |cx| {
+                    let next_ts = cfg_consent.update(cx, |cfg, cx| {
+                        let mut next = cfg.settings.clone();
+                        next.translation.consent_accepted = true;
+                        let ts = next.translation.clone();
+                        cfg.apply_settings(next, false, cx);
+                        ts
+                    });
+                    tr_consent.sync_settings(next_ts);
+                }),
+                on_open_settings: Rc::new(move |cx| {
+                    open_settings_window(cfg_settings.clone(), cx);
+                }),
+                on_toast: Rc::new(move |msg, is_error, cx| {
+                    ws_toast.update(cx, |ws, cx| {
+                        ws.show_toast(msg, is_error, false, cx);
+                    });
+                }),
+                exclude_tokens_provider: Rc::new(move |cx| {
+                    ws_excl.read(cx).floating_window_tokens()
+                }),
+            }
+        };
+
+        let capture_port = create_screen_capture_port();
+        let ocr_engine = create_native_ocr_engine();
+        let save_dialog = create_save_file_dialog_port();
+
+        let capture = cx.new(|_| {
+            CaptureCoordinator::new(
+                crate::capture::controller::CapturePorts {
+                    capture: capture_port,
+                    ocr: ocr_engine.clone(),
+                    save_dialog,
+                    translator: shared_translator.clone(),
+                },
+                initial_capture_cfg,
+                initial_locale,
+                initial_theme,
+                initial_glass,
+                capture_callbacks,
+            )
+        });
+
+        // Wire AppConfigStore upward callbacks -> WorkspaceModel, CaptureCoordinator, SharedTranslator
+        let config_callbacks = {
+            let ws_settings = workspace.clone();
+            let cap_settings = capture.clone();
+            let tr_settings = shared_translator.clone();
+            let ws_keys = workspace.clone();
+            let ws_data = workspace.clone();
+            let ws_closed = workspace.clone();
+            let ws_open_check = workspace.clone();
+
+            ConfigHostCallbacks {
+                on_settings_applied: Some(Rc::new(move |next, visual_changed, cx| {
+                    let loc = resolve_locale(next.language);
+                    tr_settings.sync_settings(next.translation.clone());
+                    cap_settings.update(cx, |c, cx| {
+                        if c.settings != next.capture
+                            || c.locale != loc
+                            || c.theme_mode != next.theme
+                            || c.glass != next.glass
+                        {
+                            c.sync_preferences(
+                                next.capture.clone(),
+                                loc,
+                                next.theme,
+                                next.glass,
+                                cx,
+                            );
+                        }
+                    });
+                    ws_settings.update(cx, |ws, cx| {
+                        ws.sync_from_config(next, visual_changed, cx);
+                    });
+                })),
+                on_keybindings_changed: Some(Rc::new(move |next, cx| {
+                    ws_keys.update(cx, |ws, cx| {
+                        ws.sync_keybindings(next, cx);
+                    });
+                })),
+                on_data_mutated: Some(Rc::new(move |preserve_selected_id, cx| {
+                    ws_data.update(cx, |ws, cx| {
+                        if ws.panel_window.is_some() {
+                            ws.reload_data(preserve_selected_id);
+                            cx.notify();
+                            schedule_preview_bubble_sync(cx.entity(), cx);
+                        }
+                    });
+                })),
+                on_settings_window_closed: Some(Rc::new(move |cx| {
+                    let trim_gen = ws_closed.update(cx, |ws, _| {
+                        if !ws.has_any_window_open() {
+                            ws.custom_categories.clear();
+                            ws.custom_categories.shrink_to_fit();
+                        }
+                        ws.bump_idle_trim_generation()
+                    });
+                    spawn_idle_memory_trim(ws_closed.clone(), trim_gen, cx);
+                })),
+                is_other_window_open: Some(Rc::new(move |cx| {
+                    ws_open_check.read(cx).has_clipboard_window_open()
+                })),
+            }
+        };
+
+        // Wire Clipboard UI upward callbacks -> AppConfigStore & CaptureCoordinator
+        let clipboard_callbacks = {
+            let cfg_open = config_store.clone();
+            let cfg_persist = config_store.clone();
+            let cfg_refresh = config_store.clone();
+            let cap_pin = capture.clone();
+            let svc_pin = service.clone();
+            let cap_edit = capture.clone();
+            let svc_edit = service.clone();
+            let cap_ocr = capture.clone();
+            let svc_ocr_run = service.clone();
+            let cap_shot = capture.clone();
+            let ws_close_for_shot = workspace.clone();
+
+            ClipboardHostCallbacks {
+                on_open_settings: Some(Rc::new(move |cx| {
+                    open_settings_window(cfg_open.clone(), cx);
+                })),
+                on_persist_settings: Some(Rc::new(move |next, apply_prune, cx| {
+                    cfg_persist.update(cx, |cfg, cx| {
+                        cfg.apply_settings(next, apply_prune, cx);
+                    });
+                })),
+                on_refresh_config: Some(Rc::new(move |cx| {
+                    cfg_refresh.update(cx, |cfg, cx| {
+                        cfg.refresh_settings_from_service(cx);
+                    });
+                })),
+                on_pin_image_entry: Some(Rc::new(move |entry_id: EntryId, cx| {
+                    if let Ok(Some(img)) = svc_pin.read_entry_image_bytes(&entry_id)
+                        && let Ok(buf) = PixelBuffer::from_encoded_bytes(&img.bytes)
+                    {
+                        cap_pin.update(cx, |c, cx| {
+                            c.pin_image(buf, None, Some((entry_id, img.content_version)), cx);
+                        });
+                    }
+                })),
+                on_reannotate_image_entry: Some(Rc::new(move |entry_id: EntryId, cx| {
+                    if let Ok(Some(img)) = svc_edit.read_entry_image_bytes(&entry_id)
+                        && let Ok(buf) = PixelBuffer::from_encoded_bytes(&img.bytes)
+                    {
+                        cap_edit.update(cx, |c, cx| {
+                            c.open_editor_for_image(buf, Some((entry_id, img.content_version)), cx);
+                        });
+                    }
+                })),
+                on_run_ocr_entry: Some(Rc::new(move |entry_id: EntryId, cx| {
+                    if let Ok(Some(img)) = svc_ocr_run.read_entry_image_bytes(&entry_id)
+                        && let Ok(buf) = PixelBuffer::from_encoded_bytes(&img.bytes)
+                    {
+                        cap_ocr.update(cx, |c, cx| {
+                            c.run_ocr_async(
+                                buf,
+                                Some((entry_id, img.content_version)),
+                                false,
+                                |_, _| {},
+                                cx,
+                            );
+                        });
+                    }
+                })),
+                on_start_screenshot: Some(Rc::new(move |cx| {
+                    ws_close_for_shot.update(cx, |ws, cx| {
+                        close_panel_and_preview(ws, false, cx);
+                    });
+                    cap_shot.update(cx, |c, cx| {
+                        c.start_screenshot(cx);
+                    });
+                })),
+            }
+        };
+
+        let tray = NativeTrayController::new_with_wake(
+            initial_locale,
+            initial_status,
+            event_wake.notifier(),
+        );
+        let hotkeys = Rc::new(RefCell::new(NativeHotkeyController::new_with_wake(
+            event_wake.notifier(),
+        )));
+        let init_hk_err = hotkeys.borrow_mut().apply_profile(&initial_bindings).err();
+
+        config_store.update(cx, |cfg, _| {
+            cfg.hotkeys = Some(hotkeys.clone());
+            cfg.callbacks = config_callbacks;
+        });
+
+        workspace.update(cx, |ws, cx| {
+            ws.host_callbacks = clipboard_callbacks;
+            if let Some(err) = init_hk_err {
+                let label = initial_bindings
+                    .primary_label(&err.command)
+                    .unwrap_or_else(|| "Ctrl+`".into());
+                let key = if err.unsupported {
+                    TextKey::ToastHotkeyUnsupported
+                } else {
+                    TextKey::ToastHotkeyRegFailed
+                };
+                tracing::warn!(
+                    "initial global hotkey apply failed for {:?} ({label}): {}",
+                    err.command,
+                    err.detail
+                );
+                let msg = t_args(ws.locale, key, &[("hotkey", &label)]);
+                ws.show_toast(msg, true, false, cx);
+            }
+        });
+
+        if open_panel_on_start {
+            open_or_toggle_panel(workspace.clone(), None, cx);
+        } else {
+            schedule_idle_memory_trim(workspace.clone(), cx);
+        }
+
+        // Idle-zero event pump (0 Hz when asleep, 16ms when any window is open)
+        let cfg_poll = config_store.clone();
+        let ws_poll = workspace.clone();
+        let cap_poll = capture.clone();
+        let stop_poll = stop_flag.clone();
+        cx.spawn(async move |cx| {
+            let mut tray = tray;
+            let mut outside_fg_ticks: u8 = 0;
+            let mut was_mouse_down = false;
+
+            while !stop_poll.load(Ordering::Relaxed) {
+                let win_open = any_window_open.load(Ordering::Acquire);
+                if win_open {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                } else {
+                    event_wake.notified().await;
+                }
+
+                if stop_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let mut snapshots = Vec::new();
+                let mut had_read_err = false;
+                while let Ok(evt) = listener_rx.try_recv() {
+                    match evt {
+                        ListenerEvent::Snapshot(snap) => snapshots.push(snap),
+                        ListenerEvent::ReadFailed => had_read_err = true,
+                    }
+                }
+
+                let hotkey_actions = hotkeys.borrow().poll_pressed();
+                let tray_actions = tray.poll_actions();
+                let refresh_tray_flag = tray_dirty.swap(false, Ordering::AcqRel);
+                let active_window_now = any_window_open.load(Ordering::Acquire);
+
+                let has_events = !snapshots.is_empty()
+                    || had_read_err
+                    || !hotkey_actions.is_empty()
+                    || !tray_actions.is_empty()
+                    || refresh_tray_flag;
+
+                if !has_events && !active_window_now {
+                    continue;
+                }
+
+                cx.update(|cx| {
+                    if has_events {
+                        for snap in snapshots {
+                            match service.ingest(snap) {
+                                Ok(IngestOutcome::Created(entry_id)) => {
+                                    let (auto_ocr, img_opt) = {
+                                        let s = service.settings();
+                                        let auto = s.capture.auto_ocr_background;
+                                        let img = if auto {
+                                            service
+                                                .read_entry_image_bytes(&entry_id)
+                                                .ok()
+                                                .flatten()
+                                                .and_then(|img| {
+                                                    PixelBuffer::from_encoded_bytes(&img.bytes)
+                                                        .ok()
+                                                        .map(|pb| (pb, img.content_version))
+                                                })
+                                        } else {
+                                            None
+                                        };
+                                        (auto, img)
+                                    };
+                                    if auto_ocr && let Some((pb, ver)) = img_opt {
+                                        cap_poll.update(cx, |c, cx| {
+                                            c.run_ocr_async(
+                                                pb,
+                                                Some((entry_id, ver)),
+                                                false,
+                                                |_, _| {},
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    refresh_panel_if_open(&ws_poll, cx);
+                                }
+                                Ok(IngestOutcome::Deduplicated(_)) => {
+                                    refresh_panel_if_open(&ws_poll, cx);
+                                }
+                                Ok(IngestOutcome::SkippedSizeExceeded { .. }) => {
+                                    ws_poll.update(cx, |ws, cx| {
+                                        let msg = t(ws.locale, TextKey::ToastSizeFuseSkipped);
+                                        ws.show_toast(msg, false, false, cx);
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!("clipboard ingest error: {err}");
+                                }
+                            }
+                        }
+
+                        if had_read_err {
+                            service.record_read_failure();
+                            ws_poll.update(cx, |ws, _| {
+                                ws.last_read_error = true;
+                                ws.request_tray_refresh();
+                            });
+                        }
+
+                        for action in hotkey_actions {
+                            match action {
+                                GlobalHotkeyAction::TogglePanel => {
+                                    open_or_toggle_panel(ws_poll.clone(), None, cx);
+                                }
+                                GlobalHotkeyAction::StartScreenshot => {
+                                    ws_poll.update(cx, |ws, cx| {
+                                        close_panel_and_preview(ws, false, cx);
+                                    });
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.start_screenshot(cx);
+                                    });
+                                }
+                                GlobalHotkeyAction::PinClipboard => {
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.pin_from_os_clipboard(cx);
+                                    });
+                                }
+                                GlobalHotkeyAction::OpenCategory(cid) => {
+                                    open_or_toggle_panel(
+                                        ws_poll.clone(),
+                                        Some(CategoryFilter::Custom(cid)),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+
+                        for action in tray_actions {
+                            match action {
+                                TrayAction::OpenPanel => {
+                                    open_or_toggle_panel(ws_poll.clone(), None, cx);
+                                }
+                                TrayAction::StartScreenshot => {
+                                    ws_poll.update(cx, |ws, cx| {
+                                        close_panel_and_preview(ws, false, cx);
+                                    });
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.start_screenshot(cx);
+                                    });
+                                }
+                                TrayAction::PinClipboard => {
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.pin_from_os_clipboard(cx);
+                                    });
+                                }
+                                TrayAction::RestoreClickThroughPins => {
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.restore_click_through_all(cx);
+                                    });
+                                }
+                                TrayAction::CloseAllPins => {
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.close_all_pins(cx);
+                                    });
+                                }
+                                TrayAction::Pause5m => {
+                                    let _ = service.pause_capture(Some(5));
+                                    sync_after_pause_change(&cfg_poll, cx);
+                                }
+                                TrayAction::Pause15m => {
+                                    let _ = service.pause_capture(Some(15));
+                                    sync_after_pause_change(&cfg_poll, cx);
+                                }
+                                TrayAction::Pause60m => {
+                                    let _ = service.pause_capture(Some(60));
+                                    sync_after_pause_change(&cfg_poll, cx);
+                                }
+                                TrayAction::PauseManual => {
+                                    let _ = service.pause_capture(None);
+                                    sync_after_pause_change(&cfg_poll, cx);
+                                }
+                                TrayAction::Resume => {
+                                    let _ = service.resume_capture();
+                                    sync_after_pause_change(&cfg_poll, cx);
+                                }
+                                TrayAction::OpenSettings => {
+                                    open_settings_window(cfg_poll.clone(), cx);
+                                }
+                                TrayAction::Quit => {
+                                    cap_poll.update(cx, |c, cx| {
+                                        c.close_all_overlays(cx);
+                                        c.close_all_pins(cx);
+                                    });
+                                    stop_poll.store(true, Ordering::Relaxed);
+                                    event_wake.notify();
+                                    service.shutdown_checkpoint();
+                                    cx.quit();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    let do_tray_refresh =
+                        refresh_tray_flag || tray_dirty.swap(false, Ordering::AcqRel);
+                    if do_tray_refresh {
+                        let (locale, paused) = {
+                            let cfg = cfg_poll.read(cx);
+                            (cfg.locale, cfg.is_paused())
+                        };
+                        let read_err = ws_poll.read(cx).last_read_error;
+                        let status = if paused {
+                            TrayStatus::Paused
+                        } else if read_err {
+                            TrayStatus::Error
+                        } else {
+                            TrayStatus::Recording
+                        };
+                        tray.update(locale, status);
+                    }
+
+                    if !any_window_open.load(Ordering::Acquire) {
+                        outside_fg_ticks = 0;
+                        was_mouse_down = false;
+                        return;
+                    }
+
+                    ws_poll.update(cx, |ws, cx| {
+                        if ws.expire_toast_if_needed() {
+                            cx.notify();
+                        }
+                    });
+
+                    let (watch_tokens, can_auto_dismiss) = {
+                        let ws = ws_poll.read(cx);
+                        let past_settle = ws
+                            .last_open_instant
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(160));
+                        let eligible = ws.panel_window.is_some()
+                            && !ws.opening_panel
+                            && !ws.panel_dragging
+                            && !ws.settings.pinned_window
+                            && past_settle;
+                        if eligible {
+                            (ws.floating_window_tokens(), true)
+                        } else {
+                            (Vec::new(), false)
+                        }
+                    };
+
+                    if can_auto_dismiss && !watch_tokens.is_empty() {
+                        let (btn_down, cursor_outside) =
+                            sample_floating_pointer_click(&watch_tokens, GLASS_SHADOW_PAD);
+                        let fresh_outside_click = btn_down && !was_mouse_down && cursor_outside;
+                        was_mouse_down = btn_down;
+
+                        if fresh_outside_click {
+                            outside_fg_ticks = 0;
+                            let trim_gen = ws_poll.update(cx, |ws, cx| {
+                                close_panel_and_preview(ws, false, cx);
+                                ws.bump_idle_trim_generation()
+                            });
+                            spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
+                        } else if !is_any_floating_window_foreground(&watch_tokens) {
+                            outside_fg_ticks = outside_fg_ticks.saturating_add(1);
+                            if outside_fg_ticks >= 2 {
+                                outside_fg_ticks = 0;
+                                let trim_gen = ws_poll.update(cx, |ws, cx| {
+                                    close_panel_and_preview(ws, false, cx);
+                                    ws.bump_idle_trim_generation()
+                                });
+                                spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
+                            }
+                        } else {
+                            outside_fg_ticks = 0;
+                        }
+                    } else {
+                        outside_fg_ticks = 0;
+                        was_mouse_down = false;
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+fn sync_after_pause_change(config_store: &Entity<AppConfigStore>, cx: &mut App) {
+    config_store.update(cx, |cfg, cx| {
+        cfg.refresh_settings_from_service(cx);
+    });
+}
+
+fn refresh_panel_if_open(ws_poll: &Entity<WorkspaceModel>, cx: &mut App) {
+    ws_poll.update(cx, |ws, cx| {
+        ws.last_read_error = false;
+        if ws.panel_window.is_some() {
+            ws.reload_data(true);
+            cx.notify();
+            schedule_preview_bubble_sync(cx.entity(), cx);
+        }
+    });
+}

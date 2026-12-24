@@ -1,0 +1,482 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AnnotationTool {
+    #[default]
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Line,
+    Brush,
+    Highlighter,
+    Text,
+    Mosaic,
+    SolidRedact,
+    Counter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbaColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl RgbaColor {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+    }
+
+    pub fn to_u32_rgb(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+}
+
+pub const DEFAULT_PALETTE: [RgbaColor; 8] = [
+    RgbaColor::rgb(0xEF, 0x44, 0x44), // Red
+    RgbaColor::rgb(0xF9, 0x73, 0x16), // Orange
+    RgbaColor::rgb(0xFA, 0xCC, 0x15), // Yellow
+    RgbaColor::rgb(0x22, 0xC5, 0x5E), // Green
+    RgbaColor::rgb(0x3B, 0x82, 0xF6), // Blue
+    RgbaColor::rgb(0xA8, 0x55, 0xF7), // Purple
+    RgbaColor::rgb(0xFF, 0xFF, 0xFF), // White
+    RgbaColor::rgb(0x11, 0x18, 0x27), // Dark Ink
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnnotationId(pub u64);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnotationKind {
+    Rect {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        filled: bool,
+    },
+    Ellipse {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        filled: bool,
+    },
+    Arrow {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Line {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Brush {
+        points: Vec<(f32, f32)>,
+    },
+    Highlighter {
+        points: Vec<(f32, f32)>,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        font_size: f32,
+    },
+    Mosaic {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        block_size: u32,
+    },
+    /// Irreversible opaque solid-color redaction for sensitive information (`G03`).
+    SolidRedact {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Counter {
+        x: f32,
+        y: f32,
+        number: u32,
+        radius: f32,
+    },
+}
+
+/// Lossless annotation primitive stored strictly in **original image pixel coordinates** (`G03`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationItem {
+    pub id: AnnotationId,
+    pub color: RgbaColor,
+    pub stroke_width: f32,
+    pub kind: AnnotationKind,
+}
+
+impl AnnotationItem {
+    pub fn bounding_box(&self) -> (f32, f32, f32, f32) {
+        let pad = (self.stroke_width * 0.5).max(3.0);
+        match &self.kind {
+            AnnotationKind::Rect { x0, y0, x1, y1, .. }
+            | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Arrow { x0, y0, x1, y1 }
+            | AnnotationKind::Line { x0, y0, x1, y1 }
+            | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
+            | AnnotationKind::SolidRedact { x0, y0, x1, y1 } => (
+                x0.min(*x1) - pad,
+                y0.min(*y1) - pad,
+                x0.max(*x1) + pad,
+                y0.max(*y1) + pad,
+            ),
+            AnnotationKind::Brush { points } | AnnotationKind::Highlighter { points } => {
+                let Some(&(fx, fy)) = points.first() else {
+                    return (0.0, 0.0, 0.0, 0.0);
+                };
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (fx, fy, fx, fy);
+                for &(px, py) in points.iter().skip(1) {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                let p = pad * 2.0;
+                (min_x - p, min_y - p, max_x + p, max_y + p)
+            }
+            AnnotationKind::Text {
+                x,
+                text,
+                font_size,
+                y,
+            } => {
+                let est_w = (text.chars().count() as f32 * font_size * 0.65).max(font_size * 1.5);
+                let lines = text.lines().count().max(1) as f32;
+                let est_h = font_size * 1.35 * lines;
+                (*x - 2.0, *y - 2.0, *x + est_w + 4.0, *y + est_h + 4.0)
+            }
+            AnnotationKind::Counter { x, y, radius, .. } => {
+                (*x - *radius, *y - *radius, *x + *radius, *y + *radius)
+            }
+        }
+    }
+
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match &mut self.kind {
+            AnnotationKind::Rect { x0, y0, x1, y1, .. }
+            | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Arrow { x0, y0, x1, y1 }
+            | AnnotationKind::Line { x0, y0, x1, y1 }
+            | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
+            | AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
+                *x0 += dx;
+                *y0 += dy;
+                *x1 += dx;
+                *y1 += dy;
+            }
+            AnnotationKind::Brush { points } | AnnotationKind::Highlighter { points } => {
+                for p in points {
+                    p.0 += dx;
+                    p.1 += dy;
+                }
+            }
+            AnnotationKind::Text { x, y, .. } | AnnotationKind::Counter { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+        }
+    }
+
+    pub fn hit_test(&self, px: f32, py: f32, tolerance: f32) -> bool {
+        let hit_tol = (self.stroke_width * 0.5 + tolerance).max(4.0);
+        match &self.kind {
+            AnnotationKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled: false,
+            } => {
+                let lx = x0.min(*x1);
+                let rx = x0.max(*x1);
+                let ty = y0.min(*y1);
+                let by = y0.max(*y1);
+                let in_outer = px >= lx - hit_tol
+                    && px <= rx + hit_tol
+                    && py >= ty - hit_tol
+                    && py <= by + hit_tol;
+                let in_inner = px > lx + hit_tol
+                    && px < rx - hit_tol
+                    && py > ty + hit_tol
+                    && py < by - hit_tol;
+                in_outer && !in_inner
+            }
+            AnnotationKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled: false,
+            } => {
+                let cx = (*x0 + *x1) * 0.5;
+                let cy = (*y0 + *y1) * 0.5;
+                let rx = ((x1 - x0).abs() * 0.5).max(1.0);
+                let ry = ((y1 - y0).abs() * 0.5).max(1.0);
+                let dx = px - cx;
+                let dy = py - cy;
+                let out_d = (dx / (rx + hit_tol)).powi(2) + (dy / (ry + hit_tol)).powi(2);
+                let in_rx = (rx - hit_tol).max(0.5);
+                let in_ry = (ry - hit_tol).max(0.5);
+                let in_d = if rx > hit_tol && ry > hit_tol {
+                    (dx / in_rx).powi(2) + (dy / in_ry).powi(2)
+                } else {
+                    2.0
+                };
+                out_d <= 1.0 && in_d >= 1.0
+            }
+            AnnotationKind::Line { x0, y0, x1, y1 } | AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+                point_to_segment_dist(px, py, *x0, *y0, *x1, *y1) <= hit_tol
+            }
+            AnnotationKind::Counter { x, y, radius, .. } => {
+                let dx = px - *x;
+                let dy = py - *y;
+                (dx * dx + dy * dy).sqrt() <= *radius + tolerance
+            }
+            _ => {
+                let (min_x, min_y, max_x, max_y) = self.bounding_box();
+                px >= min_x - tolerance
+                    && px <= max_x + tolerance
+                    && py >= min_y - tolerance
+                    && py <= max_y + tolerance
+            }
+        }
+    }
+}
+
+fn point_to_segment_dist(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-6 {
+        return ((px - x0).powi(2) + (py - y0).powi(2)).sqrt();
+    }
+    let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = x0 + t * dx;
+    let proj_y = y0 + t * dy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+const MAX_UNDO_STEPS: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+pub struct AnnotationDocument {
+    pub items: Vec<AnnotationItem>,
+    pub selected_id: Option<AnnotationId>,
+    undo_stack: Vec<Vec<AnnotationItem>>,
+    redo_stack: Vec<Vec<AnnotationItem>>,
+    next_id: u64,
+    next_counter: u32,
+}
+
+impl AnnotationDocument {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected_id: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_id: 1,
+            next_counter: 1,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn next_counter_value(&self) -> u32 {
+        self.next_counter.max(1)
+    }
+
+    pub fn allocate_id(&mut self) -> AnnotationId {
+        let id = AnnotationId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    pub fn checkpoint(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.items.clone());
+        self.redo_stack.clear();
+    }
+
+    pub fn add_item(
+        &mut self,
+        color: RgbaColor,
+        stroke_width: f32,
+        kind: AnnotationKind,
+    ) -> AnnotationId {
+        self.checkpoint();
+        let id = self.allocate_id();
+        if let AnnotationKind::Counter { number, .. } = &kind {
+            self.next_counter = self.next_counter.max(number.saturating_add(1));
+        }
+        self.items.push(AnnotationItem {
+            id,
+            color,
+            stroke_width,
+            kind,
+        });
+        self.selected_id = Some(id);
+        id
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut self.items, prev);
+        self.redo_stack.push(cur);
+        self.selected_id = None;
+        self.recompute_next_counter();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut self.items, next);
+        self.undo_stack.push(cur);
+        self.selected_id = None;
+        self.recompute_next_counter();
+        true
+    }
+
+    pub fn select_at(&mut self, px: f32, py: f32, tolerance: f32) -> Option<AnnotationId> {
+        let hit = self
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.hit_test(px, py, tolerance))
+            .map(|item| item.id);
+        self.selected_id = hit;
+        hit
+    }
+
+    pub fn move_selected(&mut self, dx: f32, dy: f32) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.translate(dx, dy);
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            self.selected_id = None;
+            return false;
+        };
+        self.checkpoint();
+        self.items.remove(pos);
+        self.selected_id = None;
+        self.recompute_next_counter();
+        true
+    }
+
+    pub fn clear(&mut self) {
+        if !self.items.is_empty() {
+            self.checkpoint();
+            self.items.clear();
+            self.selected_id = None;
+            self.next_counter = 1;
+        }
+    }
+
+    fn recompute_next_counter(&mut self) {
+        let max_num = self
+            .items
+            .iter()
+            .filter_map(|item| match item.kind {
+                AnnotationKind::Counter { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.next_counter = max_num.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_undo_redo_move_delete_and_counter_sequencing() {
+        let mut doc = AnnotationDocument::new();
+        let c1 = doc.add_item(
+            DEFAULT_PALETTE[0],
+            2.0,
+            AnnotationKind::Counter {
+                x: 50.0,
+                y: 60.0,
+                number: doc.next_counter_value(),
+                radius: 14.0,
+            },
+        );
+        assert_eq!(doc.next_counter_value(), 2);
+
+        let _r1 = doc.add_item(
+            DEFAULT_PALETTE[4],
+            3.0,
+            AnnotationKind::Rect {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 120.0,
+                y1: 80.0,
+                filled: false,
+            },
+        );
+        assert_eq!(doc.items.len(), 2);
+
+        assert!(doc.undo());
+        assert_eq!(doc.items.len(), 1);
+        assert!(doc.redo());
+        assert_eq!(doc.items.len(), 2);
+
+        assert_eq!(doc.select_at(50.0, 60.0, 4.0), Some(c1));
+        doc.checkpoint();
+        assert!(doc.move_selected(15.0, -10.0));
+        assert_eq!(doc.items[0].bounding_box().0, 51.0);
+
+        assert!(doc.delete_selected());
+        assert_eq!(doc.items.len(), 1);
+        assert_eq!(doc.next_counter_value(), 1);
+    }
+}
