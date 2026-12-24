@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
-    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
-    SRCCOPY, SelectObject,
+    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -468,10 +468,12 @@ unsafe extern "system" fn capture_monitor_enum_proc(
 ) -> BOOL {
     // SAFETY: `lparam` points to stack-local `Vec<MonitorInfo>` during synchronous `EnumDisplayMonitors`.
     let list = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     // SAFETY: Populates monitor bounds and primary flag.
-    if unsafe { GetMonitorInfoW(hmon, (&mut info.monitorInfo as *mut _).cast()).as_bool() } {
+    if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
         let mut dpi_x = USER_DEFAULT_SCREEN_DPI;
         let mut dpi_y = USER_DEFAULT_SCREEN_DPI;
         // SAFETY: Read-only PerMonitorV2 DPI query.
@@ -485,9 +487,9 @@ unsafe extern "system" fn capture_monitor_enum_proc(
         };
         list.push(MonitorInfo {
             hmonitor: hmon,
-            phys_rect: info.monitorInfo.rcMonitor,
+            phys_rect: info.rcMonitor,
             scale_factor: scale,
-            is_primary: (info.monitorInfo.dwFlags & 1) != 0,
+            is_primary: (info.dwFlags & 1) != 0,
         });
     }
     BOOL(1)
