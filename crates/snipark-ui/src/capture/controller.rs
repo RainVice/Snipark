@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,8 @@ use snipark_capture::{
     AnnotationDocument, AnnotationTool, DEFAULT_PALETTE, DisplaySnapshot, OcrEnginePort, OcrError,
     OcrResult, PermissionState, PinClipboardContent, PinContent, PinId, PinItemState, PixelBuffer,
     PixelRect, RgbaColor, SCROLL_PREVIEW_CHROME_PX, SaveFileDialogPort, ScreenCapturePort,
-    ScrollStitcher, StitchConfig, StitchStepOutcome, compute_scroll_preview_window_size,
+    ScrollDirection, ScrollPreviewFrame, ScrollStitcher, StitchConfig, StitchStepOutcome,
+    adaptive_scroll_notches, compute_scroll_preview_window_size, frame_motion_diff,
     parse_color_pin_text, sanitize_pin_text,
 };
 use snipark_domain::{
@@ -30,7 +31,7 @@ use snipark_platform::{
     prepare_cloaked_floating_window, reveal_floating_window, write_png_to_os_clipboard,
 };
 
-use crate::capture::overlay_view::CaptureOverlayView;
+use crate::capture::overlay_view::{CaptureOverlayView, CaptureSessionState};
 use crate::capture::pin_view::PinWindowView;
 use crate::capture::scroll_hud_view::{ScrollFrameView, ScrollPreviewView, ScrollToolbarView};
 use crate::shared::theme::ThemeTokens;
@@ -64,6 +65,63 @@ pub struct CapturePorts {
     pub ocr: Arc<dyn OcrEnginePort>,
     pub save_dialog: Arc<dyn SaveFileDialogPort>,
     pub translator: Arc<SharedTranslator>,
+}
+
+/// Requested exit action from PixPin-style `ScrollToolbarView` (stored atomically).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrollFinishAction {
+    Running = 0,
+    Edit = 1,
+    Ocr = 2,
+    Pin = 3,
+    Save = 4,
+    Copy = 5,
+    Cancel = 6,
+}
+
+impl ScrollFinishAction {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Edit,
+            2 => Self::Ocr,
+            3 => Self::Pin,
+            4 => Self::Save,
+            5 => Self::Copy,
+            6 => Self::Cancel,
+            _ => Self::Running,
+        }
+    }
+}
+
+struct ScrollWorkerControl {
+    finish_action: AtomicU8,
+    auto_enabled: AtomicBool,
+    direction: AtomicU8, // 0 = Vertical, 1 = Horizontal
+    reset_seq: AtomicU64,
+}
+
+impl ScrollWorkerControl {
+    fn new() -> Self {
+        Self {
+            finish_action: AtomicU8::new(ScrollFinishAction::Running as u8),
+            auto_enabled: AtomicBool::new(false),
+            direction: AtomicU8::new(0),
+            reset_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn action(&self) -> ScrollFinishAction {
+        ScrollFinishAction::from_u8(self.finish_action.load(Ordering::Acquire))
+    }
+
+    fn direction(&self) -> ScrollDirection {
+        if self.direction.load(Ordering::Acquire) == 1 {
+            ScrollDirection::Horizontal
+        } else {
+            ScrollDirection::Vertical
+        }
+    }
 }
 
 struct OverlayWindowEntry {
@@ -111,9 +169,7 @@ pub struct CaptureCoordinator {
     pub last_stroke_width: f32,
 
     // Active scrolling capture state (decoupled from fullscreen overlays!)
-    scroll_stop_flag: Option<Arc<AtomicBool>>,
-    scroll_cancel_flag: Option<Arc<AtomicBool>>,
-    scroll_auto_flag: Option<Arc<AtomicBool>>,
+    scroll_control: Option<Arc<ScrollWorkerControl>>,
     scroll_preview: Option<ScrollPreviewEntry>,
     scroll_toolbar: Option<ScrollToolbarEntry>,
     scroll_frame: Option<AnyWindowHandle>,
@@ -149,9 +205,7 @@ impl CaptureCoordinator {
             last_tool: AnnotationTool::Rect,
             last_color: DEFAULT_PALETTE[0],
             last_stroke_width: 3.0,
-            scroll_stop_flag: None,
-            scroll_cancel_flag: None,
-            scroll_auto_flag: None,
+            scroll_control: None,
             scroll_preview: None,
             scroll_toolbar: None,
             scroll_frame: None,
@@ -237,25 +291,46 @@ impl CaptureCoordinator {
         let defer_show = cfg!(target_os = "windows");
         self.pending_overlay_opens = displays.len();
 
-        for (idx, disp) in displays.into_iter().enumerate() {
-            let display_id = display_id_from_work_area(&disp.id).map(gpui::DisplayId::from);
-            let disp_phys = disp.physical_bounds;
+        let display_open_specs: Vec<(Option<gpui::DisplayId>, PixelRect, Rect)> = displays
+            .iter()
+            .map(|d| {
+                (
+                    display_id_from_work_area(&d.id).map(gpui::DisplayId::from),
+                    d.physical_bounds,
+                    d.logical_bounds,
+                )
+            })
+            .collect();
+
+        let session = cx.new(|_| {
+            CaptureSessionState::new(
+                displays,
+                windows,
+                self.settings.clone(),
+                self.locale,
+                self.theme_mode,
+                self.last_tool,
+                self.last_color,
+                self.last_stroke_width,
+                false,
+                None,
+            )
+        });
+
+        for (idx, (display_id, disp_phys, disp_logical)) in
+            display_open_specs.into_iter().enumerate()
+        {
             let bounds = Bounds {
                 origin: GpuiPoint {
-                    x: px(disp.logical_bounds.origin.x),
-                    y: px(disp.logical_bounds.origin.y),
+                    x: px(disp_logical.origin.x),
+                    y: px(disp_logical.origin.y),
                 },
                 size: GpuiSize {
-                    width: px(disp.logical_bounds.size.width),
-                    height: px(disp.logical_bounds.size.height),
+                    width: px(disp_logical.size.width),
+                    height: px(disp_logical.size.height),
                 },
             };
-            let image_rect = Rect::new(
-                0.0,
-                0.0,
-                disp.logical_bounds.size.width,
-                disp.logical_bounds.size.height,
-            );
+            let image_rect = Rect::new(0.0, 0.0, disp_logical.size.width, disp_logical.size.height);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -271,14 +346,8 @@ impl CaptureCoordinator {
                 ..Default::default()
             };
 
-            let snap_windows = windows.clone();
             let coord_for_view = coord.clone();
-            let settings = self.settings.clone();
-            let locale = self.locale;
-            let theme_mode = self.theme_mode;
-            let initial_tool = self.last_tool;
-            let initial_color = self.last_color;
-            let initial_stroke = self.last_stroke_width;
+            let session_for_view = session.clone();
             let is_active_display = idx == 0;
 
             cx.open_window(options, move |window, cx| {
@@ -294,17 +363,9 @@ impl CaptureCoordinator {
                 let view = cx.new(|cx| {
                     CaptureOverlayView::new(
                         coord_for_view.clone(),
-                        disp,
+                        session_for_view,
+                        idx,
                         image_rect,
-                        snap_windows,
-                        settings,
-                        locale,
-                        theme_mode,
-                        initial_tool,
-                        initial_color,
-                        initial_stroke,
-                        false,
-                        None,
                         cx,
                     )
                 });
@@ -335,7 +396,12 @@ impl CaptureCoordinator {
                         let valid = coord_reveal.read(cx).overlay_epoch == expected_epoch;
                         if valid {
                             if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                                reveal_floating_window(raw.as_raw(), is_active_display);
+                                let raw_handle = raw.as_raw();
+                                // Re-verify exact 0-offset client alignment right before reveal in
+                                // case `WM_DPICHANGED` adjusted non-client metrics on secondary monitors.
+                                position_capture_overlay_window_physical(raw_handle, disp_phys);
+                                window.bounds_changed(cx);
+                                reveal_floating_window(raw_handle, is_active_display);
                             }
                             if is_active_display && let Some(v) = view_focus.upgrade() {
                                 v.read(cx).focus_handle(cx).focus(window, cx);
@@ -363,6 +429,16 @@ impl CaptureCoordinator {
         source_ref: Option<(EntryId, u64)>,
         cx: &mut Context<Self>,
     ) {
+        self.open_editor_for_image_inner(image, source_ref, false, cx);
+    }
+
+    fn open_editor_for_image_inner(
+        &mut self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        auto_ocr: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.close_overlay_windows_only(cx);
         let img_w = image.width.max(1) as f32;
         let img_h = image.height.max(1) as f32;
@@ -371,7 +447,7 @@ impl CaptureCoordinator {
         let fit = (max_canvas_w / img_w).min(max_canvas_h / img_h).min(1.0);
         let canvas_w = (img_w * fit).round().max(120.0);
         let canvas_h = (img_h * fit).round().max(90.0);
-        let win_w = (canvas_w + 48.0).clamp(680.0, 1340.0);
+        let win_w = (canvas_w + 48.0).clamp(800.0, 1340.0);
         let win_h = (canvas_h + 112.0).clamp(360.0, 880.0);
         let img_origin_x = ((win_w - canvas_w) * 0.5).round();
         let img_origin_y = 20.0f32;
@@ -387,6 +463,20 @@ impl CaptureCoordinator {
             is_primary: true,
             image,
         };
+        let session = cx.new(|_| {
+            CaptureSessionState::new(
+                vec![snap],
+                Arc::new(Vec::new()),
+                self.settings.clone(),
+                self.locale,
+                self.theme_mode,
+                self.last_tool,
+                self.last_color,
+                self.last_stroke_width,
+                true,
+                source_ref,
+            )
+        });
         let bounds = Bounds {
             origin: GpuiPoint {
                 x: px(win_rect.origin.x),
@@ -412,12 +502,6 @@ impl CaptureCoordinator {
         };
         let coord = cx.entity();
         let expected_epoch = self.overlay_epoch;
-        let settings = self.settings.clone();
-        let locale = self.locale;
-        let theme_mode = self.theme_mode;
-        let initial_tool = self.last_tool;
-        let initial_color = self.last_color;
-        let initial_stroke = self.last_stroke_width;
         self.pending_overlay_opens = 1;
 
         cx.open_window(options, move |window, cx| {
@@ -430,23 +514,8 @@ impl CaptureCoordinator {
                     prepare_cloaked_floating_window(raw_handle);
                 }
             }
-            let view = cx.new(|cx| {
-                CaptureOverlayView::new(
-                    coord.clone(),
-                    snap,
-                    image_rect,
-                    Arc::new(Vec::new()),
-                    settings,
-                    locale,
-                    theme_mode,
-                    initial_tool,
-                    initial_color,
-                    initial_stroke,
-                    true,
-                    source_ref,
-                    cx,
-                )
-            });
+            let view =
+                cx.new(|cx| CaptureOverlayView::new(coord.clone(), session, 0, image_rect, cx));
             view.read(cx).focus_handle(cx).focus(window, cx);
             let handle = gpui::Window::window_handle(window);
             let still_active = coord.update(cx, |c, _| {
@@ -464,25 +533,33 @@ impl CaptureCoordinator {
             if !still_active {
                 view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                 window.remove_window();
-            } else if defer_show {
-                let coord_reveal = coord.clone();
-                let view_focus = view.downgrade();
-                window.refresh();
-                window.on_next_frame(move |window, cx| {
-                    if coord_reveal.read(cx).overlay_epoch == expected_epoch {
-                        if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                            reveal_floating_window(raw.as_raw(), true);
-                        }
-                        if let Some(v) = view_focus.upgrade() {
-                            v.read(cx).focus_handle(cx).focus(window, cx);
-                        }
-                    }
-                });
             } else {
-                if let Ok(raw) = HasWindowHandle::window_handle(window) {
-                    force_activate_floating_window(raw.as_raw());
+                if auto_ocr {
+                    let view_ocr = view.downgrade();
+                    window.defer(cx, move |_, cx| {
+                        let _ = view_ocr.update(cx, |v, cx| v.trigger_ocr(false, cx));
+                    });
                 }
-                view.read(cx).focus_handle(cx).focus(window, cx);
+                if defer_show {
+                    let coord_reveal = coord.clone();
+                    let view_focus = view.downgrade();
+                    window.refresh();
+                    window.on_next_frame(move |window, cx| {
+                        if coord_reveal.read(cx).overlay_epoch == expected_epoch {
+                            if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                                reveal_floating_window(raw.as_raw(), true);
+                            }
+                            if let Some(v) = view_focus.upgrade() {
+                                v.read(cx).focus_handle(cx).focus(window, cx);
+                            }
+                        }
+                    });
+                } else {
+                    if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                        force_activate_floating_window(raw.as_raw());
+                    }
+                    view.read(cx).focus_handle(cx).focus(window, cx);
+                }
             }
             view
         })
@@ -1016,15 +1093,16 @@ impl CaptureCoordinator {
         (self.callbacks.on_open_settings)(cx);
     }
 
-    /// Starts vertical scrolling screenshot capture inside `phys_rect` (`doc/12-capture.md`).
+    /// Starts bidirectional (Vertical / Horizontal, Forward & Reverse) scrolling screenshot capture
+    /// inside `phys_rect` (`doc/12-capture.md`).
     ///
-    /// Immediately closes all fullscreen opaque capture overlays so the real target application
-    /// underneath is visible and directly scrollable (both manually and via auto-scroll), opens:
-    /// 1. Click-through capture-excluded cyan frame border (`ScrollFrameView`),
-    /// 2. Pure live preview strip (`ScrollPreviewView`) beside the frame that dynamically grows
-    ///    taller as frames stitch without squishing width or displaying verbose copy, and
-    /// 3. Separate horizontal screenshot-style floating toolbar (`ScrollToolbarView`) anchored
-    ///    directly below the capture frame.
+    /// Immediately closes fullscreen opaque capture overlays so the real target application
+    /// underneath is visible and directly scrollable, opens:
+    /// 1. Click-through capture-excluded blue frame border (`ScrollFrameView`),
+    /// 2. Live preview strip (`ScrollPreviewView`) with PixPin's green current-viewport overlay
+    ///    positioned beside the frame (Vertical) or below/above (Horizontal), growing dynamically,
+    /// 3. PixPin-style horizontal floating action toolbar (`ScrollToolbarView`) with live `W × H`,
+    ///    `纵向/横向` switch, non-hijacking Auto-Scroll, Reset, Edit, OCR, Pin, Save, Cancel, Copy.
     pub fn start_scroll_capture(
         &mut self,
         phys_rect: PixelRect,
@@ -1035,39 +1113,17 @@ impl CaptureCoordinator {
     ) {
         self.cancel_scroll_capture();
         self.close_scroll_windows(cx);
-        // Uncover the desktop immediately so the target window can be scrolled and captured!
         self.close_overlay_windows_only(cx);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let auto_flag = Arc::new(AtomicBool::new(false));
-        self.scroll_stop_flag = Some(stop_flag.clone());
-        self.scroll_cancel_flag = Some(cancel_flag.clone());
-        self.scroll_auto_flag = Some(auto_flag.clone());
+        let control = Arc::new(ScrollWorkerControl::new());
+        self.scroll_control = Some(control.clone());
         let expected_scroll_epoch = self.scroll_epoch;
 
+        let max_preview_win_w = (display_logical.size.width - 48.0).clamp(220.0, 1200.0);
         let max_preview_win_h = (display_logical.size.height - 48.0).clamp(180.0, 960.0);
-        let (prev_w, init_prev_h) = compute_scroll_preview_window_size(
-            phys_rect.width,
-            phys_rect.height,
-            logical_rect.size.width,
-            max_preview_win_h,
-        );
-        let prev_x = if logical_rect.right() + 14.0 + prev_w <= display_logical.right() {
-            logical_rect.right() + 14.0
-        } else if logical_rect.left() - 14.0 - prev_w >= display_logical.left() {
-            logical_rect.left() - 14.0 - prev_w
-        } else {
-            (display_logical.right() - prev_w - 16.0).max(display_logical.left() + 8.0)
-        };
-        let prev_y = logical_rect.top().clamp(
-            display_logical.top() + 12.0,
-            (display_logical.bottom() - init_prev_h - 16.0).max(display_logical.top() + 12.0),
-        );
-        let init_prev_rect = Rect::new(prev_x, prev_y, prev_w, init_prev_h);
 
-        // Screenshot-style horizontal toolbar anchored directly below the capture frame.
-        let tb_w = 276.0f32.min((display_logical.size.width - 16.0).max(220.0));
+        // PixPin-style horizontal toolbar anchored directly below the capture frame.
+        let tb_w = 540.0f32.min((display_logical.size.width - 16.0).max(380.0));
         let tb_h = 38.0f32;
         let tb_x = (logical_rect.left() + (logical_rect.size.width - tb_w) * 0.5).clamp(
             display_logical.left() + 8.0,
@@ -1082,7 +1138,52 @@ impl CaptureCoordinator {
         };
         let tb_rect = Rect::new(tb_x, tb_y, tb_w, tb_h);
 
-        // Outset click-through frame by 3 logical px so its border sits outside `phys_rect`.
+        let layout_preview_rect = move |dir: ScrollDirection, total_w: u32, total_h: u32| -> Rect {
+            let (pw, ph) = compute_scroll_preview_window_size(
+                dir,
+                total_w,
+                total_h,
+                logical_rect.size.width,
+                logical_rect.size.height,
+                max_preview_win_w,
+                max_preview_win_h,
+            );
+            match dir {
+                ScrollDirection::Vertical => {
+                    let px_x = if logical_rect.right() + 14.0 + pw <= display_logical.right() {
+                        logical_rect.right() + 14.0
+                    } else if logical_rect.left() - 14.0 - pw >= display_logical.left() {
+                        logical_rect.left() - 14.0 - pw
+                    } else {
+                        (display_logical.right() - pw - 16.0).max(display_logical.left() + 8.0)
+                    };
+                    let px_y = logical_rect.top().clamp(
+                        display_logical.top() + 12.0,
+                        (display_logical.bottom() - ph - 16.0).max(display_logical.top() + 12.0),
+                    );
+                    Rect::new(px_x, px_y, pw, ph)
+                }
+                ScrollDirection::Horizontal => {
+                    let px_x = logical_rect.left().clamp(
+                        display_logical.left() + 12.0,
+                        (display_logical.right() - pw - 16.0).max(display_logical.left() + 12.0),
+                    );
+                    let px_y = if tb_rect.bottom() + 10.0 + ph <= display_logical.bottom() - 8.0 {
+                        tb_rect.bottom() + 10.0
+                    } else if logical_rect.top() - 12.0 - ph >= display_logical.top() + 8.0 {
+                        logical_rect.top() - 12.0 - ph
+                    } else {
+                        (display_logical.bottom() - ph - 12.0).max(display_logical.top() + 8.0)
+                    };
+                    Rect::new(px_x, px_y, pw, ph)
+                }
+            }
+        };
+
+        let init_prev_rect =
+            layout_preview_rect(ScrollDirection::Vertical, phys_rect.width, phys_rect.height);
+
+        // Outset click-through frame by 3 logical px so its border sits cleanly outside `phys_rect`.
         let frame_rect = Rect::new(
             (logical_rect.left() - 3.0).max(display_logical.left()),
             (logical_rect.top() - 3.0).max(display_logical.top()),
@@ -1156,7 +1257,7 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 2. Open pure dynamic-height capture-excluded preview strip beside the capture frame.
+        // 2. Open pure dynamic capture-excluded preview strip with green current-viewport overlay.
         let prev_bounds = Bounds {
             origin: GpuiPoint {
                 x: px(init_prev_rect.origin.x),
@@ -1232,7 +1333,7 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 3. Open separate screenshot-style horizontal floating toolbar directly below the frame.
+        // 3. Open separate PixPin-style horizontal floating toolbar directly below the frame.
         let tb_bounds = Bounds {
             origin: GpuiPoint {
                 x: px(tb_rect.origin.x),
@@ -1247,6 +1348,8 @@ impl CaptureCoordinator {
             Arc::new(Mutex::new(None));
         let toolbar_slot_open = toolbar_slot.clone();
         let coord_tb = coord.clone();
+        let init_w = phys_rect.width;
+        let init_h = phys_rect.height;
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(tb_bounds)),
@@ -1270,7 +1373,8 @@ impl CaptureCoordinator {
                         prepare_cloaked_floating_window(raw_handle);
                     }
                 }
-                let view = cx.new(|cx| ScrollToolbarView::new(coord_tb.clone(), locale, cx));
+                let view = cx
+                    .new(|cx| ScrollToolbarView::new(coord_tb.clone(), locale, init_w, init_h, cx));
                 let handle = gpui::Window::window_handle(window);
                 let still_active = coord_tb.update(cx, |c, _| {
                     if c.scroll_epoch == expected_scroll_epoch {
@@ -1306,11 +1410,9 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 4. Background capture & stitching loop (zero heavy work on the UI thread!).
+        // 4. Background bidirectional capture, frame-settling auto-scroll & stitching loop.
         let capture_port = self.capture_port.clone();
-        let stop_worker = stop_flag;
-        let cancel_worker = cancel_flag;
-        let auto_worker = auto_flag;
+        let ctrl_worker = control;
         let phys_center = (
             phys_rect.x + (phys_rect.width as i32) / 2,
             phys_rect.y + (phys_rect.height as i32) / 2,
@@ -1320,36 +1422,56 @@ impl CaptureCoordinator {
             y: logical_rect.top() + logical_rect.size.height * 0.5,
         };
         let render_scale = scale_factor.clamp(1.0, 2.0);
-        let strip_px_w =
-            ((prev_w - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round() as u32;
-        let strip_max_px_h = ((max_preview_win_h - SCROLL_PREVIEW_CHROME_PX).max(64.0)
-            * render_scale)
-            .round() as u32;
+
+        let build_preview_for = move |stitcher: &ScrollStitcher| -> ScrollPreviewFrame {
+            let dir = stitcher.direction();
+            let (tw, th) = stitcher.dimensions();
+            let rect = layout_preview_rect(dir, tw, th);
+            let (cross_px, max_axis_px) = match dir {
+                ScrollDirection::Vertical => (
+                    ((rect.size.width - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
+                        as u32,
+                    ((max_preview_win_h - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale)
+                        .round() as u32,
+                ),
+                ScrollDirection::Horizontal => (
+                    ((rect.size.height - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
+                        as u32,
+                    ((max_preview_win_w - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale)
+                        .round() as u32,
+                ),
+            };
+            stitcher.preview_frame(cross_px, max_axis_px)
+        };
 
         cx.spawn(async move |this, cx| {
-            // Wait for the closed opaque capture overlay HWNDs to leave the DWM compositor.
+            // Let closing fullscreen opaque capture overlays leave the DWM compositor.
             cx.background_executor()
-                .timer(Duration::from_millis(100))
+                .timer(Duration::from_millis(90))
                 .await;
-            if stop_worker.load(Ordering::Relaxed) {
+            if ctrl_worker.action() != ScrollFinishAction::Running {
                 let _ = this.update(cx, |c, cx| c.close_scroll_windows(cx));
                 return;
             }
 
             let cap_init = capture_port.clone();
+            let init_dir = ctrl_worker.direction();
             let init_res = cx
                 .background_executor()
                 .spawn(async move {
                     let initial = cap_init.capture_screen_pixel_rect(phys_rect)?;
-                    let stitcher = ScrollStitcher::new(initial, StitchConfig::default());
-                    let preview = stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
-                    let h = stitcher.current_height();
-                    Ok::<_, snipark_capture::CaptureError>((stitcher, preview, h))
+                    let cfg = StitchConfig {
+                        direction: init_dir,
+                        ..StitchConfig::default()
+                    };
+                    let stitcher = ScrollStitcher::new(initial, cfg);
+                    let preview = build_preview_for(&stitcher);
+                    Ok::<_, snipark_capture::CaptureError>((stitcher, preview))
                 })
                 .await;
 
-            let (stitcher_cell, init_preview, init_h) = match init_res {
-                Ok((st, prev, h)) => (Arc::new(Mutex::new(Some(st))), prev, h),
+            let (stitcher_cell, init_preview) = match init_res {
+                Ok((st, prev)) => (Arc::new(Mutex::new(Some(st))), prev),
                 Err(err) => {
                     let _ = this.update(cx, |c, cx| {
                         c.close_scroll_windows(cx);
@@ -1364,27 +1486,21 @@ impl CaptureCoordinator {
                 }
             };
 
-            let push_scroll_ui = |height: u32,
-                                  preview: Option<PixelBuffer>,
+            let push_scroll_ui = |preview: Option<ScrollPreviewFrame>,
+                                  total_w: u32,
+                                  total_h: u32,
+                                  dir: ScrollDirection,
                                   budget_hit: bool,
                                   auto_on: bool,
                                   cx: &mut gpui::AsyncApp| {
-                if let Some(prev_buf) = preview {
-                    let (next_w, next_h) = compute_scroll_preview_window_size(
-                        phys_rect.width,
-                        height,
-                        logical_rect.size.width,
-                        max_preview_win_h,
-                    );
+                if let Some(prev_frame) = preview {
+                    let next_rect = layout_preview_rect(dir, total_w, total_h);
                     let slot_snapshot = preview_slot.lock().ok().and_then(|mut guard| {
                         let (handle, weak, cur_rect) = guard.as_mut()?;
-                        let resized = (next_h - cur_rect.size.height).abs() >= 1.0
-                            || (next_w - cur_rect.size.width).abs() >= 1.0;
-                        let next_y = cur_rect.origin.y.min(
-                            (display_logical.bottom() - next_h - 16.0)
-                                .max(display_logical.top() + 12.0),
-                        );
-                        let next_rect = Rect::new(cur_rect.origin.x, next_y, next_w, next_h);
+                        let resized = (next_rect.size.height - cur_rect.size.height).abs() >= 1.0
+                            || (next_rect.size.width - cur_rect.size.width).abs() >= 1.0
+                            || (next_rect.origin.x - cur_rect.origin.x).abs() >= 1.0
+                            || (next_rect.origin.y - cur_rect.origin.y).abs() >= 1.0;
                         if resized {
                             *cur_rect = next_rect;
                         }
@@ -1410,14 +1526,16 @@ impl CaptureCoordinator {
                                 window.bounds_changed(cx);
                             }
                             let _ = weak.update(cx, |pv, cx| {
-                                pv.update_preview(prev_buf, window, cx);
+                                pv.update_preview(prev_frame, window, cx);
                             });
                         });
                     }
                 }
                 let tb_opt = toolbar_slot.lock().ok().and_then(|g| g.clone());
                 if let Some(tb_weak) = tb_opt {
-                    let _ = tb_weak.update(cx, |tb, cx| tb.set_auto_running(auto_on, cx));
+                    let _ = tb_weak.update(cx, |tb, cx| {
+                        tb.sync_status(total_w, total_h, dir, auto_on, cx);
+                    });
                 }
                 if budget_hit {
                     let _ = this.update(cx, |c, cx| {
@@ -1427,80 +1545,184 @@ impl CaptureCoordinator {
                 }
             };
 
-            push_scroll_ui(init_h, Some(init_preview), false, false, cx);
+            let (iw, ih) = (init_preview.total_width, init_preview.total_height);
+            push_scroll_ui(Some(init_preview), iw, ih, init_dir, false, false, cx);
 
-            let mut last_auto_tick = std::time::Instant::now();
-            while !stop_worker.load(Ordering::Relaxed) {
-                let auto_enabled = auto_worker.load(Ordering::Relaxed);
-                let interval_ms = if auto_enabled { 240 } else { 140 };
+            let mut seen_reset_seq = ctrl_worker.reset_seq.load(Ordering::Acquire);
+            let mut post_msg_stalls: u32 = 0;
+
+            while ctrl_worker.action() == ScrollFinishAction::Running {
+                // Handle direction switch or manual Reset immediately.
+                let cur_reset_seq = ctrl_worker.reset_seq.load(Ordering::Acquire);
+                if cur_reset_seq != seen_reset_seq {
+                    seen_reset_seq = cur_reset_seq;
+                    post_msg_stalls = 0;
+                    let next_dir = ctrl_worker.direction();
+                    let cap_r = capture_port.clone();
+                    let st_r = stitcher_cell.clone();
+                    let reset_out = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let fresh = cap_r.capture_screen_pixel_rect(phys_rect).ok()?;
+                            let cfg = StitchConfig {
+                                direction: next_dir,
+                                ..StitchConfig::default()
+                            };
+                            let st = ScrollStitcher::new(fresh, cfg);
+                            let prev = build_preview_for(&st);
+                            let (w, h) = st.dimensions();
+                            if let Ok(mut guard) = st_r.lock() {
+                                *guard = Some(st);
+                            }
+                            Some((prev, w, h))
+                        })
+                        .await;
+                    if let Some((prev, w, h)) = reset_out {
+                        push_scroll_ui(Some(prev), w, h, next_dir, false, false, cx);
+                    }
+                    continue;
+                }
+
+                let auto_enabled = ctrl_worker.auto_enabled.load(Ordering::Acquire);
+                let poll_ms = if auto_enabled { 40 } else { 55 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(interval_ms))
+                    .timer(Duration::from_millis(poll_ms))
                     .await;
-                if stop_worker.load(Ordering::Relaxed) {
+                if ctrl_worker.action() != ScrollFinishAction::Running {
                     break;
                 }
 
-                let send_auto = auto_worker.load(Ordering::Relaxed)
-                    && last_auto_tick.elapsed() >= Duration::from_millis(240);
-                if send_auto {
-                    last_auto_tick = std::time::Instant::now();
-                }
-
+                let cur_dir = ctrl_worker.direction();
                 let cap_step = capture_port.clone();
                 let st_step = stitcher_cell.clone();
-                let auto_flag_step = auto_worker.clone();
+                let ctrl_step = ctrl_worker.clone();
+                let use_fallback = post_msg_stalls >= 2;
+
                 let step_out = cx
                     .background_executor()
                     .spawn(async move {
-                        if send_auto {
-                            let _ = cap_step.send_scroll_wheel_at(phys_center, logical_center, -4);
-                            std::thread::sleep(Duration::from_millis(90));
-                        }
-                        let frame = cap_step.capture_screen_pixel_rect(phys_rect).ok()?;
+                        let mut auto_moved = false;
+                        let frame = if auto_enabled {
+                            let axis_px = match cur_dir {
+                                ScrollDirection::Vertical => phys_rect.height,
+                                ScrollDirection::Horizontal => phys_rect.width,
+                            };
+                            let notches = adaptive_scroll_notches(axis_px, scale_factor);
+                            // Only permit hardware SendInput fallback when the user's cursor is
+                            // already inside `phys_rect` — NEVER yank/move the user's cursor!
+                            let cursor_inside = cap_step
+                                .current_cursor_physical_pos()
+                                .is_some_and(|(cx_p, cy_p)| phys_rect.contains_point(cx_p, cy_p));
+                            let before = cap_step.capture_screen_pixel_rect(phys_rect).ok()?;
+                            let _ = cap_step.send_scroll_wheel_at(
+                                phys_center,
+                                logical_center,
+                                notches,
+                                cur_dir,
+                                use_fallback && cursor_inside,
+                            );
+
+                            // Smooth frame-settling loop: poll at 35ms (up to ~245ms) so smooth
+                            // scrolling in browsers/Electron settles cleanly before stitching!
+                            let mut prev_poll = before.clone();
+                            let mut settled = before.clone();
+                            let mut saw_motion = false;
+                            for _ in 0..7 {
+                                if ctrl_step.action() != ScrollFinishAction::Running
+                                    || !ctrl_step.auto_enabled.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(35));
+                                let Some(cur_poll) =
+                                    cap_step.capture_screen_pixel_rect(phys_rect).ok()
+                                else {
+                                    break;
+                                };
+                                let step_diff = frame_motion_diff(&prev_poll, &cur_poll);
+                                if !saw_motion && frame_motion_diff(&before, &cur_poll) >= 1.8 {
+                                    saw_motion = true;
+                                }
+                                settled = cur_poll;
+                                if saw_motion && step_diff < 1.2 {
+                                    break;
+                                }
+                                prev_poll = settled.clone();
+                            }
+                            auto_moved = saw_motion;
+                            settled
+                        } else {
+                            cap_step.capture_screen_pixel_rect(phys_rect).ok()?
+                        };
+
                         let mut guard = st_step.lock().ok()?;
                         let stitcher = guard.as_mut()?;
                         let outcome = stitcher.push_frame(&frame);
+                        let (tw, th) = stitcher.dimensions();
                         match outcome {
-                            StitchStepOutcome::Appended { total_height, .. } => {
-                                let preview =
-                                    stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
+                            StitchStepOutcome::ExtendedForward { .. }
+                            | StitchStepOutcome::ExtendedReverse { .. }
+                            | StitchStepOutcome::ViewportMoved { .. } => {
+                                let preview = build_preview_for(stitcher);
                                 Some((
-                                    total_height,
                                     Some(preview),
+                                    tw,
+                                    th,
                                     false,
-                                    auto_flag_step.load(Ordering::Relaxed),
+                                    ctrl_step.auto_enabled.load(Ordering::Acquire),
                                     false,
+                                    true,
                                 ))
                             }
-                            StitchStepOutcome::BudgetReached { total_height } => {
-                                let preview =
-                                    stitcher.preview_strip_tail(strip_px_w, strip_max_px_h);
-                                Some((total_height, Some(preview), true, false, true))
+                            StitchStepOutcome::BudgetReached { .. } => {
+                                ctrl_step.auto_enabled.store(false, Ordering::Release);
+                                let preview = build_preview_for(stitcher);
+                                Some((Some(preview), tw, th, true, false, true, true))
                             }
                             StitchStepOutcome::DuplicateOrStopped
-                                if stitcher.is_scroll_stopped() =>
+                                if auto_enabled && stitcher.is_scroll_stopped() =>
                             {
-                                auto_flag_step.store(false, Ordering::Relaxed);
-                                Some((stitcher.current_height(), None, false, false, false))
+                                ctrl_step.auto_enabled.store(false, Ordering::Release);
+                                Some((None, tw, th, false, false, false, auto_moved))
                             }
-                            _ => None,
+                            _ => Some((
+                                None,
+                                tw,
+                                th,
+                                false,
+                                ctrl_step.auto_enabled.load(Ordering::Acquire),
+                                false,
+                                auto_moved,
+                            )),
                         }
                     })
                     .await;
 
-                if let Some((total_h, preview, budget_hit, auto_on, should_break)) = step_out {
-                    push_scroll_ui(total_h, preview, budget_hit, auto_on, cx);
+                if let Some((preview, tw, th, budget_hit, auto_on, should_break, moved)) = step_out
+                {
+                    if auto_enabled {
+                        if moved {
+                            post_msg_stalls = 0;
+                        } else {
+                            post_msg_stalls = post_msg_stalls.saturating_add(1);
+                        }
+                    } else {
+                        post_msg_stalls = 0;
+                    }
+                    if preview.is_some() || budget_hit || !auto_on {
+                        push_scroll_ui(preview, tw, th, cur_dir, budget_hit, auto_on, cx);
+                    }
                     if should_break {
                         break;
                     }
                 }
             }
 
-            let cancelled = cancel_worker.load(Ordering::Relaxed);
+            let exit_action = ctrl_worker.action();
             let final_img = cx
                 .background_executor()
                 .spawn(async move {
-                    if cancelled {
+                    if exit_action == ScrollFinishAction::Cancel {
                         return None;
                     }
                     let stitcher = stitcher_cell.lock().ok().and_then(|mut g| g.take())?;
@@ -1509,12 +1731,27 @@ impl CaptureCoordinator {
                 .await;
 
             let _ = this.update(cx, |coord, cx| {
-                coord.scroll_stop_flag = None;
-                coord.scroll_cancel_flag = None;
-                coord.scroll_auto_flag = None;
+                coord.scroll_control = None;
                 coord.close_scroll_windows(cx);
                 if let Some(img) = final_img {
-                    coord.open_editor_for_image(img, None, cx);
+                    match exit_action {
+                        ScrollFinishAction::Copy => {
+                            coord.handle_copy_image(img, false, cx);
+                        }
+                        ScrollFinishAction::Pin => {
+                            coord.pin_image(img, Some(logical_rect), None, cx);
+                        }
+                        ScrollFinishAction::Save => {
+                            coord.handle_save_image(img, false, cx);
+                        }
+                        ScrollFinishAction::Ocr => {
+                            coord.open_editor_for_image_inner(img, None, true, cx);
+                        }
+                        ScrollFinishAction::Edit | ScrollFinishAction::Running => {
+                            coord.open_editor_for_image(img, None, cx);
+                        }
+                        ScrollFinishAction::Cancel => {}
+                    }
                 }
             });
         })
@@ -1522,34 +1759,47 @@ impl CaptureCoordinator {
     }
 
     pub fn set_scroll_auto(&self, enabled: bool) {
-        if let Some(flag) = &self.scroll_auto_flag {
-            flag.store(enabled, Ordering::Relaxed);
+        if let Some(ctrl) = &self.scroll_control {
+            ctrl.auto_enabled.store(enabled, Ordering::Release);
         }
     }
 
-    /// Finishes scrolling capture and opens the stitched result in the annotation/export editor.
-    pub fn stop_scroll_capture(&mut self) {
-        if let Some(flag) = self.scroll_stop_flag.take() {
-            flag.store(true, Ordering::Relaxed);
+    pub fn set_scroll_direction(&self, dir: ScrollDirection) {
+        if let Some(ctrl) = &self.scroll_control {
+            ctrl.auto_enabled.store(false, Ordering::Release);
+            let code = match dir {
+                ScrollDirection::Vertical => 0,
+                ScrollDirection::Horizontal => 1,
+            };
+            ctrl.direction.store(code, Ordering::Release);
+            ctrl.reset_seq.fetch_add(1, Ordering::AcqRel);
         }
-        self.scroll_auto_flag = None;
+    }
+
+    pub fn reset_scroll_capture(&self) {
+        if let Some(ctrl) = &self.scroll_control {
+            ctrl.auto_enabled.store(false, Ordering::Release);
+            ctrl.reset_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Finishes scrolling capture with the requested PixPin toolbar action (`Copy`/`Pin`/`Save`/`Edit`/`Ocr`).
+    pub fn finish_scroll_capture(&mut self, action: ScrollFinishAction) {
+        if let Some(ctrl) = self.scroll_control.take() {
+            ctrl.auto_enabled.store(false, Ordering::Release);
+            ctrl.finish_action.store(action as u8, Ordering::Release);
+        }
     }
 
     /// Cancels scrolling capture and discards intermediate frames without opening the editor.
     pub fn cancel_scroll_capture(&mut self) {
-        if let Some(c) = self.scroll_cancel_flag.take() {
-            c.store(true, Ordering::Relaxed);
-        }
-        if let Some(flag) = self.scroll_stop_flag.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        self.scroll_auto_flag = None;
+        self.finish_scroll_capture(ScrollFinishAction::Cancel);
     }
 
     pub fn is_scroll_running(&self) -> bool {
-        self.scroll_stop_flag
+        self.scroll_control
             .as_ref()
-            .is_some_and(|f| !f.load(Ordering::Relaxed))
+            .is_some_and(|c| c.action() == ScrollFinishAction::Running)
     }
 
     fn open_permission_prompt(&mut self, cx: &mut Context<Self>) {

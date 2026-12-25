@@ -16,22 +16,32 @@ pub enum ResizeHandle {
     NorthWest,
 }
 
-/// Multi-monitor selection geometry operating in monitor-local logical coordinates (`0..w`, `0..h`),
-/// while converting cleanly to exact physical pixels using that monitor's `scale_factor`.
+/// Multi-monitor selection geometry operating directly in unified OS **virtual physical pixel**
+/// coordinates across all connected displays (supporting negative monitor coordinates, mixed DPIs,
+/// and seamless cross-bezel drag, move, resize, and nudge).
 #[derive(Debug, Clone)]
 pub struct SelectionState {
-    pub display_size: (f32, f32),
-    pub rect: Option<Rect>,
-    pub hover_snap: Option<Rect>,
+    pub virtual_bounds: PixelRect,
+    pub display_rects: Vec<PixelRect>,
+    pub rect: Option<PixelRect>,
+    pub hover_snap: Option<PixelRect>,
     pub active_handle: ResizeHandle,
-    pub drag_origin: Option<Point>,
-    pub drag_initial_rect: Option<Rect>,
+    pub drag_origin: Option<(i32, i32)>,
+    pub drag_initial_rect: Option<PixelRect>,
 }
 
 impl SelectionState {
-    pub fn new(display_w: f32, display_h: f32) -> Self {
+    pub fn new(display_rects: Vec<PixelRect>) -> Self {
+        let mut virtual_bounds = PixelRect::new(0, 0, 0, 0);
+        for &r in &display_rects {
+            virtual_bounds = virtual_bounds.union(r);
+        }
+        if virtual_bounds.is_empty() {
+            virtual_bounds = PixelRect::new(0, 0, 1, 1);
+        }
         Self {
-            display_size: (display_w.max(1.0), display_h.max(1.0)),
+            virtual_bounds,
+            display_rects,
             rect: None,
             hover_snap: None,
             active_handle: ResizeHandle::None,
@@ -40,68 +50,85 @@ impl SelectionState {
         }
     }
 
-    pub fn select_full_display(&mut self) {
-        self.rect = Some(Rect::new(
-            0.0,
-            0.0,
-            self.display_size.0,
-            self.display_size.1,
-        ));
+    pub fn select_display(&mut self, display_rect: PixelRect) {
+        self.rect = Some(display_rect.clamp_within(self.virtual_bounds));
         self.hover_snap = None;
     }
 
-    pub fn begin_new_or_adjust(&mut self, pt: Point, handle_radius: f32) -> ResizeHandle {
+    pub fn select_all_displays(&mut self) {
+        self.rect = Some(self.virtual_bounds);
+        self.hover_snap = None;
+    }
+
+    /// Selects `current_display` first; if `current_display` is already selected and multiple
+    /// monitors exist, expands to span ALL monitors (`virtual_bounds`).
+    pub fn toggle_display_or_all(&mut self, current_display: PixelRect) {
+        let target = current_display.clamp_within(self.virtual_bounds);
+        if self.display_rects.len() > 1 && self.rect == Some(target) {
+            self.select_all_displays();
+        } else {
+            self.select_display(target);
+        }
+    }
+
+    pub fn begin_new_or_adjust(&mut self, pt: (i32, i32), handle_radius: i32) -> ResizeHandle {
         let clamped = self.clamp_point(pt);
         let handle = self.hit_test_handle(clamped, handle_radius);
         self.active_handle = handle;
         self.drag_origin = Some(clamped);
         self.drag_initial_rect = self.rect;
         if handle == ResizeHandle::None {
-            self.rect = Some(Rect::new(clamped.x, clamped.y, 0.0, 0.0));
+            self.rect = Some(PixelRect::new(clamped.0, clamped.1, 0, 0));
         }
         handle
     }
 
-    pub fn update_drag(&mut self, pt: Point) {
+    pub fn update_drag(&mut self, pt: (i32, i32)) {
         let Some(origin) = self.drag_origin else {
             return;
         };
         let cur = self.clamp_point(pt);
-        let (max_w, max_h) = self.display_size;
-        let dx = cur.x - origin.x;
-        let dy = cur.y - origin.y;
+        let vb = self.virtual_bounds;
+        let dx = cur.0.saturating_sub(origin.0);
+        let dy = cur.1.saturating_sub(origin.1);
 
         let next = match (self.active_handle, self.drag_initial_rect) {
-            (ResizeHandle::None, _) => normalize_rect(origin.x, origin.y, cur.x, cur.y),
+            (ResizeHandle::None, _) => PixelRect::from_points(origin.0, origin.1, cur.0, cur.1),
             (ResizeHandle::Move, Some(r)) => {
-                let x = (r.origin.x + dx).clamp(0.0, (max_w - r.size.width).max(0.0));
-                let y = (r.origin.y + dy).clamp(0.0, (max_h - r.size.height).max(0.0));
-                Rect::new(x, y, r.size.width, r.size.height)
+                let max_x = vb.right().saturating_sub(r.width as i32).max(vb.x);
+                let max_y = vb.bottom().saturating_sub(r.height as i32).max(vb.y);
+                let nx = r.x.saturating_add(dx).clamp(vb.x, max_x);
+                let ny = r.y.saturating_add(dy).clamp(vb.y, max_y);
+                PixelRect::new(nx, ny, r.width, r.height)
             }
             (ResizeHandle::North, Some(r)) => {
-                normalize_rect(r.left(), cur.y, r.right(), r.bottom())
+                PixelRect::from_points(r.x, cur.1, r.right(), r.bottom())
             }
-            (ResizeHandle::South, Some(r)) => normalize_rect(r.left(), r.top(), r.right(), cur.y),
-            (ResizeHandle::West, Some(r)) => normalize_rect(cur.x, r.top(), r.right(), r.bottom()),
-            (ResizeHandle::East, Some(r)) => normalize_rect(r.left(), r.top(), cur.x, r.bottom()),
+            (ResizeHandle::South, Some(r)) => PixelRect::from_points(r.x, r.y, r.right(), cur.1),
+            (ResizeHandle::West, Some(r)) => {
+                PixelRect::from_points(cur.0, r.y, r.right(), r.bottom())
+            }
+            (ResizeHandle::East, Some(r)) => PixelRect::from_points(r.x, r.y, cur.0, r.bottom()),
             (ResizeHandle::NorthWest, Some(r)) => {
-                normalize_rect(cur.x, cur.y, r.right(), r.bottom())
+                PixelRect::from_points(cur.0, cur.1, r.right(), r.bottom())
             }
             (ResizeHandle::NorthEast, Some(r)) => {
-                normalize_rect(r.left(), cur.y, cur.x, r.bottom())
+                PixelRect::from_points(r.x, cur.1, cur.0, r.bottom())
             }
-            (ResizeHandle::SouthWest, Some(r)) => normalize_rect(cur.x, r.top(), r.right(), cur.y),
-            (ResizeHandle::SouthEast, Some(r)) => normalize_rect(r.left(), r.top(), cur.x, cur.y),
+            (ResizeHandle::SouthWest, Some(r)) => {
+                PixelRect::from_points(cur.0, r.y, r.right(), cur.1)
+            }
+            (ResizeHandle::SouthEast, Some(r)) => PixelRect::from_points(r.x, r.y, cur.0, cur.1),
             _ => return,
         };
-        self.rect = Some(clamp_rect_to_size(next, max_w, max_h));
+        self.rect = Some(next.clamp_within(vb));
     }
 
     pub fn end_drag(&mut self) {
         if let Some(r) = self.rect
-            && (r.size.width < 2.0 || r.size.height < 2.0)
+            && (r.width < 3 || r.height < 3)
         {
-            // Short click without dragging snaps to the hovered window if available.
+            // Short click without dragging snaps cleanly to the hovered window/element.
             self.rect = self.hover_snap;
         }
         self.active_handle = ResizeHandle::None;
@@ -109,31 +136,34 @@ impl SelectionState {
         self.drag_initial_rect = None;
     }
 
-    pub fn nudge(&mut self, dx: f32, dy: f32) {
+    pub fn nudge(&mut self, dx: i32, dy: i32) {
         let Some(r) = self.rect else {
             return;
         };
-        let (max_w, max_h) = self.display_size;
-        let x = (r.origin.x + dx).clamp(0.0, (max_w - r.size.width).max(0.0));
-        let y = (r.origin.y + dy).clamp(0.0, (max_h - r.size.height).max(0.0));
-        self.rect = Some(Rect::new(x, y, r.size.width, r.size.height));
+        let vb = self.virtual_bounds;
+        let max_x = vb.right().saturating_sub(r.width as i32).max(vb.x);
+        let max_y = vb.bottom().saturating_sub(r.height as i32).max(vb.y);
+        let nx = r.x.saturating_add(dx).clamp(vb.x, max_x);
+        let ny = r.y.saturating_add(dy).clamp(vb.y, max_y);
+        self.rect = Some(PixelRect::new(nx, ny, r.width, r.height));
     }
 
-    pub fn hit_test_handle(&self, pt: Point, radius: f32) -> ResizeHandle {
+    pub fn hit_test_handle(&self, pt: (i32, i32), radius: i32) -> ResizeHandle {
         let Some(r) = self.rect else {
             return ResizeHandle::None;
         };
-        if r.size.width < 4.0 || r.size.height < 4.0 {
+        if r.width < 4 || r.height < 4 {
             return ResizeHandle::None;
         }
-        let l = r.left();
-        let t = r.top();
+        let rad = radius.max(4);
+        let l = r.x;
+        let t = r.y;
         let ri = r.right();
         let b = r.bottom();
-        let mx = (l + ri) * 0.5;
-        let my = (t + b) * 0.5;
+        let mx = l + (r.width as i32) / 2;
+        let my = t + (r.height as i32) / 2;
 
-        let near = |ax: f32, ay: f32| (pt.x - ax).abs() <= radius && (pt.y - ay).abs() <= radius;
+        let near = |ax: i32, ay: i32| (pt.0 - ax).abs() <= rad && (pt.1 - ay).abs() <= rad;
 
         if near(l, t) {
             ResizeHandle::NorthWest
@@ -151,83 +181,52 @@ impl SelectionState {
             ResizeHandle::West
         } else if near(ri, my) {
             ResizeHandle::East
-        } else if r.contains_point(pt) {
+        } else if r.contains_point(pt.0, pt.1) {
             ResizeHandle::Move
         } else {
             ResizeHandle::None
         }
     }
 
-    /// Converts the active logical selection into exact physical pixel coordinates within the
-    /// monitor snapshot, guaranteeing crisp 1:1 exports across 100%, 150%, and Retina 200%.
-    pub fn to_pixel_rect(&self, scale_factor: f32, img_w: u32, img_h: u32) -> Option<PixelRect> {
-        let r = self.rect?;
-        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-            scale_factor
-        } else {
-            1.0
-        };
-        // Use actual image-to-logical ratio when provided so fractional DPR never introduces a 1px drift.
-        let sx = if self.display_size.0 > 0.0 && img_w > 0 {
-            img_w as f32 / self.display_size.0
-        } else {
-            scale
-        };
-        let sy = if self.display_size.1 > 0.0 && img_h > 0 {
-            img_h as f32 / self.display_size.1
-        } else {
-            scale
-        };
-        let x0 = (r.left() * sx).round() as i32;
-        let y0 = (r.top() * sy).round() as i32;
-        let x1 = (r.right() * sx).round() as i32;
-        let y1 = (r.bottom() * sy).round() as i32;
-        let pr = PixelRect::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
-            .clamp_to(img_w, img_h);
-        (!pr.is_empty()).then_some(pr)
-    }
-
-    fn clamp_point(&self, pt: Point) -> Point {
-        Point {
-            x: pt.x.clamp(0.0, self.display_size.0),
-            y: pt.y.clamp(0.0, self.display_size.1),
-        }
+    fn clamp_point(&self, pt: (i32, i32)) -> (i32, i32) {
+        (
+            pt.0.clamp(self.virtual_bounds.x, self.virtual_bounds.right()),
+            pt.1.clamp(self.virtual_bounds.y, self.virtual_bounds.bottom()),
+        )
     }
 }
 
-/// Finds the occlusion-aware snapping hierarchy under `local_pt` on a display, ordered from the
-/// deepest/smallest UI element up to the enclosing topmost OS window (`[element, ..., window]`).
+/// Finds the occlusion-aware snapping hierarchy under `virt_phys` in unified OS virtual physical
+/// pixel coordinates, ordered from the deepest/smallest UI element up to the enclosing topmost
+/// OS window (`[element, ..., window]`).
 ///
-/// - Respects top-level window occlusion: elements belonging to occluded background windows never
-///   bleed through the frontmost top-level window covering the cursor.
-/// - Uses unified physical pixel coordinates when `WindowSnapRect::physical_bounds` is present
-///   (Windows mixed-DPI safe), and unified logical points otherwise (macOS mixed-Retina safe).
+/// - Respects top-level window occlusion across monitors so occluded background windows never
+///   bleed through.
+/// - Preserves exact OS physical bounds on Windows (`WindowSnapRect::physical_bounds`) and maps
+///   unified logical coordinates cleanly on macOS, clamping to `virtual_bounds` so windows spanning
+///   two monitors snap intact across the bezel.
 pub fn hit_test_window_stack(
-    local_pt: Point,
+    virt_phys: (i32, i32),
     display_logical_bounds: Rect,
     display_physical_bounds: PixelRect,
+    virtual_bounds: PixelRect,
     windows: &[WindowSnapRect],
-) -> Vec<Rect> {
+) -> Vec<PixelRect> {
     let disp_w = display_logical_bounds.size.width.max(1.0);
     let disp_h = display_logical_bounds.size.height.max(1.0);
     let phys_w = display_physical_bounds.width.max(1) as f32;
     let phys_h = display_physical_bounds.height.max(1) as f32;
+    let sx = phys_w / disp_w;
+    let sy = phys_h / disp_h;
 
     let virtual_logical_pt = Point {
-        x: display_logical_bounds.origin.x + local_pt.x,
-        y: display_logical_bounds.origin.y + local_pt.y,
+        x: display_logical_bounds.origin.x + (virt_phys.0 - display_physical_bounds.x) as f32 / sx,
+        y: display_logical_bounds.origin.y + (virt_phys.1 - display_physical_bounds.y) as f32 / sy,
     };
-    let virtual_phys_x = display_physical_bounds.x + (local_pt.x / disp_w * phys_w).round() as i32;
-    let virtual_phys_y = display_physical_bounds.y + (local_pt.y / disp_h * phys_h).round() as i32;
 
     let contains_candidate = |win: &WindowSnapRect| -> bool {
         if let Some(pb) = win.physical_bounds {
-            pb.width >= 12
-                && pb.height >= 12
-                && virtual_phys_x >= pb.x
-                && virtual_phys_x < pb.right()
-                && virtual_phys_y >= pb.y
-                && virtual_phys_y < pb.bottom()
+            pb.width >= 12 && pb.height >= 12 && pb.contains_point(virt_phys.0, virt_phys.1)
         } else {
             win.logical_bounds.size.width >= 12.0
                 && win.logical_bounds.size.height >= 12.0
@@ -235,29 +234,24 @@ pub fn hit_test_window_stack(
         }
     };
 
-    let project_to_local = |win: &WindowSnapRect| -> Rect {
-        let local = if let Some(pb) = win.physical_bounds {
-            let inv_sx = disp_w / phys_w;
-            let inv_sy = disp_h / phys_h;
-            Rect::new(
-                (pb.x - display_physical_bounds.x) as f32 * inv_sx,
-                (pb.y - display_physical_bounds.y) as f32 * inv_sy,
-                pb.width as f32 * inv_sx,
-                pb.height as f32 * inv_sy,
-            )
+    let project_to_virtual_phys = |win: &WindowSnapRect| -> PixelRect {
+        let raw = if let Some(pb) = win.physical_bounds {
+            pb
         } else {
-            Rect::new(
-                win.logical_bounds.origin.x - display_logical_bounds.origin.x,
-                win.logical_bounds.origin.y - display_logical_bounds.origin.y,
-                win.logical_bounds.size.width,
-                win.logical_bounds.size.height,
-            )
+            let lx = display_physical_bounds.x
+                + ((win.logical_bounds.origin.x - display_logical_bounds.origin.x) * sx).round()
+                    as i32;
+            let ty = display_physical_bounds.y
+                + ((win.logical_bounds.origin.y - display_logical_bounds.origin.y) * sy).round()
+                    as i32;
+            let w = (win.logical_bounds.size.width * sx).round().max(0.0) as u32;
+            let h = (win.logical_bounds.size.height * sy).round().max(0.0) as u32;
+            PixelRect::new(lx, ty, w, h)
         };
-        clamp_rect_to_size(local, disp_w, disp_h)
+        raw.clamp_within(virtual_bounds)
     };
 
-    // 1. Identify the frontmost top-level OS window covering the cursor so occluded background
-    //    windows and their UI elements can never bleed through.
+    // 1. Identify frontmost top-level OS window covering the cursor.
     let mut top_owner: Option<(u64, i32)> = None;
     for win in windows {
         if win.depth != 0 || !contains_candidate(win) {
@@ -272,17 +266,17 @@ pub fn hit_test_window_stack(
         }
     }
 
-    // 2. Collect all containing elements belonging to that topmost window (or fallback by z_order).
-    let mut matched: Vec<(Rect, u16, f32)> = Vec::new();
+    // 2. Collect containing elements belonging to that topmost window.
+    let mut matched: Vec<(PixelRect, u16, u64)> = Vec::new();
     if let Some((owner_id, _)) = top_owner {
         for win in windows {
             let belongs = win.window_id == owner_id || win.parent_window_id == Some(owner_id);
             if !belongs || !contains_candidate(win) {
                 continue;
             }
-            let r = project_to_local(win);
-            if r.size.width >= 10.0 && r.size.height >= 10.0 {
-                matched.push((r, win.depth, r.size.width * r.size.height));
+            let r = project_to_virtual_phys(win);
+            if r.width >= 10 && r.height >= 10 {
+                matched.push((r, win.depth, u64::from(r.width) * u64::from(r.height)));
             }
         }
     } else {
@@ -300,24 +294,24 @@ pub fn hit_test_window_stack(
             }
         }
         if let Some(w) = best {
-            let r = project_to_local(w);
-            if r.size.width >= 10.0 && r.size.height >= 10.0 {
-                matched.push((r, w.depth, r.size.width * r.size.height));
+            let r = project_to_virtual_phys(w);
+            if r.width >= 10 && r.height >= 10 {
+                matched.push((r, w.depth, u64::from(r.width) * u64::from(r.height)));
             }
         }
     }
 
     // 3. Order smallest area (deepest element) first -> full enclosing window last.
-    matched.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
+    matched.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
 
-    // 4. Deduplicate near-identical nested wrappers (within 3 logical px on all 4 edges).
-    let mut out: Vec<Rect> = Vec::with_capacity(matched.len());
+    // 4. Deduplicate near-identical nested wrappers (within 4px on all 4 edges).
+    let mut out: Vec<PixelRect> = Vec::with_capacity(matched.len());
     for (r, _, _) in matched {
         let dup = out.iter().any(|prev| {
-            (prev.left() - r.left()).abs() <= 3.0
-                && (prev.top() - r.top()).abs() <= 3.0
-                && (prev.right() - r.right()).abs() <= 3.0
-                && (prev.bottom() - r.bottom()).abs() <= 3.0
+            (prev.x - r.x).abs() <= 4
+                && (prev.y - r.y).abs() <= 4
+                && (prev.right() - r.right()).abs() <= 4
+                && (prev.bottom() - r.bottom()).abs() <= 4
         });
         if !dup {
             out.push(r);
@@ -326,100 +320,59 @@ pub fn hit_test_window_stack(
     out
 }
 
-fn normalize_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
-    let left = x0.min(x1);
-    let top = y0.min(y1);
-    Rect::new(left, top, (x1 - x0).abs(), (y1 - y0).abs())
-}
-
-fn clamp_rect_to_size(r: Rect, max_w: f32, max_h: f32) -> Rect {
-    let x0 = r.left().clamp(0.0, max_w);
-    let y0 = r.top().clamp(0.0, max_h);
-    let x1 = r.right().clamp(x0, max_w);
-    let y1 = r.bottom().clamp(y0, max_h);
-    Rect::new(x0, y0, x1 - x0, y1 - y0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn mixed_dpi_and_negative_coord_window_snap_and_pixel_conversion() {
-        // Secondary left monitor at negative x=-1920, 150% DPI -> 2880x1620 physical
-        let disp = Rect::new(-1920.0, -200.0, 1920.0, 1080.0);
-        let disp_phys = PixelRect::new(-2880, -300, 2880, 1620);
-        let windows = vec![
-            WindowSnapRect {
-                window_id: 1,
-                parent_window_id: None,
-                depth: 0,
-                logical_bounds: Rect::new(-1800.0, -100.0, 1000.0, 700.0),
-                physical_bounds: None,
-                z_order: 2,
-                title: Some("Back".into()),
-            },
-            WindowSnapRect {
-                window_id: 2,
-                parent_window_id: None,
-                depth: 0,
-                logical_bounds: Rect::new(-1600.0, 0.0, 400.0, 300.0),
-                physical_bounds: None,
-                z_order: 0,
-                title: Some("Front".into()),
-            },
-        ];
+    fn cross_monitor_selection_drag_move_resize_and_toggle_all() {
+        // Left monitor at x=-1920..0 (1080p) + Right primary monitor at x=0..2560 (1440p)
+        let left = PixelRect::new(-1920, 0, 1920, 1080);
+        let right = PixelRect::new(0, 0, 2560, 1440);
+        let mut sel = SelectionState::new(vec![left, right]);
+        assert_eq!(sel.virtual_bounds, PixelRect::new(-1920, 0, 4480, 1440));
 
-        let snapped =
-            hit_test_window_stack(Point { x: 400.0, y: 250.0 }, disp, disp_phys, &windows)
-                .into_iter()
-                .next()
-                .unwrap();
-        assert_eq!(snapped, Rect::new(320.0, 200.0, 400.0, 300.0));
-
-        let mut sel = SelectionState::new(1920.0, 1080.0);
-        sel.hover_snap = Some(snapped);
-        // Short click snaps cleanly to hovered window
-        sel.begin_new_or_adjust(Point { x: 400.0, y: 250.0 }, 8.0);
+        // Drag starting on left monitor (-500, 100) right across bezel onto right monitor (+600, 700)
+        assert_eq!(sel.begin_new_or_adjust((-500, 100), 10), ResizeHandle::None);
+        sel.update_drag((600, 700));
         sel.end_drag();
-        assert_eq!(sel.rect, Some(snapped));
+        assert_eq!(sel.rect, Some(PixelRect::new(-500, 100, 1100, 600)));
 
-        let pr = sel.to_pixel_rect(1.5, 2880, 1620).unwrap();
-        assert_eq!(pr, PixelRect::new(480, 300, 600, 450));
+        // Resize SouthEast handle further across right monitor
+        assert_eq!(sel.hit_test_handle((600, 700), 10), ResizeHandle::SouthEast);
+        sel.begin_new_or_adjust((600, 700), 10);
+        sel.update_drag((1000, 900));
+        sel.end_drag();
+        assert_eq!(sel.rect, Some(PixelRect::new(-500, 100, 1500, 800)));
+
+        // Move selection across monitors via Move handle
+        assert_eq!(sel.hit_test_handle((0, 400), 10), ResizeHandle::Move);
+        sel.begin_new_or_adjust((0, 400), 10);
+        sel.update_drag((-200, 450));
+        sel.end_drag();
+        assert_eq!(sel.rect, Some(PixelRect::new(-700, 150, 1500, 800)));
+
+        // Toggle fullscreen: first current monitor, second all monitors
+        sel.toggle_display_or_all(right);
+        assert_eq!(sel.rect, Some(right));
+        sel.toggle_display_or_all(right);
+        assert_eq!(sel.rect, Some(PixelRect::new(-1920, 0, 4480, 1440)));
     }
 
     #[test]
-    fn resize_handles_and_clamping_work_accurately() {
-        let mut sel = SelectionState::new(800.0, 600.0);
-        sel.rect = Some(Rect::new(100.0, 100.0, 200.0, 150.0));
-
-        assert_eq!(
-            sel.hit_test_handle(Point { x: 300.0, y: 250.0 }, 8.0),
-            ResizeHandle::SouthEast
-        );
-        sel.begin_new_or_adjust(Point { x: 300.0, y: 250.0 }, 8.0);
-        sel.update_drag(Point { x: 950.0, y: 750.0 });
-        sel.end_drag();
-        assert_eq!(sel.rect, Some(Rect::new(100.0, 100.0, 700.0, 500.0)));
-
-        sel.nudge(-1000.0, 20.0);
-        assert_eq!(sel.rect, Some(Rect::new(0.0, 100.0, 700.0, 500.0)));
-    }
-
-    #[test]
-    fn hierarchical_element_snap_respects_topmost_window_occlusion_and_physical_dpi() {
-        // Secondary 150% monitor starting at physical x=1920, y=0 (2880x1620 phys -> 1920x1080 logical)
-        let disp_logical = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
-        let disp_phys = PixelRect::new(1920, 0, 2880, 1620);
+    fn mixed_dpi_negative_coord_window_snap_and_occlusion() {
+        let disp_logical = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let disp_phys = PixelRect::new(-2880, 0, 2880, 1620);
+        let virt = disp_phys.union(PixelRect::new(0, 0, 2560, 1440));
 
         let windows = vec![
-            // Occluded background window (z_order=1) with a tiny button directly under cursor
+            // Occluded back window (z=1) with tiny button
             WindowSnapRect {
                 window_id: 10,
                 parent_window_id: None,
                 depth: 0,
-                logical_bounds: Rect::new(1920.0, 0.0, 1200.0, 900.0),
-                physical_bounds: Some(PixelRect::new(1920, 0, 1800, 1350)),
+                logical_bounds: Rect::new(-1920.0, 0.0, 1200.0, 900.0),
+                physical_bounds: Some(PixelRect::new(-2880, 0, 1800, 1350)),
                 z_order: 1,
                 title: Some("Back".into()),
             },
@@ -427,52 +380,36 @@ mod tests {
                 window_id: 11,
                 parent_window_id: Some(10),
                 depth: 2,
-                logical_bounds: Rect::new(2200.0, 180.0, 60.0, 40.0),
-                physical_bounds: Some(PixelRect::new(2340, 270, 90, 60)),
+                logical_bounds: Rect::new(-1600.0, 180.0, 60.0, 40.0),
+                physical_bounds: Some(PixelRect::new(-2400, 270, 90, 60)),
                 z_order: 1,
                 title: None,
             },
-            // Foreground window (z_order=0) covering the cursor with pane (depth=1) and button (depth=2)
+            // Front window (z=0) spanning across monitor seam (-2500..+300)
             WindowSnapRect {
                 window_id: 20,
                 parent_window_id: None,
                 depth: 0,
-                logical_bounds: Rect::new(2120.0, 100.0, 600.0, 400.0),
-                physical_bounds: Some(PixelRect::new(2220, 150, 900, 600)),
+                logical_bounds: Rect::new(-1666.0, 100.0, 1966.0, 400.0),
+                physical_bounds: Some(PixelRect::new(-2500, 150, 2800, 600)),
                 z_order: 0,
-                title: Some("Front".into()),
+                title: Some("FrontSpanning".into()),
             },
             WindowSnapRect {
                 window_id: 21,
                 parent_window_id: Some(20),
-                depth: 1,
-                logical_bounds: Rect::new(2140.0, 120.0, 300.0, 200.0),
-                physical_bounds: Some(PixelRect::new(2250, 180, 450, 300)),
-                z_order: 0,
-                title: None,
-            },
-            WindowSnapRect {
-                window_id: 22,
-                parent_window_id: Some(20),
                 depth: 2,
-                logical_bounds: Rect::new(2180.0, 160.0, 100.0, 50.0),
-                physical_bounds: Some(PixelRect::new(2310, 240, 150, 75)),
+                logical_bounds: Rect::new(-1610.0, 160.0, 100.0, 50.0),
+                physical_bounds: Some(PixelRect::new(-2420, 240, 150, 75)),
                 z_order: 0,
                 title: None,
             },
         ];
 
-        // Monitor-local logical (300, 190) -> phys (1920 + 450 = 2370, 285), inside front button (2310..2460, 240..315)
-        let stack = hit_test_window_stack(
-            Point { x: 300.0, y: 190.0 },
-            disp_logical,
-            disp_phys,
-            &windows,
-        );
-        // Must contain ONLY front window's hierarchy (deepest element -> pane -> full front window), never back window's button!
-        assert_eq!(stack.len(), 3);
-        assert_eq!(stack[0], Rect::new(260.0, 160.0, 100.0, 50.0));
-        assert_eq!(stack[1], Rect::new(220.0, 120.0, 300.0, 200.0));
-        assert_eq!(stack[2], Rect::new(200.0, 100.0, 600.0, 400.0));
+        let stack = hit_test_window_stack((-2360, 285), disp_logical, disp_phys, virt, &windows);
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[0], PixelRect::new(-2420, 240, 150, 75));
+        // Full front window stays intact across the seam!
+        assert_eq!(stack[1], PixelRect::new(-2500, 150, 2800, 600));
     }
 }

@@ -13,11 +13,11 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGEvent, CGEventTapLocation, CGImage, CGPreflightScreenCaptureAccess,
     CGRequestScreenCaptureAccess, CGScrollEventUnit, CGWindowListOption, kCGNullWindowID,
 };
-use objc2_foundation::{NSData, NSString, NSURL};
+use objc2_foundation::{NSData, NSPoint, NSString, NSURL};
 use raw_window_handle::RawWindowHandle;
 use snipark_capture::{
     CaptureError, DisplaySnapshot, PermissionState, PinClipboardContent, PixelBuffer, PixelRect,
-    SaveFileDialogPort, ScreenCapturePort, WindowSnapRect,
+    SaveFileDialogPort, ScreenCapturePort, ScrollDirection, WindowSnapRect,
 };
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
 
@@ -307,21 +307,44 @@ impl ScreenCapturePort for PlatformScreenCapture {
         _phys_pt: (i32, i32),
         logical_pt: Point,
         delta_lines: i32,
+        direction: ScrollDirection,
+        allow_send_input_fallback: bool,
     ) -> Result<(), CaptureError> {
-        // SAFETY: Warps cursor to target capture center so scroll wheel reaches the target view.
-        unsafe {
-            let _ = CGWarpMouseCursorPosition(FfiCgPoint {
-                x: logical_pt.x as f64,
-                y: logical_pt.y as f64,
-            });
+        if delta_lines == 0 {
+            return Ok(());
         }
-        let Some(evt) =
-            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, delta_lines, 0, 0)
-        else {
+        if allow_send_input_fallback {
+            // SAFETY: Only warp cursor as an explicit fallback when location-tagged event had no effect.
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(FfiCgPoint {
+                    x: logical_pt.x as f64,
+                    y: logical_pt.y as f64,
+                });
+            }
+        }
+        // macOS CoreGraphics wheel convention:
+        // - Vertical (wheel1): negative scrolls DOWN (forward).
+        // - Horizontal (wheel2): negative scrolls RIGHT (forward).
+        let (wheel_count, wheel1, wheel2) = match direction {
+            ScrollDirection::Vertical => (1u32, -delta_lines, 0i32),
+            ScrollDirection::Horizontal => (2u32, 0i32, -delta_lines),
+        };
+        let Some(evt) = CGEvent::new_scroll_wheel_event2(
+            None,
+            CGScrollEventUnit::Line,
+            wheel_count,
+            wheel1,
+            wheel2,
+            0,
+        ) else {
             return Err(CaptureError::Internal(
                 "CGEvent::new_scroll_wheel_event2 failed".into(),
             ));
         };
+        CGEvent::set_location(
+            Some(&evt),
+            NSPoint::new(logical_pt.x as f64, logical_pt.y as f64),
+        );
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&evt));
         Ok(())
     }

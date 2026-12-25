@@ -9,9 +9,11 @@ use gpui::{
 use snipark_capture::{
     AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE,
     DisplaySnapshot, OcrResult, PixelBuffer, PixelRect, RgbaColor, SelectionState, WindowSnapRect,
-    compute_mosaic_blocks, extract_magnifier_patch, flatten_annotations, hit_test_window_stack,
+    composite_virtual_pixel_rect, compute_blur_preview_blocks, compute_mosaic_blocks,
+    compute_mosaic_stroke_blocks, extract_magnifier_callout_patch, extract_virtual_magnifier_patch,
+    flatten_annotations, hit_test_window_stack,
 };
-use snipark_domain::{CaptureSettings, EntryId, Point, Rect, ResolvedLocale, ThemeMode};
+use snipark_domain::{CaptureSettings, EntryId, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
 
 use crate::capture::controller::CaptureCoordinator;
@@ -24,7 +26,7 @@ use crate::shared::translation::{
     InlineTranslationActions, InlineTranslationState, render_inline_translation_card,
 };
 
-const HANDLE_HIT_RADIUS: f32 = 9.0;
+const HANDLE_HIT_RADIUS_LOGICAL: f32 = 9.0;
 const HANDLE_VISUAL_SIZE: f32 = 8.0;
 const STROKE_WIDTH_PRESETS: [f32; 3] = [2.0, 4.0, 7.0];
 
@@ -39,6 +41,17 @@ pub fn mosaic_block_size_for_stroke(stroke: f32, scale_x: f32) -> u32 {
     (logical_block * scale_x.max(1.0)).round().clamp(8.0, 64.0) as u32
 }
 
+pub fn blur_radius_for_stroke(stroke: f32, scale_x: f32) -> u32 {
+    let logical_r = if stroke <= 2.5 {
+        6.0
+    } else if stroke <= 5.0 {
+        11.0
+    } else {
+        18.0
+    };
+    (logical_r * scale_x.max(1.0)).round().clamp(4.0, 36.0) as u32
+}
+
 #[derive(Debug, Clone)]
 enum OverlayDrag {
     None,
@@ -49,6 +62,9 @@ enum OverlayDrag {
     },
     MovingAnnotation {
         last_px: (f32, f32),
+    },
+    Erasing {
+        checkpoint_needed: bool,
     },
 }
 
@@ -69,18 +85,357 @@ impl Render for CaptureTooltip {
     }
 }
 
+/// Metadata for one monitor inside a shared multi-monitor `CaptureSessionState`.
+#[derive(Debug, Clone)]
+pub struct SessionDisplayMeta {
+    pub logical_bounds: Rect,
+    pub physical_bounds: PixelRect,
+    pub scale_factor: f32,
+    pub image: Arc<PixelBuffer>,
+}
+
+/// Shared state across ALL per-monitor fullscreen `CaptureOverlayView` windows (and single-window
+/// `editor_only` sessions), enabling seamless cross-monitor drag selection, moving, resizing,
+/// annotating, and composited export while preserving per-monitor borderless native HWNDs (`D09`).
+pub struct CaptureSessionState {
+    pub displays: Vec<SessionDisplayMeta>,
+    pub display_pairs: Vec<(PixelRect, Arc<PixelBuffer>)>,
+    pub snap_windows: Arc<Vec<WindowSnapRect>>,
+    pub settings: CaptureSettings,
+    pub locale: ResolvedLocale,
+    pub theme_mode: ThemeMode,
+    pub editor_only: bool,
+    pub source_entry_ref: Option<(EntryId, u64)>,
+
+    pub selection: SelectionState,
+    pub hover_snap_stack: Vec<PixelRect>,
+    pub hover_snap_level: usize,
+    pub active_display_idx: usize,
+    pub cursor_phys: (i32, i32),
+
+    pub annot_mode: bool,
+    pub active_tool: AnnotationTool,
+    pub active_color: RgbaColor,
+    pub active_stroke: f32,
+    pub shape_filled: bool,
+    pub spotlight_ellipse: bool,
+    pub mosaic_brush_mode: bool,
+    pub annotations: AnnotationDocument,
+    drag: OverlayDrag,
+    pub draft_item: Option<AnnotationItem>,
+    /// Active multi-segment vertices while using `AnnotationTool::Polyline`.
+    pub polyline_points: Vec<(f32, f32)>,
+
+    pub pending_text_pos: Option<(f32, f32)>,
+    pub pending_text_display_idx: Option<usize>,
+
+    pub ocr_result: Option<OcrResult>,
+    pub ocr_loading: bool,
+    pub translation_state: InlineTranslationState,
+
+    pub magnifier_patch: Option<PixelBuffer>,
+    pub magnifier_last_px: Option<(i32, i32)>,
+    pub magnifier_hex: String,
+    pub magnifier_rgb: String,
+}
+
+impl CaptureSessionState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        displays: Vec<DisplaySnapshot>,
+        snap_windows: Arc<Vec<WindowSnapRect>>,
+        settings: CaptureSettings,
+        locale: ResolvedLocale,
+        theme_mode: ThemeMode,
+        initial_tool: AnnotationTool,
+        initial_color: RgbaColor,
+        initial_stroke: f32,
+        editor_only: bool,
+        source_entry_ref: Option<(EntryId, u64)>,
+    ) -> Self {
+        let metas: Vec<SessionDisplayMeta> = displays
+            .into_iter()
+            .map(|d| SessionDisplayMeta {
+                logical_bounds: d.logical_bounds,
+                physical_bounds: d.physical_bounds,
+                scale_factor: d.scale_factor,
+                image: Arc::new(d.image),
+            })
+            .collect();
+        let display_rects: Vec<PixelRect> = metas.iter().map(|m| m.physical_bounds).collect();
+        let display_pairs: Vec<(PixelRect, Arc<PixelBuffer>)> = metas
+            .iter()
+            .map(|m| (m.physical_bounds, m.image.clone()))
+            .collect();
+        let init_cursor = metas
+            .first()
+            .map(|m| (m.physical_bounds.x, m.physical_bounds.y))
+            .unwrap_or((0, 0));
+
+        let mut selection = SelectionState::new(display_rects);
+        if editor_only {
+            selection.select_all_displays();
+        }
+
+        let mut state = Self {
+            displays: metas,
+            display_pairs,
+            snap_windows,
+            settings,
+            locale,
+            theme_mode,
+            editor_only,
+            source_entry_ref,
+            selection,
+            hover_snap_stack: Vec::new(),
+            hover_snap_level: 0,
+            active_display_idx: 0,
+            cursor_phys: init_cursor,
+            annot_mode: editor_only,
+            active_tool: initial_tool,
+            active_color: initial_color,
+            active_stroke: initial_stroke,
+            shape_filled: false,
+            spotlight_ellipse: false,
+            mosaic_brush_mode: false,
+            annotations: AnnotationDocument::new(),
+            drag: OverlayDrag::None,
+            draft_item: None,
+            polyline_points: Vec::new(),
+            pending_text_pos: None,
+            pending_text_display_idx: None,
+            ocr_result: None,
+            ocr_loading: false,
+            translation_state: InlineTranslationState::Idle,
+            magnifier_patch: None,
+            magnifier_last_px: None,
+            magnifier_hex: "#000000".into(),
+            magnifier_rgb: "0, 0, 0".into(),
+        };
+        state.update_magnifier_at(init_cursor);
+        state
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        !matches!(self.drag, OverlayDrag::None)
+    }
+
+    pub fn display_index_at(&self, pt: (i32, i32)) -> usize {
+        self.displays
+            .iter()
+            .position(|d| d.physical_bounds.contains_point(pt.0, pt.1))
+            .unwrap_or(
+                self.active_display_idx
+                    .min(self.displays.len().saturating_sub(1)),
+            )
+    }
+
+    /// Which monitor owns the top-left dimensions HUD pill for `sel`.
+    pub fn hud_owner_display_index(&self, sel: PixelRect) -> usize {
+        if let Some(idx) = self
+            .displays
+            .iter()
+            .position(|d| d.physical_bounds.contains_point(sel.x, sel.y))
+        {
+            return idx;
+        }
+        self.displays
+            .iter()
+            .position(|d| sel.intersection(d.physical_bounds).is_some())
+            .unwrap_or(0)
+    }
+
+    /// Which monitor owns the floating PixPin toolbar & OCR card for `sel`.
+    pub fn toolbar_owner_display_index(&self, sel: PixelRect) -> usize {
+        let br_x = sel.right().saturating_sub(1);
+        let br_y = sel.bottom().saturating_sub(1);
+        if let Some(idx) = self
+            .displays
+            .iter()
+            .position(|d| d.physical_bounds.contains_point(br_x, br_y))
+        {
+            return idx;
+        }
+        self.displays
+            .iter()
+            .rposition(|d| sel.intersection(d.physical_bounds).is_some())
+            .unwrap_or(0)
+    }
+
+    pub fn build_exported_image(&self) -> Option<PixelBuffer> {
+        let pr = self.selection.rect?;
+        if pr.is_empty() {
+            return None;
+        }
+        let cropped = composite_virtual_pixel_rect(&self.display_pairs, pr).ok()?;
+        if self.annotations.is_empty() {
+            return Some(cropped);
+        }
+        let mut local_doc = self.annotations.clone();
+        for item in &mut local_doc.items {
+            item.translate(-(pr.x as f32), -(pr.y as f32));
+        }
+        Some(flatten_annotations(&cropped, &local_doc, None))
+    }
+
+    pub fn update_magnifier_at(&mut self, virt_pt: (i32, i32)) -> bool {
+        if !self.settings.show_magnifier || self.editor_only {
+            return false;
+        }
+        if self.magnifier_last_px == Some(virt_pt) {
+            return false;
+        }
+        self.magnifier_last_px = Some(virt_pt);
+        let (patch, center) =
+            extract_virtual_magnifier_patch(&self.display_pairs, virt_pt.0, virt_pt.1, 7);
+        self.magnifier_hex = center.to_hex();
+        self.magnifier_rgb = format!("{}, {}, {}", center.r, center.g, center.b);
+        self.magnifier_patch = Some(patch);
+        true
+    }
+
+    pub fn cycle_hover_snap_level(&mut self, delta: isize) -> bool {
+        if self.annot_mode || self.selection.rect.is_some() || self.hover_snap_stack.len() <= 1 {
+            return false;
+        }
+        let len = self.hover_snap_stack.len() as isize;
+        let next = (self.hover_snap_level as isize + delta).clamp(0, len - 1) as usize;
+        if next != self.hover_snap_level {
+            self.hover_snap_level = next;
+            self.selection.hover_snap = self.hover_snap_stack.get(next).copied();
+            return true;
+        }
+        false
+    }
+
+    pub fn commit_polyline(&mut self, scale_px: f32) {
+        if self.polyline_points.len() >= 2 {
+            let pts = std::mem::take(&mut self.polyline_points);
+            self.annotations.add_item(
+                self.active_color,
+                self.active_stroke * scale_px.max(1.0),
+                AnnotationKind::Polyline { points: pts },
+            );
+        } else {
+            self.polyline_points.clear();
+        }
+        self.draft_item = None;
+    }
+
+    fn update_draft_item(
+        &mut self,
+        start: (f32, f32),
+        cur: (f32, f32),
+        pts: &[(f32, f32)],
+        scale_px: f32,
+    ) {
+        let sx = scale_px.max(1.0);
+        let kind = match self.active_tool {
+            AnnotationTool::Rect => AnnotationKind::Rect {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                filled: self.shape_filled,
+            },
+            AnnotationTool::Ellipse => AnnotationKind::Ellipse {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                filled: self.shape_filled,
+            },
+            AnnotationTool::Spotlight => AnnotationKind::Spotlight {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                ellipse: self.spotlight_ellipse,
+            },
+            AnnotationTool::Arrow => AnnotationKind::Arrow {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+            },
+            AnnotationTool::Line => AnnotationKind::Line {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+            },
+            AnnotationTool::Magnifier => AnnotationKind::Magnifier {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                zoom: 2.0,
+            },
+            AnnotationTool::Brush => AnnotationKind::Brush {
+                points: pts.to_vec(),
+            },
+            AnnotationTool::Highlighter => AnnotationKind::Highlighter {
+                points: pts.to_vec(),
+            },
+            AnnotationTool::Blur => AnnotationKind::Blur {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                radius: blur_radius_for_stroke(self.active_stroke, sx),
+            },
+            AnnotationTool::Mosaic => {
+                let block_size = mosaic_block_size_for_stroke(self.active_stroke, sx);
+                if self.mosaic_brush_mode {
+                    AnnotationKind::MosaicStroke {
+                        points: pts.to_vec(),
+                        brush_width: (self.active_stroke * 5.0 * sx).max(18.0),
+                        block_size,
+                    }
+                } else {
+                    AnnotationKind::Mosaic {
+                        x0: start.0,
+                        y0: start.1,
+                        x1: cur.0,
+                        y1: cur.1,
+                        block_size,
+                    }
+                }
+            }
+            AnnotationTool::SolidRedact => AnnotationKind::SolidRedact {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+            },
+            _ => return,
+        };
+        self.draft_item = Some(AnnotationItem {
+            id: self.annotations.allocate_id(),
+            color: self.active_color,
+            stroke_width: self.active_stroke * sx,
+            kind,
+        });
+    }
+}
+
 /// Origin and pixel-to-UI scale transform for `paint_annotation_items`.
+/// `source_origin` is the pixel-space origin of `source_image` (`(0.0, 0.0)` for single-image
+/// pins/editors, or `(disp_phys.x, disp_phys.y)` for a monitor inside a virtual multi-monitor session).
 #[derive(Debug, Clone, Copy)]
 pub struct AnnotationViewport {
     pub origin_x: f32,
     pub origin_y: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    pub source_origin_x: f32,
+    pub source_origin_y: f32,
 }
 
 /// Shared vector preview renderer reused identically by Screenshot Overlay and Pin Window inline annotation.
-/// When `source_image` is provided, `AnnotationKind::Mosaic` renders real pixel-averaged tiles directly
-/// from the underlying screenshot/pin image matching `flatten_annotations` 1:1.
+/// Renders real pixel-averaged Mosaic/MosaicStroke, smooth frosted Gaussian Blur, Spotlight dimming,
+/// circular zoomed Magnifier callouts, Polyline, Shapes (hollow & filled), Arrows, Brush, Highlighter,
+/// SolidRedact, and Counters matching `flatten_annotations` 1:1.
 pub fn paint_annotation_items(
     window: &mut Window,
     items: &[AnnotationItem],
@@ -94,10 +449,139 @@ pub fn paint_annotation_items(
         origin_y,
         scale_x,
         scale_y,
+        source_origin_x,
+        source_origin_y,
     } = viewport;
     let to_ui = |ix: f32, iy: f32| -> GpuiPoint<Pixels> {
         point(px(origin_x + ix * scale_x), px(origin_y + iy * scale_y))
     };
+
+    // 1. Paint Spotlight dimming veil first when any spotlight annotation exists.
+    let spotlights: Vec<(f32, f32, f32, f32, bool, RgbaColor, f32)> = items
+        .iter()
+        .chain(draft)
+        .filter_map(|item| match item.kind {
+            AnnotationKind::Spotlight {
+                x0,
+                y0,
+                x1,
+                y1,
+                ellipse,
+            } => Some((x0, y0, x1, y1, ellipse, item.color, item.stroke_width)),
+            _ => None,
+        })
+        .collect();
+    if !spotlights.is_empty() {
+        let win_sz = window.viewport_size();
+        let vw = win_sz.width.as_f32();
+        let vh = win_sz.height.as_f32();
+        let veil = rgba(0x00000094);
+        if spotlights.len() == 1 && !spotlights[0].4 {
+            let (x0, y0, x1, y1, _, _, _) = spotlights[0];
+            let l = (origin_x + x0.min(x1) * scale_x).clamp(0.0, vw);
+            let t = (origin_y + y0.min(y1) * scale_y).clamp(0.0, vh);
+            let r = (origin_x + x0.max(x1) * scale_x).clamp(l, vw);
+            let b = (origin_y + y0.max(y1) * scale_y).clamp(t, vh);
+            if t > 0.0 {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(vw), px(t))),
+                    veil,
+                ));
+            }
+            if b < vh {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(0.0), px(b)), gpui::size(px(vw), px(vh - b))),
+                    veil,
+                ));
+            }
+            if l > 0.0 {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(0.0), px(t)), gpui::size(px(l), px(b - t))),
+                    veil,
+                ));
+            }
+            if r < vw {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(r), px(t)), gpui::size(px(vw - r), px(b - t))),
+                    veil,
+                ));
+            }
+        } else {
+            // Coarse grid veil excluding union of all rect/ellipse spotlights
+            let grid = 32usize;
+            let cw = (vw / grid as f32).max(4.0);
+            let ch = (vh / grid as f32).max(4.0);
+            for gy in 0..grid {
+                let uy = gy as f32 * ch;
+                let py_px = (uy + ch * 0.5 - origin_y) / scale_y.max(1e-4);
+                for gx in 0..grid {
+                    let ux = gx as f32 * cw;
+                    let px_px = (ux + cw * 0.5 - origin_x) / scale_x.max(1e-4);
+                    let inside = spotlights.iter().any(|&(x0, y0, x1, y1, ellipse, _, _)| {
+                        let lx = x0.min(x1);
+                        let rx = x0.max(x1);
+                        let ty = y0.min(y1);
+                        let by = y0.max(y1);
+                        if ellipse {
+                            let cx = (lx + rx) * 0.5;
+                            let cy = (ty + by) * 0.5;
+                            let rad_x = ((rx - lx) * 0.5).max(1.0);
+                            let rad_y = ((by - ty) * 0.5).max(1.0);
+                            ((px_px - cx) / rad_x).powi(2) + ((py_px - cy) / rad_y).powi(2) <= 1.0
+                        } else {
+                            px_px >= lx && px_px <= rx && py_px >= ty && py_px <= by
+                        }
+                    });
+                    if !inside {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(px(ux), px(uy)),
+                                gpui::size(px(cw + 0.5), px(ch + 0.5)),
+                            ),
+                            veil,
+                        ));
+                    }
+                }
+            }
+        }
+        for &(x0, y0, x1, y1, ellipse, color, stroke) in &spotlights {
+            let col: Hsla = rgba((color.to_u32_rgb() << 8) | u32::from(color.a)).into();
+            let sw = (stroke * scale_x.min(scale_y)).clamp(1.5, 5.0);
+            if ellipse {
+                let cx = origin_x + (x0 + x1) * 0.5 * scale_x;
+                let cy = origin_y + (y0 + y1) * 0.5 * scale_y;
+                let rx = ((x1 - x0).abs() * 0.5 * scale_x).max(1.0);
+                let ry = ((y1 - y0).abs() * 0.5 * scale_y).max(1.0);
+                let mut builder = PathBuilder::stroke(px(sw));
+                for i in 0..=40 {
+                    let ang = (i as f32 / 40.0) * std::f32::consts::TAU;
+                    let p = point(px(cx + rx * ang.cos()), px(cy + ry * ang.sin()));
+                    if i == 0 {
+                        builder.move_to(p);
+                    } else {
+                        builder.line_to(p);
+                    }
+                }
+                builder.close();
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, col);
+                }
+            } else {
+                let lx = origin_x + x0.min(x1) * scale_x;
+                let ty = origin_y + y0.min(y1) * scale_y;
+                let w = ((x1 - x0).abs() * scale_x).max(1.0);
+                let h = ((y1 - y0).abs() * scale_y).max(1.0);
+                window.paint_quad(gpui::quad(
+                    Bounds::new(point(px(lx), px(ty)), gpui::size(px(w), px(h))),
+                    px(2.0),
+                    gpui::transparent_black(),
+                    gpui::Edges::all(px(sw)),
+                    col,
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+        }
+    }
 
     for (idx, item) in items.iter().chain(draft).enumerate() {
         let is_draft = idx >= items.len();
@@ -105,6 +589,7 @@ pub fn paint_annotation_items(
         let sw = (item.stroke_width * scale_x.min(scale_y)).max(1.2);
 
         match &item.kind {
+            AnnotationKind::Spotlight { .. } => {}
             AnnotationKind::Rect {
                 x0,
                 y0,
@@ -204,7 +689,7 @@ pub fn paint_annotation_items(
                     window.paint_path(path, col);
                 }
             }
-            AnnotationKind::Brush { points } => {
+            AnnotationKind::Polyline { points } | AnnotationKind::Brush { points } => {
                 if points.len() >= 2 {
                     let mut b = PathBuilder::stroke(px(sw));
                     for (i, &(px_x, px_y)) in points.iter().enumerate() {
@@ -216,6 +701,23 @@ pub fn paint_annotation_items(
                     }
                     if let Ok(path) = b.build() {
                         window.paint_path(path, col);
+                    }
+                }
+                if is_draft && matches!(item.kind, AnnotationKind::Polyline { .. }) {
+                    for &(vx, vy) in points {
+                        let p = to_ui(vx, vy);
+                        let dot = Bounds::new(
+                            point(px(p.x.as_f32() - 3.5), px(p.y.as_f32() - 3.5)),
+                            gpui::size(px(7.0), px(7.0)),
+                        );
+                        window.paint_quad(gpui::quad(
+                            dot,
+                            px(3.5),
+                            rgb(0xFFFFFF),
+                            gpui::Edges::all(px(1.5)),
+                            col,
+                            gpui::BorderStyle::Solid,
+                        ));
                     }
                 }
             }
@@ -235,6 +737,52 @@ pub fn paint_annotation_items(
                     }
                 }
             }
+            AnnotationKind::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+            } => {
+                if let Some(src) = source_image {
+                    let blocks = compute_blur_preview_blocks(
+                        src,
+                        *x0 - source_origin_x,
+                        *y0 - source_origin_y,
+                        *x1 - source_origin_x,
+                        *y1 - source_origin_y,
+                        *radius,
+                        1800,
+                    );
+                    for b in &blocks {
+                        let bx = origin_x + (b.x as f32 + source_origin_x) * scale_x;
+                        let by = origin_y + (b.y as f32 + source_origin_y) * scale_y;
+                        let bw = (b.width as f32 * scale_x).max(1.0);
+                        let bh = (b.height as f32 * scale_y).max(1.0);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(px(bx), px(by)),
+                                gpui::size(px(bw + 0.6), px(bh + 0.6)),
+                            ),
+                            rgb(b.color.to_u32_rgb()),
+                        ));
+                    }
+                }
+                if is_draft {
+                    let lx = origin_x + x0.min(*x1) * scale_x;
+                    let ty = origin_y + y0.min(*y1) * scale_y;
+                    let w = ((x1 - x0).abs() * scale_x).max(2.0);
+                    let h = ((y1 - y0).abs() * scale_y).max(2.0);
+                    window.paint_quad(gpui::quad(
+                        Bounds::new(point(px(lx), px(ty)), gpui::size(px(w), px(h))),
+                        px(2.0),
+                        gpui::transparent_black(),
+                        gpui::Edges::all(px(1.2)),
+                        rgba(0x38BDF8DD),
+                        gpui::BorderStyle::Dashed,
+                    ));
+                }
+            }
             AnnotationKind::Mosaic {
                 x0,
                 y0,
@@ -243,22 +791,28 @@ pub fn paint_annotation_items(
                 block_size,
             } => {
                 if let Some(src) = source_image {
-                    let blocks =
-                        compute_mosaic_blocks(src, *x0, *y0, *x1, *y1, *block_size, Some(2400));
+                    let blocks = compute_mosaic_blocks(
+                        src,
+                        *x0 - source_origin_x,
+                        *y0 - source_origin_y,
+                        *x1 - source_origin_x,
+                        *y1 - source_origin_y,
+                        *block_size,
+                        Some(2400),
+                    );
                     let mut min_x = f32::MAX;
                     let mut min_y = f32::MAX;
                     let mut max_x = f32::MIN;
                     let mut max_y = f32::MIN;
                     for b in &blocks {
-                        let bx = origin_x + b.x as f32 * scale_x;
-                        let by = origin_y + b.y as f32 * scale_y;
+                        let bx = origin_x + (b.x as f32 + source_origin_x) * scale_x;
+                        let by = origin_y + (b.y as f32 + source_origin_y) * scale_y;
                         let bw = (b.width as f32 * scale_x).max(1.0);
                         let bh = (b.height as f32 * scale_y).max(1.0);
                         min_x = min_x.min(bx);
                         min_y = min_y.min(by);
                         max_x = max_x.max(bx + bw);
                         max_y = max_y.max(by + bh);
-                        // Slight +0.5px overlap prevents subpixel hairlines between tiles at 125%/150% DPI.
                         let cb = Bounds::new(
                             point(px(bx), px(by)),
                             gpui::size(px(bw + 0.5), px(bh + 0.5)),
@@ -279,32 +833,111 @@ pub fn paint_annotation_items(
                             gpui::BorderStyle::Dashed,
                         ));
                     }
-                } else {
-                    let lx = origin_x + x0.min(*x1) * scale_x;
-                    let ty = origin_y + y0.min(*y1) * scale_y;
-                    let w = ((x1 - x0).abs() * scale_x).max(10.0);
-                    let h = ((y1 - y0).abs() * scale_y).max(10.0);
-                    let cell = (*block_size as f32 * scale_x).clamp(8.0, 22.0);
-                    let cols = (w / cell).ceil() as usize;
-                    let rows = (h / cell).ceil() as usize;
-                    for r in 0..rows.min(48) {
-                        for c in 0..cols.min(48) {
-                            let tone = if (r + c) % 2 == 0 {
-                                rgba(0x9CA3AFCC)
-                            } else {
-                                rgba(0x4B5563CC)
-                            };
-                            let cb = Bounds::new(
-                                point(px(lx + c as f32 * cell), px(ty + r as f32 * cell)),
-                                gpui::size(
-                                    px(cell.min(lx + w - (lx + c as f32 * cell))),
-                                    px(cell.min(ty + h - (ty + r as f32 * cell))),
-                                ),
-                            );
-                            window.paint_quad(gpui::fill(cb, tone));
+                }
+            }
+            AnnotationKind::MosaicStroke {
+                points,
+                brush_width,
+                block_size,
+            } => {
+                if let Some(src) = source_image {
+                    let local_pts: Vec<(f32, f32)> = points
+                        .iter()
+                        .map(|&(px_x, px_y)| (px_x - source_origin_x, px_y - source_origin_y))
+                        .collect();
+                    let blocks = compute_mosaic_stroke_blocks(
+                        src,
+                        &local_pts,
+                        *brush_width,
+                        *block_size,
+                        Some(2400),
+                    );
+                    for b in &blocks {
+                        let bx = origin_x + (b.x as f32 + source_origin_x) * scale_x;
+                        let by = origin_y + (b.y as f32 + source_origin_y) * scale_y;
+                        let bw = (b.width as f32 * scale_x).max(1.0);
+                        let bh = (b.height as f32 * scale_y).max(1.0);
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                point(px(bx), px(by)),
+                                gpui::size(px(bw + 0.5), px(bh + 0.5)),
+                            ),
+                            rgb(b.color.to_u32_rgb()),
+                        ));
+                    }
+                }
+            }
+            AnnotationKind::Magnifier {
+                x0,
+                y0,
+                x1,
+                y1,
+                zoom,
+            } => {
+                let cx = origin_x + (*x0 + *x1) * 0.5 * scale_x;
+                let cy = origin_y + (*y0 + *y1) * 0.5 * scale_y;
+                let r =
+                    (((x1 - x0).abs().min((y1 - y0).abs()) * 0.5) * scale_x.min(scale_y)).max(6.0);
+                if let Some(src) = source_image
+                    && let Some(patch) = extract_magnifier_callout_patch(
+                        src,
+                        *x0 - source_origin_x,
+                        *y0 - source_origin_y,
+                        *x1 - source_origin_x,
+                        *y1 - source_origin_y,
+                        *zoom,
+                        36,
+                    )
+                {
+                    let side = patch.width.max(1);
+                    let cell = (r * 2.0) / side as f32;
+                    let left = cx - r;
+                    let top = cy - r;
+                    for py in 0..side {
+                        for px_i in 0..side {
+                            let i = (py as usize * side as usize + px_i as usize) * 4;
+                            if patch.rgba[i + 3] > 0 {
+                                let c = ((patch.rgba[i] as u32) << 16)
+                                    | ((patch.rgba[i + 1] as u32) << 8)
+                                    | (patch.rgba[i + 2] as u32);
+                                window.paint_quad(gpui::fill(
+                                    Bounds::new(
+                                        point(
+                                            px(left + px_i as f32 * cell),
+                                            px(top + py as f32 * cell),
+                                        ),
+                                        gpui::size(px(cell + 0.6), px(cell + 0.6)),
+                                    ),
+                                    rgb(c),
+                                ));
+                            }
                         }
                     }
                 }
+                let outer = Bounds::new(
+                    point(px(cx - r - 1.5), px(cy - r - 1.5)),
+                    gpui::size(px((r + 1.5) * 2.0), px((r + 1.5) * 2.0)),
+                );
+                window.paint_quad(gpui::quad(
+                    outer,
+                    px(r + 1.5),
+                    gpui::transparent_black(),
+                    gpui::Edges::all(px((sw + 1.5).clamp(2.5, 6.0))),
+                    rgb(0xFFFFFF),
+                    gpui::BorderStyle::Solid,
+                ));
+                let inner = Bounds::new(
+                    point(px(cx - r), px(cy - r)),
+                    gpui::size(px(r * 2.0), px(r * 2.0)),
+                );
+                window.paint_quad(gpui::quad(
+                    inner,
+                    px(r),
+                    gpui::transparent_black(),
+                    gpui::Edges::all(px(sw.clamp(1.8, 4.5))),
+                    col,
+                    gpui::BorderStyle::Solid,
+                ));
             }
             AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
                 let lx = origin_x + x0.min(*x1) * scale_x;
@@ -345,9 +978,7 @@ pub fn paint_annotation_items(
                     gpui::BorderStyle::Solid,
                 ));
             }
-            AnnotationKind::Text { .. } => {
-                // Text items are also rendered sharply via positioned GPUI div overlays for full CJK support.
-            }
+            AnnotationKind::Text { .. } => {}
         }
 
         if selected_id == Some(item.id) {
@@ -371,9 +1002,12 @@ pub fn paint_annotation_items(
     }
 }
 
-/// Per-monitor borderless fullscreen screenshot & annotation overlay (`G01–G04`, `G06`, `G08`, `D09`).
+/// Per-monitor borderless fullscreen screenshot & annotation overlay (`G01–G04`, `G06`, `G08`, `D09`),
+/// synchronized in real time with all sibling monitor overlays via `Entity<CaptureSessionState>`.
 pub struct CaptureOverlayView {
     coordinator: Entity<CaptureCoordinator>,
+    session: Entity<CaptureSessionState>,
+    display_index: usize,
     display_logical_bounds: Rect,
     display_physical_bounds: PixelRect,
     display_scale_factor: f32,
@@ -381,46 +1015,11 @@ pub struct CaptureOverlayView {
     /// Displayed image bounds inside this window (`(0, 0, win_w, win_h)` for fullscreen capture;
     /// centered uniform-aspect canvas in `editor_only` mode so tall stitched images never distort).
     image_rect: Rect,
-    snap_windows: Arc<Vec<WindowSnapRect>>,
-    settings: CaptureSettings,
-    locale: ResolvedLocale,
-    theme_mode: ThemeMode,
     editor_only: bool,
-    source_entry_ref: Option<(EntryId, u64)>,
 
     bg_image: Option<Arc<RenderImage>>,
     focus_handle: FocusHandle,
-    selection: SelectionState,
-    cursor_local: Point,
-
-    // Hierarchical UI element snapping stack (`[deepest element .. enclosing window]`)
-    hover_snap_stack: Vec<Rect>,
-    hover_snap_level: usize,
-
-    // Annotation state (stored strictly in original image pixel coords!)
-    annot_mode: bool,
-    active_tool: AnnotationTool,
-    active_color: RgbaColor,
-    active_stroke: f32,
-    annotations: AnnotationDocument,
-    drag: OverlayDrag,
-    draft_item: Option<AnnotationItem>,
-
-    // Inline IME text annotation input
     text_input: Entity<TextInput>,
-    pending_text_pos: Option<(f32, f32)>,
-
-    // Inline OCR & translation overlay
-    ocr_result: Option<OcrResult>,
-    ocr_loading: bool,
-    translation_state: InlineTranslationState,
-
-    // Zero-GPU-churn pixel magnifier cache (painted directly with canvas quads!)
-    magnifier_patch: Option<PixelBuffer>,
-    magnifier_last_px: Option<(i32, i32)>,
-    magnifier_hex: String,
-    magnifier_rgb: String,
-
     _subs: Vec<Subscription>,
 }
 
@@ -428,32 +1027,18 @@ impl CaptureOverlayView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         coordinator: Entity<CaptureCoordinator>,
-        display: DisplaySnapshot,
+        session: Entity<CaptureSessionState>,
+        display_index: usize,
         image_rect: Rect,
-        snap_windows: Arc<Vec<WindowSnapRect>>,
-        settings: CaptureSettings,
-        locale: ResolvedLocale,
-        theme_mode: ThemeMode,
-        initial_tool: AnnotationTool,
-        initial_color: RgbaColor,
-        initial_stroke: f32,
-        editor_only: bool,
-        source_entry_ref: Option<(EntryId, u64)>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let DisplaySnapshot {
-            logical_bounds: display_logical_bounds,
-            physical_bounds: display_physical_bounds,
-            scale_factor: display_scale_factor,
-            image,
-            ..
-        } = display;
-        let bg_image = bgra_to_render_image(image.width, image.height, image.to_bgra8());
-        let display_image = Arc::new(image);
-        let mut selection = SelectionState::new(image_rect.size.width, image_rect.size.height);
-        if editor_only {
-            selection.select_full_display();
-        }
+        let (meta, locale, theme_mode, editor_only) = {
+            let s = session.read(cx);
+            let m = s.displays[display_index].clone();
+            (m, s.locale, s.theme_mode, s.editor_only)
+        };
+        let bg_image =
+            bgra_to_render_image(meta.image.width, meta.image.height, meta.image.to_bgra8());
         let text_input = cx.new(|cx| {
             let mut ti = TextInput::new(
                 t(locale, TextKey::CaptureTextPlaceholder),
@@ -474,128 +1059,97 @@ impl CaptureOverlayView {
             });
             ti.set_on_escape(move |win, cx| {
                 let _ = self_weak_esc.update(cx, |v, cx| {
-                    v.pending_text_pos = None;
+                    v.session.update(cx, |s, cx| {
+                        s.pending_text_pos = None;
+                        s.pending_text_display_idx = None;
+                        cx.notify();
+                    });
                     v.focus_handle.focus(win, cx);
                     cx.notify();
                 });
             });
         });
 
-        let mut view = Self {
+        let sub = cx.observe(&session, |_, _, cx| cx.notify());
+
+        Self {
             coordinator,
-            display_logical_bounds,
-            display_physical_bounds,
-            display_scale_factor,
-            display_image,
+            session,
+            display_index,
+            display_logical_bounds: meta.logical_bounds,
+            display_physical_bounds: meta.physical_bounds,
+            display_scale_factor: meta.scale_factor,
+            display_image: meta.image,
             image_rect,
-            snap_windows,
-            settings,
-            locale,
-            theme_mode,
             editor_only,
-            source_entry_ref,
             bg_image,
             focus_handle: cx.focus_handle(),
-            selection,
-            cursor_local: Point {
-                x: image_rect.left(),
-                y: image_rect.top(),
-            },
-            hover_snap_stack: Vec::new(),
-            hover_snap_level: 0,
-            annot_mode: editor_only,
-            active_tool: initial_tool,
-            active_color: initial_color,
-            active_stroke: initial_stroke,
-            annotations: AnnotationDocument::new(),
-            drag: OverlayDrag::None,
-            draft_item: None,
             text_input,
-            pending_text_pos: None,
-            ocr_result: None,
-            ocr_loading: false,
-            translation_state: InlineTranslationState::Idle,
-            magnifier_patch: None,
-            magnifier_last_px: None,
-            magnifier_hex: "#000000".into(),
-            magnifier_rgb: "0, 0, 0".into(),
-            _subs: Vec::new(),
-        };
-        view.update_magnifier_at(image_rect.left(), image_rect.top());
-        view
+            _subs: vec![sub],
+        }
     }
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         drop_render_image(&mut self.bg_image, Some(window), cx);
     }
 
-    fn scale_xy(&self) -> (f32, f32) {
-        let sx = self.display_image.width as f32 / self.image_rect.size.width.max(1.0);
-        let sy = self.display_image.height as f32 / self.image_rect.size.height.max(1.0);
+    fn effective_window_size(&self, window: &Window) -> (f32, f32) {
+        let vp = window.viewport_size();
+        let w = vp.width.as_f32();
+        let h = vp.height.as_f32();
+        if w > 8.0 && h > 8.0 {
+            (w, h)
+        } else {
+            (
+                self.display_logical_bounds.size.width.max(1.0),
+                self.display_logical_bounds.size.height.max(1.0),
+            )
+        }
+    }
+
+    fn active_image_rect(&self, window: &Window) -> Rect {
+        if self.editor_only {
+            self.image_rect
+        } else {
+            let (w, h) = self.effective_window_size(window);
+            Rect::new(0.0, 0.0, w, h)
+        }
+    }
+
+    fn scale_xy_for(&self, img_rect: Rect) -> (f32, f32) {
+        let sx = self.display_image.width as f32 / img_rect.size.width.max(1.0);
+        let sy = self.display_image.height as f32 / img_rect.size.height.max(1.0);
         (sx, sy)
     }
 
-    /// Converts window-local point into image-canvas-local point (`0..image_rect.size`).
-    fn to_canvas_point(&self, pt: Point) -> Point {
-        Point {
-            x: (pt.x - self.image_rect.left()).clamp(0.0, self.image_rect.size.width),
-            y: (pt.y - self.image_rect.top()).clamp(0.0, self.image_rect.size.height),
+    /// Converts a window-local GPUI mouse position into unified OS **virtual physical pixel**
+    /// coordinates across all monitors. During cross-monitor dragging on Windows, queries exact
+    /// OS `GetCursorPos` so crossing between monitors with differing DPIs (e.g. 100% -> 150%) has
+    /// zero distortion; otherwise projects directly from monitor-local coordinates.
+    fn event_to_virt_phys(
+        &self,
+        ev_pos: GpuiPoint<Pixels>,
+        window: &Window,
+        cx: &App,
+        prefer_os_cursor: bool,
+    ) -> (i32, i32) {
+        if !self.editor_only
+            && prefer_os_cursor
+            && let Some(os_pt) = self
+                .coordinator
+                .read(cx)
+                .capture_port
+                .current_cursor_physical_pos()
+        {
+            return os_pt;
         }
-    }
-
-    fn active_pixel_rect(&self) -> Option<PixelRect> {
-        self.selection.to_pixel_rect(
-            self.display_scale_factor,
-            self.display_image.width,
-            self.display_image.height,
-        )
-    }
-
-    fn build_exported_image(&self) -> Option<PixelBuffer> {
-        let pr = self.active_pixel_rect()?;
-        let cropped = self.display_image.crop(pr).ok()?;
-        if self.annotations.is_empty() {
-            return Some(cropped);
-        }
-        // Shift annotation coords (stored in full-image pixel space) into crop-local pixel space.
-        let mut local_doc = self.annotations.clone();
-        for item in &mut local_doc.items {
-            item.translate(-(pr.x as f32), -(pr.y as f32));
-        }
-        Some(flatten_annotations(&cropped, &local_doc, None))
-    }
-
-    fn update_magnifier_at(&mut self, win_x: f32, win_y: f32) -> bool {
-        if !self.settings.show_magnifier || self.editor_only {
-            return false;
-        }
-        let (sx, sy) = self.scale_xy();
-        let cx_pt = self.to_canvas_point(Point { x: win_x, y: win_y });
-        let px_x = (cx_pt.x * sx).round() as i32;
-        let px_y = (cx_pt.y * sy).round() as i32;
-        if self.magnifier_last_px == Some((px_x, px_y)) {
-            return false;
-        }
-        self.magnifier_last_px = Some((px_x, px_y));
-        let (patch, center) = extract_magnifier_patch(&self.display_image, px_x, px_y, 7);
-        self.magnifier_hex = center.to_hex();
-        self.magnifier_rgb = format!("{}, {}, {}", center.r, center.g, center.b);
-        self.magnifier_patch = Some(patch);
-        true
-    }
-
-    fn cycle_hover_snap_level(&mut self, delta: isize) -> bool {
-        if self.annot_mode || self.selection.rect.is_some() || self.hover_snap_stack.len() <= 1 {
-            return false;
-        }
-        let len = self.hover_snap_stack.len() as isize;
-        let next = (self.hover_snap_level as isize + delta).clamp(0, len - 1) as usize;
-        if next != self.hover_snap_level {
-            self.hover_snap_level = next;
-            self.selection.hover_snap = self.hover_snap_stack.get(next).copied();
-            return true;
-        }
-        false
+        let img_rect = self.active_image_rect(window);
+        let (sx, sy) = self.scale_xy_for(img_rect);
+        let lx = ev_pos.x.as_f32() - img_rect.left();
+        let ly = ev_pos.y.as_f32() - img_rect.top();
+        let vx = self.display_physical_bounds.x + (lx * sx).round() as i32;
+        let vy = self.display_physical_bounds.y + (ly * sy).round() as i32;
+        (vx, vy)
     }
 
     fn commit_text_annotation(
@@ -604,21 +1158,24 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((px_x, px_y)) = self.pending_text_pos.take()
-            && !text.trim().is_empty()
-        {
-            self.annotations.add_item(
-                self.active_color,
-                self.active_stroke,
-                AnnotationKind::Text {
-                    x: px_x,
-                    y: px_y,
-                    text: text.trim().to_string(),
-                    font_size: (self.active_stroke * 5.0 + 14.0).clamp(16.0, 40.0),
-                },
-            );
-        }
-        // Defer clear so callers invoked from TextInput callbacks can never double-lease TextInput.
+        self.session.update(cx, |s, cx| {
+            if let Some((px_x, px_y)) = s.pending_text_pos.take()
+                && !text.trim().is_empty()
+            {
+                s.annotations.add_item(
+                    s.active_color,
+                    s.active_stroke,
+                    AnnotationKind::Text {
+                        x: px_x,
+                        y: px_y,
+                        text: text.trim().to_string(),
+                        font_size: (s.active_stroke * 5.0 + 14.0).clamp(16.0, 40.0),
+                    },
+                );
+            }
+            s.pending_text_display_idx = None;
+            cx.notify();
+        });
         let ti = self.text_input.clone();
         window.defer(cx, move |window, cx| {
             ti.update(cx, |ti, cx| ti.clear(window, cx));
@@ -628,7 +1185,7 @@ impl CaptureOverlayView {
     }
 
     fn handle_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_only || self.annot_mode || self.selection.rect.is_some() {
+        if self.editor_only {
             return;
         }
         let dy = match ev.delta {
@@ -638,11 +1195,12 @@ impl CaptureOverlayView {
         if dy.abs() < 0.01 {
             return;
         }
-        // Wheel up widens snap target (`element -> container -> window`); wheel down narrows back.
         let step = if dy > 0.0 { 1 } else { -1 };
-        if self.cycle_hover_snap_level(step) {
-            cx.notify();
-        }
+        self.session.update(cx, |s, cx| {
+            if s.cycle_hover_snap_level(step) {
+                cx.notify();
+            }
+        });
     }
 
     fn handle_mouse_down(
@@ -652,29 +1210,24 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        let pt = Point {
-            x: ev.position.x.as_f32(),
-            y: ev.position.y.as_f32(),
-        };
-        self.cursor_local = pt;
-        let canvas_pt = self.to_canvas_point(pt);
-
-        // Double-click inside selection copies immediately like PixPin.
-        if ev.click_count >= 2
-            && ev.button == MouseButton::Left
-            && !self.annot_mode
-            && let Some(sel) = self.selection.rect
-            && sel.contains_point(canvas_pt)
-            && let Some(exported) = self.build_exported_image()
-        {
-            let coord = self.coordinator.clone();
-            coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
-            return;
-        }
+        let virt = self.event_to_virt_phys(ev.position, window, cx, !self.editor_only);
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
 
         if ev.button == MouseButton::Right {
-            let coord = self.coordinator.clone();
-            coord.update(cx, |c, cx| c.close_all_overlays(cx));
+            let had_poly = self.session.update(cx, |s, cx| {
+                if !s.polyline_points.is_empty() {
+                    s.commit_polyline(sx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !had_poly {
+                let coord = self.coordinator.clone();
+                coord.update(cx, |c, cx| c.close_all_overlays(cx));
+            }
             return;
         }
 
@@ -682,146 +1235,245 @@ impl CaptureOverlayView {
             return;
         }
 
-        // Clicking outside an open inline text box commits any typed text before placing/drawing next.
-        if self.pending_text_pos.is_some() {
-            let existing = self.text_input.read(cx).text().to_string();
-            self.commit_text_annotation(existing, window, cx);
-            if self.active_tool == AnnotationTool::Text {
+        // Double-click finishes active polyline OR copies selection immediately like PixPin.
+        if ev.click_count >= 2 {
+            let handled_poly = self.session.update(cx, |s, cx| {
+                if s.annot_mode
+                    && s.active_tool == AnnotationTool::Polyline
+                    && !s.polyline_points.is_empty()
+                {
+                    s.commit_polyline(sx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if handled_poly {
+                return;
+            }
+            let copy_img = {
+                let s = self.session.read(cx);
+                if !s.annot_mode
+                    && let Some(sel) = s.selection.rect
+                    && sel.contains_point(virt.0, virt.1)
+                {
+                    s.build_exported_image()
+                } else {
+                    None
+                }
+            };
+            if let Some(exported) = copy_img {
+                let coord = self.coordinator.clone();
+                coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
                 return;
             }
         }
 
-        if self.annot_mode {
-            let (sx, sy) = self.scale_xy();
-            let px_x = canvas_pt.x * sx;
-            let px_y = canvas_pt.y * sy;
-            match self.active_tool {
-                AnnotationTool::Select => {
-                    if self.annotations.select_at(px_x, px_y, 8.0 * sx).is_some() {
-                        self.annotations.checkpoint();
-                        self.drag = OverlayDrag::MovingAnnotation {
-                            last_px: (px_x, px_y),
-                        };
-                    }
-                    cx.notify();
-                }
-                AnnotationTool::Counter => {
-                    let num = self.annotations.next_counter_value();
-                    self.annotations.add_item(
-                        self.active_color,
-                        self.active_stroke,
-                        AnnotationKind::Counter {
-                            x: px_x,
-                            y: px_y,
-                            number: num,
-                            radius: (13.0 * sx).max(12.0),
-                        },
-                    );
-                    cx.notify();
-                }
-                AnnotationTool::Text => {
-                    self.pending_text_pos = Some((px_x, px_y));
-                    self.text_input.update(cx, |ti, cx| {
-                        ti.clear(window, cx);
-                        ti.focus_handle(cx).focus(window, cx);
-                    });
-                    cx.notify();
-                }
-                _ => {
-                    self.drag = OverlayDrag::Drawing {
-                        start_px: (px_x, px_y),
-                        points: vec![(px_x, px_y)],
-                    };
-                    self.update_draft_item((px_x, px_y), (px_x, px_y), &[(px_x, px_y)]);
-                    cx.notify();
-                }
+        // Clicking outside an open inline text box commits any typed text first.
+        let pending_text = self.session.read(cx).pending_text_pos.is_some();
+        if pending_text {
+            let existing = self.text_input.read(cx).text().to_string();
+            self.commit_text_annotation(existing, window, cx);
+            if self.session.read(cx).active_tool == AnnotationTool::Text {
+                return;
             }
-            return;
         }
 
-        self.selection
-            .begin_new_or_adjust(canvas_pt, HANDLE_HIT_RADIUS);
-        self.drag = OverlayDrag::Selection;
-        cx.notify();
+        let display_idx = self.display_index;
+        let open_text_input = self.session.update(cx, |s, cx| {
+            s.cursor_phys = virt;
+            s.active_display_idx = display_idx;
+
+            if s.annot_mode {
+                let px_x = virt.0 as f32;
+                let px_y = virt.1 as f32;
+                match s.active_tool {
+                    AnnotationTool::Select => {
+                        if s.annotations.select_at(px_x, px_y, 8.0 * sx).is_some() {
+                            s.annotations.checkpoint();
+                            s.drag = OverlayDrag::MovingAnnotation {
+                                last_px: (px_x, px_y),
+                            };
+                        }
+                        cx.notify();
+                        false
+                    }
+                    AnnotationTool::Eraser => {
+                        let mut need_cp = true;
+                        s.annotations.erase_at(px_x, px_y, 10.0 * sx, &mut need_cp);
+                        s.drag = OverlayDrag::Erasing {
+                            checkpoint_needed: need_cp,
+                        };
+                        cx.notify();
+                        false
+                    }
+                    AnnotationTool::Polyline => {
+                        s.polyline_points.push((px_x, px_y));
+                        let mut preview_pts = s.polyline_points.clone();
+                        preview_pts.push((px_x, px_y));
+                        s.draft_item = Some(AnnotationItem {
+                            id: s.annotations.allocate_id(),
+                            color: s.active_color,
+                            stroke_width: s.active_stroke * sx.max(1.0),
+                            kind: AnnotationKind::Polyline {
+                                points: preview_pts,
+                            },
+                        });
+                        cx.notify();
+                        false
+                    }
+                    AnnotationTool::Counter => {
+                        let num = s.annotations.next_counter_value();
+                        s.annotations.add_item(
+                            s.active_color,
+                            s.active_stroke,
+                            AnnotationKind::Counter {
+                                x: px_x,
+                                y: px_y,
+                                number: num,
+                                radius: (13.0 * sx).max(12.0),
+                            },
+                        );
+                        cx.notify();
+                        false
+                    }
+                    AnnotationTool::Text => {
+                        s.pending_text_pos = Some((px_x, px_y));
+                        s.pending_text_display_idx = Some(display_idx);
+                        cx.notify();
+                        true
+                    }
+                    _ => {
+                        s.drag = OverlayDrag::Drawing {
+                            start_px: (px_x, px_y),
+                            points: vec![(px_x, px_y)],
+                        };
+                        s.update_draft_item((px_x, px_y), (px_x, px_y), &[(px_x, px_y)], sx);
+                        cx.notify();
+                        false
+                    }
+                }
+            } else {
+                let rad_px = (HANDLE_HIT_RADIUS_LOGICAL * sx.max(1.0)).round() as i32;
+                s.selection.begin_new_or_adjust(virt, rad_px);
+                s.drag = OverlayDrag::Selection;
+                cx.notify();
+                false
+            }
+        });
+
+        if open_text_input {
+            self.text_input.update(cx, |ti, cx| {
+                ti.clear(window, cx);
+                ti.focus_handle(cx).focus(window, cx);
+            });
+            cx.notify();
+        }
     }
 
     fn handle_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pt = Point {
-            x: ev.position.x.as_f32(),
-            y: ev.position.y.as_f32(),
-        };
-        self.cursor_local = pt;
-        let canvas_pt = self.to_canvas_point(pt);
+        let dragging = self.session.read(cx).is_dragging();
+        let virt = self.event_to_virt_phys(ev.position, window, cx, dragging && !self.editor_only);
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
+        let disp_idx = self.display_index;
+        let disp_logical = self.display_logical_bounds;
+        let disp_phys = self.display_physical_bounds;
 
-        struct DraftUpdate {
-            start: (f32, f32),
-            cur: (f32, f32),
-            points: Vec<(f32, f32)>,
-        }
-        let (sx, sy) = self.scale_xy();
-        let mut draft_update: Option<DraftUpdate> = None;
+        self.session.update(cx, |s, cx| {
+            s.cursor_phys = virt;
+            s.active_display_idx = if dragging {
+                s.display_index_at(virt)
+            } else {
+                disp_idx
+            };
 
-        match &mut self.drag {
-            OverlayDrag::None => {
-                let mut changed = false;
-                if !self.editor_only && !self.annot_mode && self.selection.rect.is_none() {
-                    let next_stack = hit_test_window_stack(
-                        canvas_pt,
-                        self.display_logical_bounds,
-                        self.display_physical_bounds,
-                        &self.snap_windows,
-                    );
-                    if next_stack != self.hover_snap_stack {
-                        self.hover_snap_stack = next_stack;
-                        self.hover_snap_level = 0;
-                        self.selection.hover_snap = self.hover_snap_stack.first().copied();
+            let mut draft_update = None;
+
+            match &mut s.drag {
+                OverlayDrag::None => {
+                    let mut changed = false;
+                    if !s.editor_only && !s.annot_mode && s.selection.rect.is_none() {
+                        let next_stack = hit_test_window_stack(
+                            virt,
+                            disp_logical,
+                            disp_phys,
+                            s.selection.virtual_bounds,
+                            &s.snap_windows,
+                        );
+                        if next_stack != s.hover_snap_stack {
+                            s.hover_snap_stack = next_stack;
+                            s.hover_snap_level = 0;
+                            s.selection.hover_snap = s.hover_snap_stack.first().copied();
+                            changed = true;
+                        }
+                    }
+                    if s.annot_mode
+                        && s.active_tool == AnnotationTool::Polyline
+                        && !s.polyline_points.is_empty()
+                    {
+                        let mut preview_pts = s.polyline_points.clone();
+                        preview_pts.push((virt.0 as f32, virt.1 as f32));
+                        s.draft_item = Some(AnnotationItem {
+                            id: s.annotations.allocate_id(),
+                            color: s.active_color,
+                            stroke_width: s.active_stroke * sx.max(1.0),
+                            kind: AnnotationKind::Polyline {
+                                points: preview_pts,
+                            },
+                        });
                         changed = true;
                     }
+                    if !s.annot_mode && s.update_magnifier_at(virt) {
+                        changed = true;
+                    }
+                    if changed || (!s.annot_mode && s.settings.show_magnifier && !s.editor_only) {
+                        cx.notify();
+                    }
                 }
-                if !self.annot_mode && self.update_magnifier_at(pt.x, pt.y) {
-                    changed = true;
-                }
-                if changed
-                    || (!self.annot_mode && self.settings.show_magnifier && !self.editor_only)
-                {
+                OverlayDrag::Selection => {
+                    s.selection.update_drag(virt);
+                    s.update_magnifier_at(virt);
                     cx.notify();
                 }
+                OverlayDrag::MovingAnnotation { last_px } => {
+                    let cur_x = virt.0 as f32;
+                    let cur_y = virt.1 as f32;
+                    let dx = cur_x - last_px.0;
+                    let dy = cur_y - last_px.1;
+                    *last_px = (cur_x, cur_y);
+                    s.annotations.move_selected(dx, dy);
+                    cx.notify();
+                }
+                OverlayDrag::Erasing { checkpoint_needed } => {
+                    if s.annotations.erase_at(
+                        virt.0 as f32,
+                        virt.1 as f32,
+                        10.0 * sx,
+                        checkpoint_needed,
+                    ) {
+                        cx.notify();
+                    }
+                }
+                OverlayDrag::Drawing { start_px, points } => {
+                    let cur_x = virt.0 as f32;
+                    let cur_y = virt.1 as f32;
+                    let start = *start_px;
+                    points.push((cur_x, cur_y));
+                    draft_update = Some((start, (cur_x, cur_y), points.clone()));
+                }
             }
-            OverlayDrag::Selection => {
-                self.selection.update_drag(canvas_pt);
-                self.update_magnifier_at(pt.x, pt.y);
+            if let Some((start, cur, pts)) = draft_update {
+                s.update_draft_item(start, cur, &pts, sx);
                 cx.notify();
             }
-            OverlayDrag::MovingAnnotation { last_px } => {
-                let cur_x = canvas_pt.x * sx;
-                let cur_y = canvas_pt.y * sy;
-                let dx = cur_x - last_px.0;
-                let dy = cur_y - last_px.1;
-                *last_px = (cur_x, cur_y);
-                self.annotations.move_selected(dx, dy);
-                cx.notify();
-            }
-            OverlayDrag::Drawing { start_px, points } => {
-                let cur_x = canvas_pt.x * sx;
-                let cur_y = canvas_pt.y * sy;
-                let s = *start_px;
-                points.push((cur_x, cur_y));
-                draft_update = Some(DraftUpdate {
-                    start: s,
-                    cur: (cur_x, cur_y),
-                    points: points.clone(),
-                });
-            }
-        }
-        if let Some(d) = draft_update {
-            self.update_draft_item(d.start, d.cur, &d.points);
-            cx.notify();
-        }
+        });
     }
 
     fn handle_mouse_up(
@@ -830,92 +1482,52 @@ impl CaptureOverlayView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match std::mem::replace(&mut self.drag, OverlayDrag::None) {
-            OverlayDrag::Selection => {
-                self.selection.end_drag();
-                cx.notify();
-            }
-            OverlayDrag::Drawing { .. } => {
-                if let Some(item) = self.draft_item.take() {
-                    self.annotations
-                        .add_item(item.color, item.stroke_width, item.kind);
+        self.session.update(cx, |s, cx| {
+            match std::mem::replace(&mut s.drag, OverlayDrag::None) {
+                OverlayDrag::Selection => {
+                    s.selection.end_drag();
+                    cx.notify();
                 }
-                cx.notify();
+                OverlayDrag::Drawing { .. } => {
+                    if let Some(item) = s.draft_item.take() {
+                        s.annotations
+                            .add_item(item.color, item.stroke_width, item.kind);
+                    }
+                    cx.notify();
+                }
+                OverlayDrag::MovingAnnotation { .. }
+                | OverlayDrag::Erasing { .. }
+                | OverlayDrag::None => {}
             }
-            OverlayDrag::MovingAnnotation { .. } | OverlayDrag::None => {}
-        }
-    }
-
-    fn update_draft_item(&mut self, start: (f32, f32), cur: (f32, f32), pts: &[(f32, f32)]) {
-        let (sx, _) = self.scale_xy();
-        let kind = match self.active_tool {
-            AnnotationTool::Rect => AnnotationKind::Rect {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-                filled: false,
-            },
-            AnnotationTool::Ellipse => AnnotationKind::Ellipse {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-                filled: false,
-            },
-            AnnotationTool::Arrow => AnnotationKind::Arrow {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-            },
-            AnnotationTool::Line => AnnotationKind::Line {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-            },
-            AnnotationTool::Brush => AnnotationKind::Brush {
-                points: pts.to_vec(),
-            },
-            AnnotationTool::Highlighter => AnnotationKind::Highlighter {
-                points: pts.to_vec(),
-            },
-            AnnotationTool::Mosaic => AnnotationKind::Mosaic {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-                block_size: mosaic_block_size_for_stroke(self.active_stroke, sx),
-            },
-            AnnotationTool::SolidRedact => AnnotationKind::SolidRedact {
-                x0: start.0,
-                y0: start.1,
-                x1: cur.0,
-                y1: cur.1,
-            },
-            _ => return,
-        };
-        self.draft_item = Some(AnnotationItem {
-            id: self.annotations.allocate_id(),
-            color: self.active_color,
-            stroke_width: self.active_stroke * sx.max(1.0),
-            kind,
         });
     }
 
     fn dismiss_step(&mut self, cx: &mut Context<Self>) {
-        if self.pending_text_pos.is_some() {
-            self.pending_text_pos = None;
-            cx.notify();
-        } else if self.ocr_result.is_some() {
-            self.ocr_result = None;
-            self.translation_state = InlineTranslationState::Idle;
-            cx.notify();
-        } else if self.annotations.selected_id.is_some() {
-            self.annotations.selected_id = None;
-            cx.notify();
-        } else {
+        let should_close_all = self.session.update(cx, |s, cx| {
+            if !s.polyline_points.is_empty() {
+                s.polyline_points.clear();
+                s.draft_item = None;
+                cx.notify();
+                false
+            } else if s.pending_text_pos.is_some() {
+                s.pending_text_pos = None;
+                s.pending_text_display_idx = None;
+                cx.notify();
+                false
+            } else if s.ocr_result.is_some() {
+                s.ocr_result = None;
+                s.translation_state = InlineTranslationState::Idle;
+                cx.notify();
+                false
+            } else if s.annotations.selected_id.is_some() {
+                s.annotations.selected_id = None;
+                cx.notify();
+                false
+            } else {
+                true
+            }
+        });
+        if should_close_all {
             let coord = self.coordinator.clone();
             coord.update(cx, |c, cx| c.close_all_overlays(cx));
         }
@@ -930,83 +1542,121 @@ impl CaptureOverlayView {
         self.dismiss_step(cx);
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_text_pos.is_some() {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).pending_text_pos.is_some() {
             return;
         }
         let ks = &ev.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
 
         match key.as_str() {
             "escape" => {
                 self.dismiss_step(cx);
             }
-            "tab" if !self.editor_only && !self.annot_mode && self.selection.rect.is_none() => {
+            "tab" if !self.editor_only => {
                 let delta = if ks.modifiers.shift { -1 } else { 1 };
-                if self.cycle_hover_snap_level(delta) {
+                self.session.update(cx, |s, cx| {
+                    if s.cycle_hover_snap_level(delta) {
+                        cx.notify();
+                    }
+                });
+            }
+            "a" if ctrl_or_cmd && !self.editor_only => {
+                let disp_phys = self.display_physical_bounds;
+                self.session.update(cx, |s, cx| {
+                    s.selection.toggle_display_or_all(disp_phys);
                     cx.notify();
-                }
+                });
             }
             "enter" | "return" => {
-                if let Some(exported) = self.build_exported_image() {
+                let committed_poly = self.session.update(cx, |s, cx| {
+                    if !s.polyline_points.is_empty() {
+                        s.commit_polyline(sx);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !committed_poly
+                    && let Some(exported) = self.session.read(cx).build_exported_image()
+                {
                     let coord = self.coordinator.clone();
                     coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
                 }
             }
-            "c" if !ctrl_or_cmd && !self.annot_mode => {
-                let hex = self.magnifier_hex.clone();
+            "c" if !ctrl_or_cmd && !self.session.read(cx).annot_mode => {
+                let hex = self.session.read(cx).magnifier_hex.clone();
                 let coord = self.coordinator.clone();
                 coord.update(cx, |c, cx| {
                     c.copy_raw_text(hex, TextKey::ToastOcrCopied, cx);
                 });
             }
             "c" if ctrl_or_cmd => {
-                if let Some(exported) = self.build_exported_image() {
+                if let Some(exported) = self.session.read(cx).build_exported_image() {
                     let coord = self.coordinator.clone();
                     coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
                 }
             }
             "s" if ctrl_or_cmd => {
-                if let Some(exported) = self.build_exported_image() {
+                if let Some(exported) = self.session.read(cx).build_exported_image() {
                     let coord = self.coordinator.clone();
                     coord.update(cx, |c, cx| c.handle_save_image(exported, true, cx));
                 }
             }
             "z" if ctrl_or_cmd && ks.modifiers.shift => {
-                self.annotations.redo();
-                cx.notify();
+                self.session.update(cx, |s, cx| {
+                    s.annotations.redo();
+                    cx.notify();
+                });
             }
             "z" if ctrl_or_cmd => {
-                self.annotations.undo();
-                cx.notify();
+                self.session.update(cx, |s, cx| {
+                    s.annotations.undo();
+                    cx.notify();
+                });
             }
-            "delete" | "backspace" if self.annot_mode => {
-                self.annotations.delete_selected();
-                cx.notify();
+            "delete" | "backspace" => {
+                self.session.update(cx, |s, cx| {
+                    if s.annot_mode {
+                        s.annotations.delete_selected();
+                        cx.notify();
+                    }
+                });
             }
             "l" if !ctrl_or_cmd && !self.editor_only => {
                 self.trigger_scroll_mode(cx);
             }
             "up" | "arrowup" => {
-                let step = if ks.modifiers.shift { -10.0 } else { -1.0 };
-                self.selection.nudge(0.0, step);
-                cx.notify();
+                let step = if ks.modifiers.shift { -10 } else { -1 };
+                self.session.update(cx, |s, cx| {
+                    s.selection.nudge(0, step);
+                    cx.notify();
+                });
             }
             "down" | "arrowdown" => {
-                let step = if ks.modifiers.shift { 10.0 } else { 1.0 };
-                self.selection.nudge(0.0, step);
-                cx.notify();
+                let step = if ks.modifiers.shift { 10 } else { 1 };
+                self.session.update(cx, |s, cx| {
+                    s.selection.nudge(0, step);
+                    cx.notify();
+                });
             }
             "left" | "arrowleft" => {
-                let step = if ks.modifiers.shift { -10.0 } else { -1.0 };
-                self.selection.nudge(step, 0.0);
-                cx.notify();
+                let step = if ks.modifiers.shift { -10 } else { -1 };
+                self.session.update(cx, |s, cx| {
+                    s.selection.nudge(step, 0);
+                    cx.notify();
+                });
             }
             "right" | "arrowright" => {
-                let step = if ks.modifiers.shift { 10.0 } else { 1.0 };
-                self.selection.nudge(step, 0.0);
-                cx.notify();
+                let step = if ks.modifiers.shift { 10 } else { 1 };
+                self.session.update(cx, |s, cx| {
+                    s.selection.nudge(step, 0);
+                    cx.notify();
+                });
             }
             _ => {}
         }
@@ -1016,98 +1666,127 @@ impl CaptureOverlayView {
         if self.editor_only {
             return;
         }
-        let Some(sel) = self.selection.rect else {
-            return;
+        let params = {
+            let s = self.session.read(cx);
+            let Some(sel_phys) = s.selection.rect else {
+                return;
+            };
+            if sel_phys.is_empty() {
+                return;
+            }
+            let owner_idx = s.hud_owner_display_index(sel_phys);
+            let meta = &s.displays[owner_idx];
+            // Clamp scrolling capture region to the anchor display so live capture & HUD stay clean.
+            let clamped_phys = sel_phys
+                .intersection(meta.physical_bounds)
+                .unwrap_or(sel_phys);
+            let inv_sx = meta.logical_bounds.size.width / meta.physical_bounds.width.max(1) as f32;
+            let inv_sy =
+                meta.logical_bounds.size.height / meta.physical_bounds.height.max(1) as f32;
+            let abs_logical = Rect::new(
+                meta.logical_bounds.origin.x
+                    + (clamped_phys.x - meta.physical_bounds.x) as f32 * inv_sx,
+                meta.logical_bounds.origin.y
+                    + (clamped_phys.y - meta.physical_bounds.y) as f32 * inv_sy,
+                clamped_phys.width as f32 * inv_sx,
+                clamped_phys.height as f32 * inv_sy,
+            );
+            (
+                clamped_phys,
+                abs_logical,
+                meta.logical_bounds,
+                meta.scale_factor,
+            )
         };
-        let Some(pr) = self.active_pixel_rect() else {
-            return;
-        };
-        let abs_phys = PixelRect::new(
-            self.display_physical_bounds.x + pr.x,
-            self.display_physical_bounds.y + pr.y,
-            pr.width,
-            pr.height,
-        );
-        let abs_logical = Rect::new(
-            self.display_logical_bounds.origin.x + sel.left(),
-            self.display_logical_bounds.origin.y + sel.top(),
-            sel.size.width,
-            sel.size.height,
-        );
-        let disp_logical = self.display_logical_bounds;
-        let scale = self.display_scale_factor;
+        let (abs_phys, abs_logical, disp_logical, scale) = params;
         let coord = self.coordinator.clone();
         coord.update(cx, |c, cx| {
             c.start_scroll_capture(abs_phys, abs_logical, disp_logical, scale, cx);
         });
     }
 
-    fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
-        let Some(exported) = self.build_exported_image() else {
-            return;
+    pub fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
+        let (exported, src_ref) = {
+            let s = self.session.read(cx);
+            let Some(img) = s.build_exported_image() else {
+                return;
+            };
+            (img, s.source_entry_ref.clone())
         };
-        self.ocr_loading = true;
-        self.translation_state = InlineTranslationState::Idle;
+        self.session.update(cx, |s, cx| {
+            s.ocr_loading = true;
+            s.translation_state = InlineTranslationState::Idle;
+            cx.notify();
+        });
+        let weak_session = self.session.downgrade();
         let weak_view = cx.entity().downgrade();
-        let src_ref = self.source_entry_ref.clone();
         self.coordinator.update(cx, |c, cx| {
             c.run_ocr_async(
                 exported,
                 src_ref,
                 translate,
                 move |res, cx| {
-                    let _ = weak_view.update(cx, |v, cx| {
-                        v.ocr_loading = false;
+                    let mut text_to_translate = None;
+                    let _ = weak_session.update(cx, |s, cx| {
+                        s.ocr_loading = false;
                         if let Some(r) = res {
-                            let full = r.full_text.clone();
-                            v.ocr_result = Some(r);
                             if translate {
-                                v.start_inline_translation(full, cx);
+                                text_to_translate = Some(r.full_text.clone());
                             }
+                            s.ocr_result = Some(r);
                         } else {
-                            v.ocr_result = None;
+                            s.ocr_result = None;
                         }
                         cx.notify();
                     });
+                    if let Some(full) = text_to_translate {
+                        let _ = weak_view.update(cx, |v, cx| v.start_inline_translation(full, cx));
+                    }
                 },
                 cx,
             );
         });
-        cx.notify();
     }
 
     fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
-        let weak_view = cx.entity().downgrade();
+        let weak_session = self.session.downgrade();
         let initial = self.coordinator.update(cx, |c, cx| {
             c.start_translation_async(
                 text,
                 move |state, cx| {
-                    let _ = weak_view.update(cx, |v, cx| {
-                        v.translation_state = state;
+                    let _ = weak_session.update(cx, |s, cx| {
+                        s.translation_state = state;
                         cx.notify();
                     });
                 },
                 cx,
             )
         });
-        self.translation_state = initial;
-        cx.notify();
+        self.session.update(cx, |s, cx| {
+            s.translation_state = initial;
+            cx.notify();
+        });
     }
 
     fn select_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
-        self.annot_mode = true;
-        self.active_tool = tool;
+        let scale = self.display_scale_factor;
+        self.session.update(cx, |s, cx| {
+            if !s.polyline_points.is_empty() && tool != AnnotationTool::Polyline {
+                s.commit_polyline(scale);
+            }
+            s.annot_mode = true;
+            s.active_tool = tool;
+            cx.notify();
+        });
         self.coordinator.update(cx, |c, _| {
             c.last_tool = tool;
         });
-        cx.notify();
     }
 }
 
 impl Drop for CaptureOverlayView {
     fn drop(&mut self) {
         self.bg_image = None;
-        self.magnifier_patch = None;
     }
 }
 
@@ -1119,26 +1798,64 @@ impl Focusable for CaptureOverlayView {
 
 impl Render for CaptureOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
-        let win_w = self.display_logical_bounds.size.width;
-        let win_h = self.display_logical_bounds.size.height;
-        let img_rect = self.image_rect;
-        let (sx, sy) = self.scale_xy();
-        let is_dragging = !matches!(self.drag, OverlayDrag::None);
+        let (win_w, win_h) = self.effective_window_size(window);
+        let img_rect = self.active_image_rect(window);
+        let (sx, sy) = self.scale_xy_for(img_rect);
+        let inv_sx = 1.0 / sx.max(0.01);
+        let inv_sy = 1.0 / sy.max(0.01);
+        let disp_phys = self.display_physical_bounds;
+        let disp_idx = self.display_index;
 
-        let sel_opt = self.selection.rect;
-        let hover_opt = if sel_opt.is_none() {
-            self.selection.hover_snap
+        let s = self.session.read(cx);
+        let theme = ThemeTokens::resolve(s.theme_mode, window.appearance());
+        let locale = s.locale;
+        let is_dragging = s.is_dragging();
+        let annot_mode = s.annot_mode;
+        let active_tool = s.active_tool;
+        let active_color = s.active_color;
+        let active_stroke = s.active_stroke;
+        let shape_filled = s.shape_filled;
+        let spotlight_ellipse = s.spotlight_ellipse;
+        let mosaic_brush_mode = s.mosaic_brush_mode;
+        let can_undo = s.annotations.can_undo();
+        let can_redo = s.annotations.can_redo();
+        let has_selected_ann = s.annotations.selected_id.is_some();
+        let show_magnifier = s.settings.show_magnifier;
+        let active_display_idx = s.active_display_idx;
+        let cursor_phys = s.cursor_phys;
+        let magnifier_patch = s.magnifier_patch.clone();
+        let magnifier_hex = s.magnifier_hex.clone();
+        let magnifier_rgb = s.magnifier_rgb.clone();
+        let sel_phys_opt = s.selection.rect;
+        let hover_phys_opt = if sel_phys_opt.is_none() {
+            s.selection.hover_snap
         } else {
             None
         };
+        let hud_owner = sel_phys_opt.map(|r| s.hud_owner_display_index(r));
+        let tb_owner = sel_phys_opt.map(|r| s.toolbar_owner_display_index(r));
+        let ann_items = s.annotations.items.clone();
+        let draft_clone = s.draft_item.clone();
+        let selected_ann_id = s.annotations.selected_id;
+        let pending_text_pos = if s.pending_text_display_idx == Some(disp_idx) {
+            s.pending_text_pos
+        } else {
+            None
+        };
+        let ocr_loading = s.ocr_loading;
+        let ocr_result_clone = if tb_owner.unwrap_or(0) == disp_idx {
+            s.ocr_result.clone()
+        } else {
+            None
+        };
+        let translation_state = s.translation_state.clone();
+        let src_entry_ref = s.source_entry_ref.clone();
+        let _ = s;
 
-        // Pre-clone annotation vector state and O(1) Arc pixel buffer for canvas closure
-        let ann_items = self.annotations.items.clone();
-        let draft_clone = self.draft_item.clone();
-        let selected_ann_id = self.annotations.selected_id;
         let src_pixels = self.display_image.clone();
         let view_weak_drag = cx.entity().downgrade();
+        let phys_to_ui_x = |vx: f32| img_rect.left() + (vx - disp_phys.x as f32) * inv_sx;
+        let phys_to_ui_y = |vy: f32| img_rect.top() + (vy - disp_phys.y as f32) * inv_sy;
 
         let mut root = div()
             .id("capture-overlay-root")
@@ -1156,137 +1873,178 @@ impl Render for CaptureOverlayView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_key_down(cx.listener(Self::handle_key_down));
 
-        // 1. Frozen screenshot (or centered aspect-ratio-preserved stitched image in editor mode)
+        // 1. Frozen screenshot: 1:1 `.inset_0().size_full()` in capture mode (ZERO pixel shift!),
+        //    or centered aspect-ratio-preserved stitched image in editor_only mode.
         if let Some(bg) = self.bg_image.clone() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(img_rect.left()))
-                    .top(px(img_rect.top()))
-                    .w(px(img_rect.size.width))
-                    .h(px(img_rect.size.height))
-                    .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
-            );
+            if self.editor_only {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(img_rect.left()))
+                        .top(px(img_rect.top()))
+                        .w(px(img_rect.size.width))
+                        .h(px(img_rect.size.height))
+                        .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
+                );
+            } else {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
+                );
+            }
         }
 
-        // 2. Dark dim scrim outside the active selection (4 crisp non-overlapping strips!)
+        // 2. Dark dim scrim outside the active cross-monitor selection (4 crisp non-overlapping strips!)
         let scrim = rgba(0x0000007A);
-        if let Some(r) = sel_opt.or(hover_opt) {
-            let l = (img_rect.left() + r.left()).clamp(0.0, win_w);
-            let t_y = (img_rect.top() + r.top()).clamp(0.0, win_h);
-            let ri = (img_rect.left() + r.right()).clamp(l, win_w);
-            let b = (img_rect.top() + r.bottom()).clamp(t_y, win_h);
-            if !self.editor_only {
-                root = root
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(0.0))
-                            .w(px(win_w))
-                            .h(px(t_y))
-                            .bg(scrim),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(b))
-                            .w(px(win_w))
-                            .h(px((win_h - b).max(0.0)))
-                            .bg(scrim),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(t_y))
-                            .w(px(l))
-                            .h(px((b - t_y).max(0.0)))
-                            .bg(scrim),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(ri))
-                            .top(px(t_y))
-                            .w(px((win_w - ri).max(0.0)))
-                            .h(px((b - t_y).max(0.0)))
-                            .bg(scrim),
-                    );
-            }
+        let active_phys = sel_phys_opt.or(hover_phys_opt);
+        if let Some(full_phys) = active_phys {
+            if let Some(vis_phys) = full_phys.intersection(disp_phys) {
+                let l = phys_to_ui_x(vis_phys.x as f32).clamp(0.0, win_w);
+                let t_y = phys_to_ui_y(vis_phys.y as f32).clamp(0.0, win_h);
+                let ri = phys_to_ui_x(vis_phys.right() as f32).clamp(l, win_w);
+                let b = phys_to_ui_y(vis_phys.bottom() as f32).clamp(t_y, win_h);
 
-            // Selection crisp border + 8 resize handles
-            let border_color = if sel_opt.is_some() {
-                rgb(0x3B82F6)
-            } else {
-                rgb(0x60A5FA)
-            };
-            root = root.child(
-                div()
+                if !self.editor_only {
+                    root = root
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(0.0))
+                                .w(px(win_w))
+                                .h(px(t_y))
+                                .bg(scrim),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(b))
+                                .w(px(win_w))
+                                .h(px((win_h - b).max(0.0)))
+                                .bg(scrim),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(t_y))
+                                .w(px(l))
+                                .h(px((b - t_y).max(0.0)))
+                                .bg(scrim),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(ri))
+                                .top(px(t_y))
+                                .w(px((win_w - ri).max(0.0)))
+                                .h(px((b - t_y).max(0.0)))
+                                .bg(scrim),
+                        );
+                }
+
+                // Draw border ONLY on true outer edges of `full_phys` so cross-monitor seams stay clean!
+                let border_color = if sel_phys_opt.is_some() {
+                    rgb(0x3B82F6)
+                } else {
+                    rgb(0x60A5FA)
+                };
+                let mut border_div = div()
                     .absolute()
                     .left(px(l))
                     .top(px(t_y))
                     .w(px((ri - l).max(1.0)))
                     .h(px((b - t_y).max(1.0)))
-                    .border_2()
-                    .border_color(border_color),
-            );
-            if sel_opt.is_some() && !self.annot_mode && !self.editor_only {
-                let mx = (l + ri) * 0.5;
-                let my = (t_y + b) * 0.5;
-                for (hx, hy) in [
-                    (l, t_y),
-                    (mx, t_y),
-                    (ri, t_y),
-                    (l, my),
-                    (ri, my),
-                    (l, b),
-                    (mx, b),
-                    (ri, b),
-                ] {
+                    .border_color(border_color);
+                if vis_phys.x == full_phys.x {
+                    border_div = border_div.border_l_2();
+                }
+                if vis_phys.right() == full_phys.right() {
+                    border_div = border_div.border_r_2();
+                }
+                if vis_phys.y == full_phys.y {
+                    border_div = border_div.border_t_2();
+                }
+                if vis_phys.bottom() == full_phys.bottom() {
+                    border_div = border_div.border_b_2();
+                }
+                root = root.child(border_div);
+
+                // Draw resize handles ONLY for handles residing on this monitor
+                if sel_phys_opt.is_some() && !annot_mode && !self.editor_only {
+                    let fl = full_phys.x;
+                    let ft = full_phys.y;
+                    let fr = full_phys.right();
+                    let fb = full_phys.bottom();
+                    let fmx = fl + (full_phys.width as i32) / 2;
+                    let fmy = ft + (full_phys.height as i32) / 2;
+                    for (hx_p, hy_p) in [
+                        (fl, ft),
+                        (fmx, ft),
+                        (fr, ft),
+                        (fl, fmy),
+                        (fr, fmy),
+                        (fl, fb),
+                        (fmx, fb),
+                        (fr, fb),
+                    ] {
+                        let on_this_disp = hx_p >= disp_phys.x
+                            && hx_p <= disp_phys.right()
+                            && hy_p >= disp_phys.y
+                            && hy_p <= disp_phys.bottom();
+                        if on_this_disp {
+                            let hx = phys_to_ui_x(hx_p as f32).clamp(0.0, win_w);
+                            let hy = phys_to_ui_y(hy_p as f32).clamp(0.0, win_h);
+                            root = root.child(
+                                div()
+                                    .absolute()
+                                    .left(px(hx - HANDLE_VISUAL_SIZE * 0.5))
+                                    .top(px(hy - HANDLE_VISUAL_SIZE * 0.5))
+                                    .w(px(HANDLE_VISUAL_SIZE))
+                                    .h(px(HANDLE_VISUAL_SIZE))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(0xFFFFFF))
+                                    .border_1()
+                                    .border_color(rgb(0x1D4ED8)),
+                            );
+                        }
+                    }
+                }
+
+                // Dimensions HUD pill (`W x H px`) rendered ONCE on the top-left owner monitor
+                if sel_phys_opt.is_some() && hud_owner == Some(disp_idx) {
+                    let hud_y = if t_y >= 28.0 { t_y - 26.0 } else { t_y + 6.0 };
                     root = root.child(
                         div()
                             .absolute()
-                            .left(px(hx - HANDLE_VISUAL_SIZE * 0.5))
-                            .top(px(hy - HANDLE_VISUAL_SIZE * 0.5))
-                            .w(px(HANDLE_VISUAL_SIZE))
-                            .h(px(HANDLE_VISUAL_SIZE))
-                            .rounded(px(2.0))
-                            .bg(rgb(0xFFFFFF))
-                            .border_1()
-                            .border_color(rgb(0x1D4ED8)),
+                            .left(px(l.min((win_w - 116.0).max(0.0))))
+                            .top(px(hud_y))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0x111827D9))
+                            .text_size(px(11.5))
+                            .text_color(rgb(0xF9FAFB))
+                            .child(format!("{} × {} px", full_phys.width, full_phys.height)),
                     );
                 }
-            }
-
-            // Dimensions HUD pill (`W x H px`)
-            if let Some(pr) = self.active_pixel_rect() {
-                let hud_y = if t_y >= 28.0 { t_y - 26.0 } else { t_y + 6.0 };
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(px(l.min((win_w - 110.0).max(0.0))))
-                        .top(px(hud_y))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .bg(rgba(0x111827D9))
-                        .text_size(px(11.5))
-                        .text_color(rgb(0xF9FAFB))
-                        .child(format!("{} × {} px", pr.width, pr.height)),
-                );
+            } else if !self.editor_only {
+                root = root.child(div().absolute().inset_0().size_full().bg(scrim));
             }
         } else if !self.editor_only {
-            root = root.child(div().absolute().size_full().bg(scrim));
+            root = root.child(div().absolute().inset_0().size_full().bg(scrim));
         }
 
         // 3. Vector annotation canvas layer + global capture-phase drag forwarding
-        //    so fast mouse sweeps over any HUD/UI element never stall selection or drawing!
-        let inv_sx = 1.0 / sx.max(0.01);
-        let inv_sy = 1.0 / sy.max(0.01);
-        let canvas_ox = img_rect.left();
-        let canvas_oy = img_rect.top();
+        //    so fast mouse sweeps over any HUD/UI element or across monitors never stall!
+        let canvas_ox = img_rect.left() - disp_phys.x as f32 * inv_sx;
+        let canvas_oy = img_rect.top() - disp_phys.y as f32 * inv_sy;
+        let src_ox = disp_phys.x as f32;
+        let src_oy = disp_phys.y as f32;
         root = root.child(
             canvas(
                 |_, _, _| (),
@@ -1301,6 +2059,8 @@ impl Render for CaptureOverlayView {
                             origin_y: canvas_oy,
                             scale_x: inv_sx,
                             scale_y: inv_sy,
+                            source_origin_x: src_ox,
+                            source_origin_y: src_oy,
                         },
                         Some(src_pixels.as_ref()),
                     );
@@ -1309,7 +2069,7 @@ impl Render for CaptureOverlayView {
                         if phase == DispatchPhase::Capture {
                             let handled = weak_move
                                 .update(cx, |v, cx| {
-                                    if !matches!(v.drag, OverlayDrag::None) {
+                                    if v.session.read(cx).is_dragging() {
                                         v.handle_mouse_move(ev, window, cx);
                                         true
                                     } else {
@@ -1327,7 +2087,7 @@ impl Render for CaptureOverlayView {
                         if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
                             let handled = weak_up
                                 .update(cx, |v, cx| {
-                                    if !matches!(v.drag, OverlayDrag::None) {
+                                    if v.session.read(cx).is_dragging() {
                                         v.handle_mouse_up(ev, window, cx);
                                         true
                                     } else {
@@ -1343,14 +2103,13 @@ impl Render for CaptureOverlayView {
                 },
             )
             .absolute()
-            .left(px(0.0))
-            .top(px(0.0))
-            .w(px(win_w))
-            .h(px(win_h)),
+            .inset_0()
+            .size_full(),
         );
 
         // 3b. Render text & counter labels crisply via GPUI text elements (full CJK!)
-        for item in &self.annotations.items {
+        let text_items = self.session.read(cx).annotations.items.clone();
+        for item in &text_items {
             match &item.kind {
                 AnnotationKind::Text {
                     x,
@@ -1358,16 +2117,20 @@ impl Render for CaptureOverlayView {
                     text,
                     font_size,
                 } => {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(canvas_ox + x * inv_sx))
-                            .top(px(canvas_oy + y * inv_sy))
-                            .text_size(px((*font_size * inv_sx).max(12.0)))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(item.color.to_u32_rgb()))
-                            .child(text.clone()),
-                    );
+                    let ux = phys_to_ui_x(*x);
+                    let uy = phys_to_ui_y(*y);
+                    if ux > -400.0 && ux < win_w + 100.0 && uy > -100.0 && uy < win_h + 100.0 {
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px(ux))
+                                .top(px(uy))
+                                .text_size(px((*font_size * inv_sx).max(12.0)))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(item.color.to_u32_rgb()))
+                                .child(text.clone()),
+                        );
+                    }
                 }
                 AnnotationKind::Counter {
                     x,
@@ -1376,45 +2139,49 @@ impl Render for CaptureOverlayView {
                     radius,
                 } => {
                     let r = (*radius * inv_sx).max(10.0);
-                    let luma = 0.299 * item.color.r as f32
-                        + 0.587 * item.color.g as f32
-                        + 0.114 * item.color.b as f32;
-                    let ink = if luma > 180.0 {
-                        rgb(0x111827)
-                    } else {
-                        rgb(0xFFFFFF)
-                    };
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px(canvas_ox + x * inv_sx - r))
-                            .top(px(canvas_oy + y * inv_sy - r))
-                            .w(px(r * 2.0))
-                            .h(px(r * 2.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px((r * 1.1).max(10.0)))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(ink)
-                            .child(number.to_string()),
-                    );
+                    let ux = phys_to_ui_x(*x);
+                    let uy = phys_to_ui_y(*y);
+                    if ux > -r * 2.0
+                        && ux < win_w + r * 2.0
+                        && uy > -r * 2.0
+                        && uy < win_h + r * 2.0
+                    {
+                        let luma = 0.299 * item.color.r as f32
+                            + 0.587 * item.color.g as f32
+                            + 0.114 * item.color.b as f32;
+                        let ink = if luma > 180.0 {
+                            rgb(0x111827)
+                        } else {
+                            rgb(0xFFFFFF)
+                        };
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px(ux - r))
+                                .top(px(uy - r))
+                                .w(px(r * 2.0))
+                                .h(px(r * 2.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px((r * 1.1).max(10.0)))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(ink)
+                                .child(number.to_string()),
+                        );
+                    }
                 }
                 _ => {}
             }
         }
 
-        // 3c. Inline CJK-capable TextInput when adding text annotation
-        if let Some((tx, ty)) = self.pending_text_pos {
+        // 3c. Inline CJK-capable TextInput when adding text annotation on this monitor
+        if let Some((tx, ty)) = pending_text_pos {
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(
-                        (canvas_ox + tx * inv_sx).clamp(8.0, (win_w - 240.0).max(8.0))
-                    ))
-                    .top(px(
-                        (canvas_oy + ty * inv_sy).clamp(8.0, (win_h - 48.0).max(8.0))
-                    ))
+                    .left(px(phys_to_ui_x(tx).clamp(8.0, (win_w - 240.0).max(8.0))))
+                    .top(px(phys_to_ui_y(ty).clamp(8.0, (win_h - 48.0).max(8.0))))
                     .w(px(230.0))
                     .p(px(4.0))
                     .rounded(px(6.0))
@@ -1427,17 +2194,19 @@ impl Render for CaptureOverlayView {
             );
         }
 
-        // 4. Zero-GPU-churn pixel magnifier + color picker loupe (painted directly with canvas quads!)
-        if self.settings.show_magnifier && !self.annot_mode && !self.editor_only {
-            let loupe_x = if self.cursor_local.x + 150.0 > win_w {
-                self.cursor_local.x - 146.0
+        // 4. Zero-GPU-churn pixel magnifier + color picker loupe ONLY on the monitor holding the cursor
+        if show_magnifier && !annot_mode && !self.editor_only && active_display_idx == disp_idx {
+            let cur_x = phys_to_ui_x(cursor_phys.0 as f32).clamp(0.0, win_w);
+            let cur_y = phys_to_ui_y(cursor_phys.1 as f32).clamp(0.0, win_h);
+            let loupe_x = if cur_x + 150.0 > win_w {
+                cur_x - 146.0
             } else {
-                self.cursor_local.x + 18.0
+                cur_x + 18.0
             };
-            let loupe_y = if self.cursor_local.y + 180.0 > win_h {
-                self.cursor_local.y - 176.0
+            let loupe_y = if cur_y + 180.0 > win_h {
+                cur_y - 176.0
             } else {
-                self.cursor_local.y + 20.0
+                cur_y + 20.0
             };
             let mut loupe = div()
                 .absolute()
@@ -1451,7 +2220,7 @@ impl Render for CaptureOverlayView {
                 .border_color(rgba(0xFFFFFF2E))
                 .flex()
                 .flex_col();
-            if let Some(patch) = self.magnifier_patch.clone() {
+            if let Some(patch) = magnifier_patch {
                 loupe = loupe.child(
                     div().relative().w(px(120.0)).h(px(120.0)).child(
                         canvas(
@@ -1513,41 +2282,47 @@ impl Render for CaptureOverlayView {
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xF9FAFB))
-                            .child(self.magnifier_hex.clone()),
+                            .child(magnifier_hex),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(0x9CA3AF))
-                            .child(format!("RGB({})", self.magnifier_rgb)),
+                            .child(format!("RGB({magnifier_rgb})")),
                     )
                     .child(
                         div()
                             .text_size(px(9.5))
                             .text_color(rgb(0x6B7280))
-                            .child(t(self.locale, TextKey::CaptureMagnifierHint)),
+                            .child(t(locale, TextKey::CaptureMagnifierHint)),
                     ),
             );
             root = root.child(loupe);
         }
 
-        // 5. Floating PixPin-style two-tier annotation + action toolbar (hidden while actively dragging
-        //    so fast selection/drawing drags can never collide with toolbar chrome)
+        // 5. Floating PixPin-style two-tier annotation + action toolbar (hidden during drags,
+        //    rendered ONCE on the anchor monitor containing the selection's bottom-right edge)
         if !is_dragging
-            && let Some(sel) = sel_opt
-            && sel.size.width >= 24.0
-            && sel.size.height >= 24.0
+            && let Some(sel_phys) = sel_phys_opt
+            && sel_phys.width >= 24
+            && sel_phys.height >= 24
+            && tb_owner == Some(disp_idx)
         {
-            let sel_l = img_rect.left() + sel.left();
-            let sel_t = img_rect.top() + sel.top();
-            let sel_b = img_rect.top() + sel.bottom();
-            let tb_w = 640.0f32.min((win_w - 16.0).max(320.0));
+            let vis = sel_phys.intersection(disp_phys).unwrap_or(disp_phys);
+            let sel_l = phys_to_ui_x(vis.x as f32);
+            let sel_r = phys_to_ui_x(vis.right() as f32);
+            let sel_t = phys_to_ui_y(vis.y as f32);
+            let sel_b = phys_to_ui_y(vis.bottom() as f32);
+
+            let tb_w = 780.0f32.min((win_w - 16.0).max(360.0));
             let tb_x = if self.editor_only {
                 ((win_w - tb_w) * 0.5).max(8.0)
             } else {
-                sel_l.clamp(8.0, (win_w - tb_w - 8.0).max(8.0))
+                (sel_r - tb_w)
+                    .max(sel_l)
+                    .clamp(8.0, (win_w - tb_w - 8.0).max(8.0))
             };
-            let tb_h = if self.annot_mode { 76.0 } else { 38.0 };
+            let tb_h = if annot_mode { 76.0 } else { 38.0 };
             let tb_y = if self.editor_only {
                 (win_h - tb_h - 10.0).max(8.0)
             } else if sel_b + 8.0 + tb_h <= win_h {
@@ -1587,11 +2362,26 @@ impl Render for CaptureOverlayView {
                     TextKey::CaptureToolEllipse,
                 ),
                 (
+                    AnnotationTool::Spotlight,
+                    Icon::Lightbulb,
+                    TextKey::CaptureToolSpotlight,
+                ),
+                (
                     AnnotationTool::Arrow,
                     Icon::ArrowUpRight,
                     TextKey::CaptureToolArrow,
                 ),
                 (AnnotationTool::Line, Icon::Minus, TextKey::CaptureToolLine),
+                (
+                    AnnotationTool::Polyline,
+                    Icon::Polyline,
+                    TextKey::CaptureToolPolyline,
+                ),
+                (
+                    AnnotationTool::Magnifier,
+                    Icon::Search,
+                    TextKey::CaptureToolMagnifier,
+                ),
                 (
                     AnnotationTool::Brush,
                     Icon::Pencil,
@@ -1608,6 +2398,11 @@ impl Render for CaptureOverlayView {
                     TextKey::CaptureToolText,
                 ),
                 (
+                    AnnotationTool::Blur,
+                    Icon::Droplet,
+                    TextKey::CaptureToolBlur,
+                ),
+                (
                     AnnotationTool::Mosaic,
                     Icon::GridMosaic,
                     TextKey::CaptureToolMosaic,
@@ -1622,18 +2417,22 @@ impl Render for CaptureOverlayView {
                     Icon::Hash,
                     TextKey::CaptureToolCounter,
                 ),
+                (
+                    AnnotationTool::Eraser,
+                    Icon::Eraser,
+                    TextKey::CaptureToolEraser,
+                ),
             ];
 
             let mut top_row = div().flex().items_center().justify_between().gap(px(2.0));
             let mut tool_group = div().flex().items_center().gap(px(2.0));
             for &(tool, ic, label_key) in tools {
-                let active = self.annot_mode && self.active_tool == tool;
-                let loc = self.locale;
+                let active = annot_mode && active_tool == tool;
                 tool_group = tool_group.child(
                     div()
                         .id(("cap-tool", tool as u8 as usize))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(px(25.0))
+                        .h(px(25.0))
                         .rounded(px(6.0))
                         .bg(if active {
                             rgb(0x2563EB).into()
@@ -1652,13 +2451,13 @@ impl Render for CaptureOverlayView {
                         .justify_center()
                         .cursor_pointer()
                         .tooltip(move |_w, cx| {
-                            let lbl = t(loc, label_key);
+                            let lbl = t(locale, label_key);
                             cx.new(|_| CaptureTooltip(lbl)).into()
                         })
                         .on_click(cx.listener(move |v, _, _, cx| v.select_tool(tool, cx)))
                         .child(icon(
                             ic,
-                            14.0,
+                            13.5,
                             if active {
                                 rgb(0xFFFFFF).into()
                             } else {
@@ -1670,92 +2469,117 @@ impl Render for CaptureOverlayView {
             top_row = top_row.child(tool_group);
 
             let mut action_group = div().flex().items_center().gap(px(3.0));
-            let action_btn = |id: &'static str, ic: Icon, tint: u32| {
+            let action_btn = |id: &'static str, ic: Icon, tint: u32, tip: TextKey| {
                 div()
                     .id(id)
-                    .w(px(26.0))
-                    .h(px(26.0))
+                    .w(px(25.0))
+                    .h(px(25.0))
                     .rounded(px(6.0))
                     .hover(|s| s.bg(rgba(0xFFFFFF22)))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .child(icon(ic, 14.0, rgb(tint).into()))
+                    .tooltip(move |_w, cx| {
+                        let lbl = t(locale, tip);
+                        cx.new(|_| CaptureTooltip(lbl)).into()
+                    })
+                    .child(icon(ic, 13.5, rgb(tint).into()))
             };
 
             if !self.editor_only {
-                action_group =
-                    action_group
-                        .child(action_btn("cap-full", Icon::Maximize, 0xE5E7EB).on_click(
-                            cx.listener(|v, _, _, cx| {
-                                v.selection.select_full_display();
+                action_group = action_group
+                    .child(
+                        action_btn(
+                            "cap-full",
+                            Icon::Maximize,
+                            0xE5E7EB,
+                            TextKey::CaptureActionFullscreen,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let dp = v.display_physical_bounds;
+                            v.session.update(cx, |s, cx| {
+                                s.selection.toggle_display_or_all(dp);
                                 cx.notify();
-                            }),
-                        ))
-                        .child(
-                            action_btn("cap-scroll", Icon::ScrollVertical, 0xE5E7EB)
-                                .on_click(cx.listener(|v, _, _, cx| v.trigger_scroll_mode(cx))),
-                        );
+                            });
+                        })),
+                    )
+                    .child(
+                        action_btn(
+                            "cap-scroll",
+                            Icon::ScrollVertical,
+                            0xE5E7EB,
+                            TextKey::CaptureActionScroll,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.trigger_scroll_mode(cx))),
+                    );
             }
             action_group = action_group
                 .child(
                     action_btn(
                         "cap-ocr",
                         Icon::ScanText,
-                        if self.ocr_loading { 0x60A5FA } else { 0xE5E7EB },
+                        if ocr_loading { 0x60A5FA } else { 0xE5E7EB },
+                        TextKey::CaptureActionOcr,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(false, cx))),
                 )
                 .child(
-                    action_btn("cap-translate", Icon::Languages, 0xE5E7EB)
-                        .on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(true, cx))),
+                    action_btn(
+                        "cap-translate",
+                        Icon::Languages,
+                        0xE5E7EB,
+                        TextKey::CaptureActionTranslate,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(true, cx))),
                 )
                 .child(
-                    action_btn("cap-pin", Icon::Pin, 0xE5E7EB).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            if let Some(exported) = v.build_exported_image() {
-                                let anchor = v.selection.rect.map(|r| {
-                                    Rect::new(
-                                        v.display_logical_bounds.origin.x + r.left(),
-                                        v.display_logical_bounds.origin.y + r.top(),
-                                        r.size.width,
-                                        r.size.height,
-                                    )
-                                });
-                                let src = v.source_entry_ref.clone();
+                    action_btn("cap-pin", Icon::Pin, 0xE5E7EB, TextKey::CaptureActionPin).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            let exported = v.session.read(cx).build_exported_image();
+                            if let Some(exported) = exported {
+                                let anchor = Some(Rect::new(
+                                    v.display_logical_bounds.origin.x + sel_l,
+                                    v.display_logical_bounds.origin.y + sel_t,
+                                    (sel_r - sel_l).max(64.0),
+                                    (sel_b - sel_t).max(48.0),
+                                ));
+                                let src = src_entry_ref.clone();
                                 let coord = v.coordinator.clone();
                                 coord.update(cx, |c, cx| {
                                     c.pin_image(exported, anchor, src, cx);
                                     c.close_all_overlays(cx);
                                 });
                             }
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 .child(
-                    action_btn("cap-save", Icon::Save, 0xE5E7EB).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            if let Some(exported) = v.build_exported_image() {
+                    action_btn("cap-save", Icon::Save, 0xE5E7EB, TextKey::CaptureActionSave)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(exported) = v.session.read(cx).build_exported_image() {
                                 let coord = v.coordinator.clone();
                                 coord.update(cx, |c, cx| c.handle_save_image(exported, true, cx));
                             }
-                        },
-                    )),
+                        })),
                 )
                 .child(
-                    action_btn("cap-cancel", Icon::Close, 0xF87171).on_click(cx.listener(
-                        |v, _, _, cx| {
-                            let coord = v.coordinator.clone();
-                            coord.update(cx, |c, cx| c.close_all_overlays(cx));
-                        },
-                    )),
+                    action_btn(
+                        "cap-cancel",
+                        Icon::Close,
+                        0xF87171,
+                        TextKey::CaptureActionCancel,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let coord = v.coordinator.clone();
+                        coord.update(cx, |c, cx| c.close_all_overlays(cx));
+                    })),
                 )
                 .child(
                     div()
                         .id("cap-copy")
-                        .px(px(10.0))
-                        .h(px(26.0))
+                        .px(px(9.0))
+                        .h(px(25.0))
                         .rounded(px(6.0))
                         .bg(rgb(0x2563EB))
                         .hover(|s| s.bg(rgb(0x1D4ED8)))
@@ -1764,7 +2588,7 @@ impl Render for CaptureOverlayView {
                         .gap(px(4.0))
                         .cursor_pointer()
                         .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(exported) = v.build_exported_image() {
+                            if let Some(exported) = v.session.read(cx).build_exported_image() {
                                 let coord = v.coordinator.clone();
                                 coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
                             }
@@ -1775,13 +2599,13 @@ impl Render for CaptureOverlayView {
                                 .text_size(px(11.5))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgb(0xFFFFFF))
-                                .child(t(self.locale, TextKey::CaptureActionCopy)),
+                                .child(t(locale, TextKey::CaptureActionCopy)),
                         ),
                 );
             top_row = top_row.child(action_group);
             toolbar = toolbar.child(top_row);
 
-            if self.annot_mode {
+            if annot_mode {
                 let mut style_row = div()
                     .flex()
                     .items_center()
@@ -1792,7 +2616,7 @@ impl Render for CaptureOverlayView {
 
                 let mut swatches = div().flex().items_center().gap(px(5.0));
                 for &col in &DEFAULT_PALETTE {
-                    let is_sel = col == self.active_color;
+                    let is_sel = col == active_color;
                     swatches = swatches.child(
                         div()
                             .id(("cap-color", col.to_u32_rgb() as usize))
@@ -1808,16 +2632,18 @@ impl Render for CaptureOverlayView {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.active_color = col;
+                                v.session.update(cx, |s, cx| {
+                                    s.active_color = col;
+                                    cx.notify();
+                                });
                                 v.coordinator.update(cx, |c, _| c.last_color = col);
-                                cx.notify();
                             })),
                     );
                 }
 
                 let mut strokes = div().flex().items_center().gap(px(6.0));
                 for &w in &STROKE_WIDTH_PRESETS {
-                    let is_sel = (self.active_stroke - w).abs() < 0.1;
+                    let is_sel = (active_stroke - w).abs() < 0.1;
                     let dot = (w * 1.9).clamp(6.0, 14.0);
                     strokes = strokes.child(
                         div()
@@ -1835,9 +2661,11 @@ impl Render for CaptureOverlayView {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.active_stroke = w;
+                                v.session.update(cx, |s, cx| {
+                                    s.active_stroke = w;
+                                    cx.notify();
+                                });
                                 v.coordinator.update(cx, |c, _| c.last_stroke_width = w);
-                                cx.notify();
                             }))
                             .child(
                                 div()
@@ -1849,51 +2677,137 @@ impl Render for CaptureOverlayView {
                     );
                 }
 
-                let mut edit_ops = div().flex().items_center().gap(px(4.0));
-                edit_ops = edit_ops
+                // Contextual style toggle pills (Filled/Outline, Mosaic Box/Brush, Spotlight Rect/Ellipse)
+                let mut mode_toggle = div().flex().items_center().gap(px(4.0));
+                if matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse) {
+                    mode_toggle = mode_toggle.child(
+                        div()
+                            .id("cap-toggle-fill")
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .bg(if shape_filled {
+                                rgb(0x2563EB)
+                            } else {
+                                rgba(0xFFFFFF1C)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xF9FAFB))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.session.update(cx, |s, cx| {
+                                    s.shape_filled = !s.shape_filled;
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if shape_filled {
+                                t(locale, TextKey::CaptureStyleFilled)
+                            } else {
+                                t(locale, TextKey::CaptureStyleHollow)
+                            }),
+                    );
+                } else if active_tool == AnnotationTool::Mosaic {
+                    mode_toggle = mode_toggle.child(
+                        div()
+                            .id("cap-toggle-mosaic-mode")
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .bg(if mosaic_brush_mode {
+                                rgb(0x2563EB)
+                            } else {
+                                rgba(0xFFFFFF1C)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xF9FAFB))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.session.update(cx, |s, cx| {
+                                    s.mosaic_brush_mode = !s.mosaic_brush_mode;
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if mosaic_brush_mode {
+                                t(locale, TextKey::CaptureMosaicBrush)
+                            } else {
+                                t(locale, TextKey::CaptureMosaicRect)
+                            }),
+                    );
+                } else if active_tool == AnnotationTool::Spotlight {
+                    mode_toggle = mode_toggle.child(
+                        div()
+                            .id("cap-toggle-spot-shape")
+                            .px(px(7.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0xFFFFFF1C))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xF9FAFB))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.session.update(cx, |s, cx| {
+                                    s.spotlight_ellipse = !s.spotlight_ellipse;
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if spotlight_ellipse {
+                                t(locale, TextKey::CaptureToolEllipse)
+                            } else {
+                                t(locale, TextKey::CaptureToolRect)
+                            }),
+                    );
+                }
+
+                let edit_ops = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .child(
                         action_btn(
                             "cap-undo",
                             Icon::Undo,
-                            if self.annotations.can_undo() {
-                                0xE5E7EB
-                            } else {
-                                0x6B7280
-                            },
+                            if can_undo { 0xE5E7EB } else { 0x6B7280 },
+                            TextKey::CaptureActionUndo,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.annotations.undo();
-                            cx.notify();
+                            v.session.update(cx, |s, cx| {
+                                s.annotations.undo();
+                                cx.notify();
+                            });
                         })),
                     )
                     .child(
                         action_btn(
                             "cap-redo",
                             Icon::Redo,
-                            if self.annotations.can_redo() {
-                                0xE5E7EB
-                            } else {
-                                0x6B7280
-                            },
+                            if can_redo { 0xE5E7EB } else { 0x6B7280 },
+                            TextKey::CaptureActionRedo,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.annotations.redo();
-                            cx.notify();
+                            v.session.update(cx, |s, cx| {
+                                s.annotations.redo();
+                                cx.notify();
+                            });
                         })),
                     )
                     .child(
                         action_btn(
                             "cap-del",
                             Icon::Trash,
-                            if self.annotations.selected_id.is_some() {
-                                0xF87171
-                            } else {
-                                0x6B7280
-                            },
+                            if has_selected_ann { 0xF87171 } else { 0x6B7280 },
+                            TextKey::CaptureActionDelete,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
-                            v.annotations.delete_selected();
-                            cx.notify();
+                            v.session.update(cx, |s, cx| {
+                                s.annotations.delete_selected();
+                                cx.notify();
+                            });
                         })),
                     );
 
@@ -1902,9 +2816,10 @@ impl Render for CaptureOverlayView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
+                            .gap(px(10.0))
                             .child(swatches)
-                            .child(strokes),
+                            .child(strokes)
+                            .child(mode_toggle),
                     )
                     .child(edit_ops);
                 toolbar = toolbar.child(style_row);
@@ -1914,7 +2829,7 @@ impl Render for CaptureOverlayView {
         }
 
         // 7. Inline OCR & Translation result panel when invoked during screenshot
-        if let Some(ocr) = &self.ocr_result {
+        if let Some(ocr) = ocr_result_clone {
             let full_text = ocr.full_text.clone();
             let text_for_copy = full_text.clone();
             let text_for_trans = full_text.clone();
@@ -1953,7 +2868,7 @@ impl Render for CaptureOverlayView {
                                 .text_size(px(12.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.text_primary)
-                                .child(t(self.locale, TextKey::CaptureActionOcr)),
+                                .child(t(locale, TextKey::CaptureActionOcr)),
                         )
                         .child(
                             div()
@@ -1975,7 +2890,7 @@ impl Render for CaptureOverlayView {
                                                 c.copy_raw_text(txt, TextKey::ToastOcrCopied, cx);
                                             });
                                         }))
-                                        .child(t(self.locale, TextKey::CaptureActionCopy)),
+                                        .child(t(locale, TextKey::CaptureActionCopy)),
                                 )
                                 .child(
                                     div()
@@ -1990,7 +2905,7 @@ impl Render for CaptureOverlayView {
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             v.start_inline_translation(text_for_trans.clone(), cx);
                                         }))
-                                        .child(t(self.locale, TextKey::CaptureActionTranslate)),
+                                        .child(t(locale, TextKey::CaptureActionTranslate)),
                                 )
                                 .child(
                                     div()
@@ -2002,9 +2917,11 @@ impl Render for CaptureOverlayView {
                                         .justify_center()
                                         .cursor_pointer()
                                         .on_click(cx.listener(|v, _, _, cx| {
-                                            v.ocr_result = None;
-                                            v.translation_state = InlineTranslationState::Idle;
-                                            cx.notify();
+                                            v.session.update(cx, |s, cx| {
+                                                s.ocr_result = None;
+                                                s.translation_state = InlineTranslationState::Idle;
+                                                cx.notify();
+                                            });
                                         }))
                                         .child(icon(Icon::Close, 12.0, theme.text_secondary)),
                                 ),
@@ -2021,8 +2938,8 @@ impl Render for CaptureOverlayView {
                 );
 
             if let Some(card) = render_inline_translation_card(
-                &self.translation_state,
-                self.locale,
+                &translation_state,
+                locale,
                 dark_surface,
                 "ov-tr",
                 InlineTranslationActions {

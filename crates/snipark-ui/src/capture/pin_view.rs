@@ -33,6 +33,9 @@ enum PinDrag {
         start_px: (f32, f32),
         points: Vec<(f32, f32)>,
     },
+    Erasing {
+        checkpoint_needed: bool,
+    },
 }
 
 /// PixPin-style borderless always-on-top pin window supporting Image, Text, and Color swatch pins,
@@ -304,6 +307,20 @@ impl PinWindowView {
                     });
                     cx.notify();
                 }
+                AnnotationTool::Eraser => {
+                    let hit_radius = (self.active_stroke * 2.5 * sx.max(1.0)).max(12.0);
+                    let mut checkpoint_needed = true;
+                    let erased = self.item.annotations.erase_at(
+                        px_x,
+                        px_y,
+                        hit_radius,
+                        &mut checkpoint_needed,
+                    );
+                    self.drag = PinDrag::Erasing { checkpoint_needed };
+                    if erased {
+                        cx.notify();
+                    }
+                }
                 _ => {
                     self.drag = PinDrag::Drawing {
                         start_px: (px_x, px_y),
@@ -336,9 +353,20 @@ impl PinWindowView {
         cx: &mut Context<Self>,
     ) {
         let (sx, sy) = self.scale_xy();
+        let cx_px = ev.position.x.as_f32() * sx;
+        let cy_px = ev.position.y.as_f32() * sy;
+        if let PinDrag::Erasing { checkpoint_needed } = &mut self.drag {
+            let hit_radius = (self.active_stroke * 2.5 * sx.max(1.0)).max(12.0);
+            if self
+                .item
+                .annotations
+                .erase_at(cx_px, cy_px, hit_radius, checkpoint_needed)
+            {
+                cx.notify();
+            }
+            return;
+        }
         let draft_update = if let PinDrag::Drawing { start_px, points } = &mut self.drag {
-            let cx_px = ev.position.x.as_f32() * sx;
-            let cy_px = ev.position.y.as_f32() * sy;
             let s = *start_px;
             points.push((cx_px, cy_px));
             Some((s, (cx_px, cy_px), points.clone()))
@@ -357,13 +385,19 @@ impl PinWindowView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let PinDrag::Drawing { .. } = std::mem::replace(&mut self.drag, PinDrag::None)
-            && let Some(item) = self.draft_item.take()
-        {
-            self.item
-                .annotations
-                .add_item(item.color, item.stroke_width, item.kind);
-            cx.notify();
+        match std::mem::replace(&mut self.drag, PinDrag::None) {
+            PinDrag::Drawing { .. } => {
+                if let Some(item) = self.draft_item.take() {
+                    self.item
+                        .annotations
+                        .add_item(item.color, item.stroke_width, item.kind);
+                    cx.notify();
+                }
+            }
+            PinDrag::Erasing { .. } => {
+                cx.notify();
+            }
+            PinDrag::None => {}
         }
     }
 
@@ -401,6 +435,15 @@ impl PinWindowView {
             },
             AnnotationTool::Highlighter => AnnotationKind::Highlighter {
                 points: pts.to_vec(),
+            },
+            AnnotationTool::Blur => AnnotationKind::Blur {
+                x0: start.0,
+                y0: start.1,
+                x1: cur.0,
+                y1: cur.1,
+                radius: (self.active_stroke * 3.0 * sx.max(1.0))
+                    .round()
+                    .clamp(4.0, 24.0) as u32,
             },
             AnnotationTool::Mosaic => AnnotationKind::Mosaic {
                 x0: start.0,
@@ -646,6 +689,8 @@ impl Render for PinWindowView {
                                     origin_y: 0.0,
                                     scale_x: inv_sx,
                                     scale_y: inv_sy,
+                                    source_origin_x: 0.0,
+                                    source_origin_y: 0.0,
                                 },
                                 pin_pixels.as_deref(),
                             );
@@ -850,9 +895,11 @@ impl Render for PinWindowView {
                 (AnnotationTool::Arrow, Icon::ArrowUpRight),
                 (AnnotationTool::Brush, Icon::Pencil),
                 (AnnotationTool::Text, Icon::TypeTool),
+                (AnnotationTool::Blur, Icon::Droplet),
                 (AnnotationTool::Mosaic, Icon::GridMosaic),
                 (AnnotationTool::SolidRedact, Icon::SquareSolid),
                 (AnnotationTool::Counter, Icon::Hash),
+                (AnnotationTool::Eraser, Icon::Eraser),
             ] {
                 let active = self.active_tool == tool;
                 bar = bar.child(

@@ -4,7 +4,7 @@ use raw_window_handle::RawWindowHandle;
 use snipark_capture::{
     CaptureError, DisplaySnapshot, OcrEnginePort, OcrError, OcrResult, PermissionState,
     PinClipboardContent, PixelBuffer, PixelRect, SaveFileDialogPort, ScreenCapturePort,
-    WindowSnapRect,
+    ScrollDirection, WindowSnapRect,
 };
 use snipark_domain::{CaptureSaveFormat, Point};
 
@@ -41,6 +41,8 @@ impl ScreenCapturePort for PlatformScreenCapture {
         _phys_pt: (i32, i32),
         _logical_pt: Point,
         _delta_lines: i32,
+        _direction: ScrollDirection,
+        _allow_send_input_fallback: bool,
     ) -> Result<(), CaptureError> {
         Err(CaptureError::Unsupported(
             "auto-scroll wheel simulation targets Windows and macOS".into(),

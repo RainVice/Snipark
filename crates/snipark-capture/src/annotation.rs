@@ -4,14 +4,19 @@ pub enum AnnotationTool {
     Select,
     Rect,
     Ellipse,
+    Spotlight,
     Arrow,
     Line,
+    Polyline,
+    Magnifier,
     Brush,
     Highlighter,
     Text,
+    Blur,
     Mosaic,
     SolidRedact,
     Counter,
+    Eraser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +75,14 @@ pub enum AnnotationKind {
         y1: f32,
         filled: bool,
     },
+    /// PixPin-style spotlight callout: dims everything outside spotlight regions.
+    Spotlight {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        ellipse: bool,
+    },
     Arrow {
         x0: f32,
         y0: f32,
@@ -81,6 +94,18 @@ pub enum AnnotationKind {
         y0: f32,
         x1: f32,
         y1: f32,
+    },
+    /// Multi-segment broken line / polyline (`📈` in PixPin).
+    Polyline {
+        points: Vec<(f32, f32)>,
+    },
+    /// Zoomed circular loupe magnifying underlying screenshot pixels (`🔍` in PixPin).
+    Magnifier {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        zoom: f32,
     },
     Brush {
         points: Vec<(f32, f32)>,
@@ -94,11 +119,25 @@ pub enum AnnotationKind {
         text: String,
         font_size: f32,
     },
+    /// Smooth separable Gaussian blur (`💧` in PixPin).
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: u32,
+    },
     Mosaic {
         x0: f32,
         y0: f32,
         x1: f32,
         y1: f32,
+        block_size: u32,
+    },
+    /// Freehand brush-painted pixelated mosaic covering arbitrary paths.
+    MosaicStroke {
+        points: Vec<(f32, f32)>,
+        brush_width: f32,
         block_size: u32,
     },
     /// Irreversible opaque solid-color redaction for sensitive information (`G03`).
@@ -131,8 +170,11 @@ impl AnnotationItem {
         match &self.kind {
             AnnotationKind::Rect { x0, y0, x1, y1, .. }
             | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Spotlight { x0, y0, x1, y1, .. }
             | AnnotationKind::Arrow { x0, y0, x1, y1 }
             | AnnotationKind::Line { x0, y0, x1, y1 }
+            | AnnotationKind::Magnifier { x0, y0, x1, y1, .. }
+            | AnnotationKind::Blur { x0, y0, x1, y1, .. }
             | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
             | AnnotationKind::SolidRedact { x0, y0, x1, y1 } => (
                 x0.min(*x1) - pad,
@@ -140,7 +182,9 @@ impl AnnotationItem {
                 x0.max(*x1) + pad,
                 y0.max(*y1) + pad,
             ),
-            AnnotationKind::Brush { points } | AnnotationKind::Highlighter { points } => {
+            AnnotationKind::Polyline { points }
+            | AnnotationKind::Brush { points }
+            | AnnotationKind::Highlighter { points } => {
                 let Some(&(fx, fy)) = points.first() else {
                     return (0.0, 0.0, 0.0, 0.0);
                 };
@@ -152,6 +196,24 @@ impl AnnotationItem {
                     max_y = max_y.max(py);
                 }
                 let p = pad * 2.0;
+                (min_x - p, min_y - p, max_x + p, max_y + p)
+            }
+            AnnotationKind::MosaicStroke {
+                points,
+                brush_width,
+                ..
+            } => {
+                let Some(&(fx, fy)) = points.first() else {
+                    return (0.0, 0.0, 0.0, 0.0);
+                };
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (fx, fy, fx, fy);
+                for &(px, py) in points.iter().skip(1) {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+                let p = (*brush_width * 0.5).max(pad);
                 (min_x - p, min_y - p, max_x + p, max_y + p)
             }
             AnnotationKind::Text {
@@ -175,8 +237,11 @@ impl AnnotationItem {
         match &mut self.kind {
             AnnotationKind::Rect { x0, y0, x1, y1, .. }
             | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Spotlight { x0, y0, x1, y1, .. }
             | AnnotationKind::Arrow { x0, y0, x1, y1 }
             | AnnotationKind::Line { x0, y0, x1, y1 }
+            | AnnotationKind::Magnifier { x0, y0, x1, y1, .. }
+            | AnnotationKind::Blur { x0, y0, x1, y1, .. }
             | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
             | AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
                 *x0 += dx;
@@ -184,7 +249,10 @@ impl AnnotationItem {
                 *x1 += dx;
                 *y1 += dy;
             }
-            AnnotationKind::Brush { points } | AnnotationKind::Highlighter { points } => {
+            AnnotationKind::Polyline { points }
+            | AnnotationKind::Brush { points }
+            | AnnotationKind::Highlighter { points }
+            | AnnotationKind::MosaicStroke { points, .. } => {
                 for p in points {
                     p.0 += dx;
                     p.1 += dy;
@@ -246,6 +314,40 @@ impl AnnotationItem {
             }
             AnnotationKind::Line { x0, y0, x1, y1 } | AnnotationKind::Arrow { x0, y0, x1, y1 } => {
                 point_to_segment_dist(px, py, *x0, *y0, *x1, *y1) <= hit_tol
+            }
+            AnnotationKind::Polyline { points }
+            | AnnotationKind::Brush { points }
+            | AnnotationKind::Highlighter { points } => {
+                let tol = if matches!(self.kind, AnnotationKind::Highlighter { .. }) {
+                    (self.stroke_width * 1.8 + tolerance).max(10.0)
+                } else {
+                    hit_tol
+                };
+                if points.len() == 1 {
+                    let dx = px - points[0].0;
+                    let dy = py - points[0].1;
+                    (dx * dx + dy * dy).sqrt() <= tol
+                } else {
+                    points.windows(2).any(|w| {
+                        point_to_segment_dist(px, py, w[0].0, w[0].1, w[1].0, w[1].1) <= tol
+                    })
+                }
+            }
+            AnnotationKind::MosaicStroke {
+                points,
+                brush_width,
+                ..
+            } => {
+                let tol = (*brush_width * 0.5 + tolerance).max(6.0);
+                if points.len() == 1 {
+                    let dx = px - points[0].0;
+                    let dy = py - points[0].1;
+                    (dx * dx + dy * dy).sqrt() <= tol
+                } else {
+                    points.windows(2).any(|w| {
+                        point_to_segment_dist(px, py, w[0].0, w[0].1, w[1].0, w[1].1) <= tol
+                    })
+                }
             }
             AnnotationKind::Counter { x, y, radius, .. } => {
                 let dx = px - *x;
@@ -384,6 +486,34 @@ impl AnnotationDocument {
         hit
     }
 
+    /// Erases the topmost annotation intersecting `(px, py)` (PixPin Eraser tool).
+    /// Records at most one undo checkpoint per continuous eraser drag stroke (`checkpoint_needed`).
+    pub fn erase_at(
+        &mut self,
+        px: f32,
+        py: f32,
+        tolerance: f32,
+        checkpoint_needed: &mut bool,
+    ) -> bool {
+        let Some(pos) = self
+            .items
+            .iter()
+            .rposition(|item| item.hit_test(px, py, tolerance))
+        else {
+            return false;
+        };
+        if *checkpoint_needed {
+            self.checkpoint();
+            *checkpoint_needed = false;
+        }
+        let removed = self.items.remove(pos);
+        if self.selected_id == Some(removed.id) {
+            self.selected_id = None;
+        }
+        self.recompute_next_counter();
+        true
+    }
+
     pub fn move_selected(&mut self, dx: f32, dy: f32) -> bool {
         let Some(id) = self.selected_id else {
             return false;
@@ -478,5 +608,40 @@ mod tests {
         assert!(doc.delete_selected());
         assert_eq!(doc.items.len(), 1);
         assert_eq!(doc.next_counter_value(), 1);
+    }
+
+    #[test]
+    fn eraser_and_polyline_hit_testing_with_single_undo_stroke() {
+        let mut doc = AnnotationDocument::new();
+        doc.add_item(
+            DEFAULT_PALETTE[0],
+            4.0,
+            AnnotationKind::Polyline {
+                points: vec![(10.0, 10.0), (80.0, 10.0), (80.0, 90.0)],
+            },
+        );
+        doc.add_item(
+            DEFAULT_PALETTE[4],
+            4.0,
+            AnnotationKind::Blur {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 160.0,
+                y1: 140.0,
+                radius: 8,
+            },
+        );
+        assert_eq!(doc.items.len(), 2);
+
+        // One continuous drag erases both items under a single undo checkpoint
+        let mut need_cp = true;
+        assert!(doc.erase_at(80.0, 50.0, 6.0, &mut need_cp));
+        assert!(!need_cp);
+        assert!(doc.erase_at(130.0, 120.0, 6.0, &mut need_cp));
+        assert!(doc.items.is_empty());
+
+        // Single undo restores both erased items cleanly!
+        assert!(doc.undo());
+        assert_eq!(doc.items.len(), 2);
     }
 }

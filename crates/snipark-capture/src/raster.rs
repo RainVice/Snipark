@@ -26,8 +26,39 @@ pub fn flatten_annotations(
     text_rasterizer: Option<&dyn TextRasterizer>,
 ) -> PixelBuffer {
     let mut out = base.clone();
+
+    // 1. Apply Spotlight focus dimming first across the union of all spotlight cutouts so
+    //    subsequent callouts, arrows, and text remain crisp and legible above the dimmed area.
+    let spotlights: Vec<(f32, f32, f32, f32, bool, RgbaColor, f32)> = doc
+        .items
+        .iter()
+        .filter_map(|item| match item.kind {
+            AnnotationKind::Spotlight {
+                x0,
+                y0,
+                x1,
+                y1,
+                ellipse,
+            } => Some((x0, y0, x1, y1, ellipse, item.color, item.stroke_width)),
+            _ => None,
+        })
+        .collect();
+    if !spotlights.is_empty() {
+        apply_spotlights(&mut out, &spotlights);
+    }
+
     for item in &doc.items {
         match &item.kind {
+            AnnotationKind::Spotlight { .. } => {}
+            AnnotationKind::Blur {
+                x0,
+                y0,
+                x1,
+                y1,
+                radius,
+            } => {
+                apply_gaussian_blur(&mut out, *x0, *y0, *x1, *y1, (*radius).clamp(2, 48));
+            }
             AnnotationKind::Mosaic {
                 x0,
                 y0,
@@ -37,9 +68,34 @@ pub fn flatten_annotations(
             } => {
                 apply_mosaic(&mut out, *x0, *y0, *x1, *y1, (*block_size).max(4));
             }
+            AnnotationKind::MosaicStroke {
+                points,
+                brush_width,
+                block_size,
+            } => {
+                apply_mosaic_stroke(&mut out, points, *brush_width, (*block_size).max(4));
+            }
             AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
                 let opaque = RgbaColor::rgb(item.color.r, item.color.g, item.color.b);
                 fill_rect(&mut out, *x0, *y0, *x1, *y1, opaque);
+            }
+            AnnotationKind::Magnifier {
+                x0,
+                y0,
+                x1,
+                y1,
+                zoom,
+            } => {
+                apply_magnifier(
+                    &mut out,
+                    *x0,
+                    *y0,
+                    *x1,
+                    *y1,
+                    *zoom,
+                    item.color,
+                    item.stroke_width,
+                );
             }
             AnnotationKind::Rect {
                 x0,
@@ -78,7 +134,7 @@ pub fn flatten_annotations(
             AnnotationKind::Arrow { x0, y0, x1, y1 } => {
                 draw_arrow(&mut out, *x0, *y0, *x1, *y1, item.stroke_width, item.color);
             }
-            AnnotationKind::Brush { points } => {
+            AnnotationKind::Polyline { points } | AnnotationKind::Brush { points } => {
                 draw_polyline(&mut out, points, item.stroke_width, item.color);
             }
             AnnotationKind::Highlighter { points } => {
@@ -132,6 +188,32 @@ pub fn extract_magnifier_patch(
         }
     }
     let center = src.sample_rgba(cx, cy);
+    (
+        patch,
+        RgbaColor::rgba(center[0], center[1], center[2], center[3]),
+    )
+}
+
+/// Extracts a `(2*radius + 1) x (2*radius + 1)` pixel patch across all connected monitors in
+/// OS virtual physical coordinates so the cursor loupe stays seamless right across display edges.
+pub fn extract_virtual_magnifier_patch(
+    displays: &[(crate::model::PixelRect, Arc<PixelBuffer>)],
+    cx: i32,
+    cy: i32,
+    radius: i32,
+) -> (PixelBuffer, RgbaColor) {
+    let r = radius.clamp(2, 24);
+    let side = (r * 2 + 1) as u32;
+    let mut patch = PixelBuffer::solid(side, side, 16, 18, 24, 255);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if let Some(px) = crate::model::sample_virtual_rgba(displays, cx + dx, cy + dy) {
+                let di = (((dy + r) as u32) * side + ((dx + r) as u32)) as usize * 4;
+                patch.rgba[di..di + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    let center = crate::model::sample_virtual_rgba(displays, cx, cy).unwrap_or([16, 18, 24, 255]);
     (
         patch,
         RgbaColor::rgba(center[0], center[1], center[2], center[3]),
@@ -503,6 +585,445 @@ fn apply_mosaic(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, block
             }
         }
     }
+}
+
+/// Computes unique pixel-averaged mosaic tiles intersected by a freehand brush stroke (`points`)
+/// of width `brush_width`. Shared 1:1 between live GPUI preview and flattened PNG export.
+pub fn compute_mosaic_stroke_blocks(
+    src: &PixelBuffer,
+    points: &[(f32, f32)],
+    brush_width: f32,
+    block_size: u32,
+    max_blocks: Option<usize>,
+) -> Vec<MosaicBlock> {
+    if src.width == 0 || src.height == 0 || points.is_empty() {
+        return Vec::new();
+    }
+    let step = block_size.max(4);
+    let half_brush = (brush_width * 0.5).max(step as f32 * 0.65);
+    let cols = src.width.div_ceil(step);
+    let rows = src.height.div_ceil(step);
+
+    let mut touched = std::collections::BTreeSet::<(u32, u32)>::new();
+    let mut stamp_point = |px: f32, py: f32| {
+        let cx0 = ((px - half_brush).floor().max(0.0) as u32 / step).min(cols.saturating_sub(1));
+        let cx1 = ((px + half_brush).ceil().max(0.0) as u32 / step).min(cols.saturating_sub(1));
+        let cy0 = ((py - half_brush).floor().max(0.0) as u32 / step).min(rows.saturating_sub(1));
+        let cy1 = ((py + half_brush).ceil().max(0.0) as u32 / step).min(rows.saturating_sub(1));
+        for gy in cy0..=cy1 {
+            for gx in cx0..=cx1 {
+                let bx = (gx * step) as f32 + (step as f32) * 0.5;
+                let by = (gy * step) as f32 + (step as f32) * 0.5;
+                let dx = bx - px;
+                let dy = by - py;
+                if dx * dx + dy * dy <= (half_brush + step as f32 * 0.45).powi(2) {
+                    touched.insert((gx, gy));
+                }
+            }
+        }
+    };
+
+    if points.len() == 1 {
+        stamp_point(points[0].0, points[0].1);
+    } else {
+        let sample_spacing = (step as f32 * 0.5).max(3.0);
+        for seg in points.windows(2) {
+            let (x0, y0) = seg[0];
+            let (x1, y1) = seg[1];
+            let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let steps = (dist / sample_spacing).ceil().max(1.0) as usize;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                stamp_point(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            }
+        }
+    }
+
+    let limit = max_blocks.unwrap_or(usize::MAX);
+    let mut blocks = Vec::with_capacity(touched.len().min(limit));
+    for (gx, gy) in touched.into_iter().take(limit) {
+        let x = gx * step;
+        let y = gy * step;
+        if x >= src.width || y >= src.height {
+            continue;
+        }
+        let bw = (src.width - x).min(step);
+        let bh = (src.height - y).min(step);
+        let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+        for py in y..y + bh {
+            for px in x..x + bw {
+                let i = (py as usize * src.width as usize + px as usize) * 4;
+                sr += src.rgba[i] as u64;
+                sg += src.rgba[i + 1] as u64;
+                sb += src.rgba[i + 2] as u64;
+                cnt += 1;
+            }
+        }
+        if let (Some(ar), Some(ag), Some(ab)) = (
+            sr.checked_div(cnt),
+            sg.checked_div(cnt),
+            sb.checked_div(cnt),
+        ) {
+            blocks.push(MosaicBlock {
+                x,
+                y,
+                width: bw,
+                height: bh,
+                color: RgbaColor::rgb(ar as u8, ag as u8, ab as u8),
+            });
+        }
+    }
+    blocks
+}
+
+fn apply_mosaic_stroke(buf: &mut PixelBuffer, points: &[(f32, f32)], brush_width: f32, block: u32) {
+    let blocks = compute_mosaic_stroke_blocks(buf, points, brush_width, block, None);
+    for b in blocks {
+        for py in b.y..b.y + b.height {
+            for px in b.x..b.x + b.width {
+                let i = (py as usize * buf.width as usize + px as usize) * 4;
+                buf.rgba[i] = b.color.r;
+                buf.rgba[i + 1] = b.color.g;
+                buf.rgba[i + 2] = b.color.b;
+                buf.rgba[i + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Fast O(W*H) 3-pass separable box blur approximating a true Gaussian kernel on `[x0..x1, y0..y1]`.
+pub fn apply_gaussian_blur(buf: &mut PixelBuffer, x0: f32, y0: f32, x1: f32, y1: f32, radius: u32) {
+    if buf.width == 0 || buf.height == 0 {
+        return;
+    }
+    let lx = x0.min(x1).floor().clamp(0.0, buf.width as f32) as usize;
+    let rx = x0.max(x1).ceil().clamp(0.0, buf.width as f32) as usize;
+    let ty = y0.min(y1).floor().clamp(0.0, buf.height as f32) as usize;
+    let by = y0.max(y1).ceil().clamp(0.0, buf.height as f32) as usize;
+    let rw = rx.saturating_sub(lx);
+    let rh = by.saturating_sub(ty);
+    if rw < 2 || rh < 2 {
+        return;
+    }
+
+    let r = (radius as usize).clamp(1, 36);
+    let stride = buf.width as usize;
+    let mut work = vec![0u8; rw * rh * 4];
+    let mut scratch = vec![0u8; rw * rh * 4];
+    for row in 0..rh {
+        let si = ((ty + row) * stride + lx) * 4;
+        let di = row * rw * 4;
+        work[di..di + rw * 4].copy_from_slice(&buf.rgba[si..si + rw * 4]);
+    }
+
+    // 3 separable passes approximate a Gaussian bell curve closely with O(1) cost per pixel.
+    for _ in 0..3 {
+        // Horizontal sliding-window sum
+        let hr = r.min(rw - 1);
+        let win = (2 * hr + 1) as u32;
+        for y in 0..rh {
+            let row = y * rw;
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            for dx in -(hr as isize)..=(hr as isize) {
+                let sx = dx.clamp(0, (rw - 1) as isize) as usize;
+                let i = (row + sx) * 4;
+                sr += work[i] as u32;
+                sg += work[i + 1] as u32;
+                sb += work[i + 2] as u32;
+            }
+            for x in 0..rw {
+                let di = (row + x) * 4;
+                scratch[di] = (sr / win) as u8;
+                scratch[di + 1] = (sg / win) as u8;
+                scratch[di + 2] = (sb / win) as u8;
+                scratch[di + 3] = work[di + 3];
+
+                let sub_x = x.saturating_sub(hr);
+                let add_x = (x + hr + 1).min(rw - 1);
+                let si_sub = (row + sub_x) * 4;
+                let si_add = (row + add_x) * 4;
+                sr = sr + work[si_add] as u32 - work[si_sub] as u32;
+                sg = sg + work[si_add + 1] as u32 - work[si_sub + 1] as u32;
+                sb = sb + work[si_add + 2] as u32 - work[si_sub + 2] as u32;
+            }
+        }
+
+        // Vertical sliding-window sum
+        let vr = r.min(rh - 1);
+        let vwin = (2 * vr + 1) as u32;
+        for x in 0..rw {
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            for dy in -(vr as isize)..=(vr as isize) {
+                let sy = dy.clamp(0, (rh - 1) as isize) as usize;
+                let i = (sy * rw + x) * 4;
+                sr += scratch[i] as u32;
+                sg += scratch[i + 1] as u32;
+                sb += scratch[i + 2] as u32;
+            }
+            for y in 0..rh {
+                let di = (y * rw + x) * 4;
+                work[di] = (sr / vwin) as u8;
+                work[di + 1] = (sg / vwin) as u8;
+                work[di + 2] = (sb / vwin) as u8;
+                work[di + 3] = scratch[di + 3];
+
+                let sub_y = y.saturating_sub(vr);
+                let add_y = (y + vr + 1).min(rh - 1);
+                let si_sub = (sub_y * rw + x) * 4;
+                let si_add = (add_y * rw + x) * 4;
+                sr = sr + scratch[si_add] as u32 - scratch[si_sub] as u32;
+                sg = sg + scratch[si_add + 1] as u32 - scratch[si_sub + 1] as u32;
+                sb = sb + scratch[si_add + 2] as u32 - scratch[si_sub + 2] as u32;
+            }
+        }
+    }
+
+    for row in 0..rh {
+        let di = ((ty + row) * stride + lx) * 4;
+        let si = row * rw * 4;
+        buf.rgba[di..di + rw * 4].copy_from_slice(&work[si..si + rw * 4]);
+    }
+}
+
+/// Computes smooth blurred fine-grid cells for zero-GPU-churn live GPUI preview of `Blur` annotations.
+pub fn compute_blur_preview_blocks(
+    src: &PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: u32,
+    max_blocks: usize,
+) -> Vec<MosaicBlock> {
+    if src.width == 0 || src.height == 0 || max_blocks == 0 {
+        return Vec::new();
+    }
+    let lx = x0.min(x1).floor().clamp(0.0, src.width as f32) as u32;
+    let rx = x0.max(x1).ceil().clamp(0.0, src.width as f32) as u32;
+    let ty = y0.min(y1).floor().clamp(0.0, src.height as f32) as u32;
+    let by = y0.max(y1).ceil().clamp(0.0, src.height as f32) as u32;
+    let rw = rx.saturating_sub(lx);
+    let rh = by.saturating_sub(ty);
+    if rw < 2 || rh < 2 {
+        return Vec::new();
+    }
+
+    let area = (rw as f32) * (rh as f32);
+    let cell = (area / max_blocks.max(16) as f32).sqrt().ceil().max(3.0) as u32;
+    let gw = rw.div_ceil(cell).max(2);
+    let gh = rh.div_ceil(cell).max(2);
+
+    // Downsample region into compact grid, apply true Gaussian blur on grid, emit smooth cells!
+    let mut mini = PixelBuffer::solid(gw, gh, 0, 0, 0, 255);
+    for gy in 0..gh {
+        let py = (ty + gy * cell + cell / 2).min(src.height - 1) as i32;
+        for gx in 0..gw {
+            let px = (lx + gx * cell + cell / 2).min(src.width - 1) as i32;
+            let p = src.sample_rgba(px, py);
+            let di = (gy as usize * gw as usize + gx as usize) * 4;
+            mini.rgba[di..di + 4].copy_from_slice(&p);
+        }
+    }
+    let grid_r = ((radius as f32 / cell as f32).round() as u32).clamp(1, 12);
+    apply_gaussian_blur(&mut mini, 0.0, 0.0, gw as f32, gh as f32, grid_r);
+
+    let mut out = Vec::with_capacity((gw * gh) as usize);
+    for gy in 0..gh {
+        let y = ty + gy * cell;
+        let bh = (by - y).min(cell);
+        for gx in 0..gw {
+            let x = lx + gx * cell;
+            let bw = (rx - x).min(cell);
+            let i = (gy as usize * gw as usize + gx as usize) * 4;
+            out.push(MosaicBlock {
+                x,
+                y,
+                width: bw,
+                height: bh,
+                color: RgbaColor::rgb(mini.rgba[i], mini.rgba[i + 1], mini.rgba[i + 2]),
+            });
+        }
+    }
+    out
+}
+
+fn apply_spotlights(
+    buf: &mut PixelBuffer,
+    spotlights: &[(f32, f32, f32, f32, bool, RgbaColor, f32)],
+) {
+    let w = buf.width as usize;
+    let h = buf.height as usize;
+    let dim_alpha = 0.58f32;
+    let keep = 1.0 - dim_alpha;
+
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let inside_any = spotlights.iter().any(|&(x0, y0, x1, y1, ellipse, _, _)| {
+                let lx = x0.min(x1);
+                let rx = x0.max(x1);
+                let ty = y0.min(y1);
+                let by = y0.max(y1);
+                if ellipse {
+                    let cx = (lx + rx) * 0.5;
+                    let cy = (ty + by) * 0.5;
+                    let rad_x = ((rx - lx) * 0.5).max(1.0);
+                    let rad_y = ((by - ty) * 0.5).max(1.0);
+                    let nx = (px - cx) / rad_x;
+                    let ny = (py - cy) / rad_y;
+                    nx * nx + ny * ny <= 1.0
+                } else {
+                    px >= lx && px <= rx && py >= ty && py <= by
+                }
+            });
+            if !inside_any {
+                let i = (y * w + x) * 4;
+                buf.rgba[i] = (buf.rgba[i] as f32 * keep).round() as u8;
+                buf.rgba[i + 1] = (buf.rgba[i + 1] as f32 * keep).round() as u8;
+                buf.rgba[i + 2] = (buf.rgba[i + 2] as f32 * keep).round() as u8;
+            }
+        }
+    }
+
+    for &(x0, y0, x1, y1, ellipse, color, stroke) in spotlights {
+        let s = stroke.clamp(1.5, 6.0);
+        if ellipse {
+            draw_ellipse(buf, x0, y0, x1, y1, s, false, color);
+        } else {
+            stroke_rect(buf, x0, y0, x1, y1, s, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_magnifier(
+    buf: &mut PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    zoom: f32,
+    border_color: RgbaColor,
+    stroke: f32,
+) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let radius = ((x1 - x0).abs().min((y1 - y0).abs()) * 0.5).max(8.0);
+    let z = zoom.clamp(1.5, 4.0);
+    let snapshot = buf.clone();
+
+    let min_x = (cx - radius - 1.0).floor().max(0.0) as i32;
+    let max_x = (cx + radius + 1.0).ceil().min(buf.width as f32) as i32;
+    let min_y = (cy - radius - 1.0).floor().max(0.0) as i32;
+    let max_y = (cy + radius + 1.0).ceil().min(buf.height as f32) as i32;
+
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= radius {
+                let sx = cx + dx / z;
+                let sy = cy + dy / z;
+                let px = sample_bilinear(&snapshot, sx, sy);
+                let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+                blend_pixel(buf, x, y, RgbaColor::rgba(px[0], px[1], px[2], 255), cov);
+            }
+        }
+    }
+
+    let sw = stroke.clamp(2.0, 8.0);
+    draw_ellipse(
+        buf,
+        cx - radius - 1.5,
+        cy - radius - 1.5,
+        cx + radius + 1.5,
+        cy + radius + 1.5,
+        sw + 2.0,
+        false,
+        RgbaColor::rgb(255, 255, 255),
+    );
+    draw_ellipse(
+        buf,
+        cx - radius,
+        cy - radius,
+        cx + radius,
+        cy + radius,
+        sw,
+        false,
+        border_color,
+    );
+}
+
+/// Extracts a compact circular-magnified preview grid (`<= max_side x max_side`) for crisp real-time
+/// GPUI canvas rendering of `AnnotationKind::Magnifier` without per-frame GPU textures.
+pub fn extract_magnifier_callout_patch(
+    src: &PixelBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    zoom: f32,
+    max_side: u32,
+) -> Option<PixelBuffer> {
+    if src.width == 0 || src.height == 0 {
+        return None;
+    }
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let radius = (x1 - x0).abs().min((y1 - y0).abs()) * 0.5;
+    if radius < 4.0 {
+        return None;
+    }
+    let side = max_side.clamp(12, 48);
+    let z = zoom.clamp(1.5, 4.0);
+    let mut patch = PixelBuffer::solid(side, side, 0, 0, 0, 0);
+    for gy in 0..side {
+        let ny = ((gy as f32 + 0.5) / side as f32) * 2.0 - 1.0;
+        for gx in 0..side {
+            let nx = ((gx as f32 + 0.5) / side as f32) * 2.0 - 1.0;
+            if nx * nx + ny * ny <= 1.0 {
+                let sx = cx + (nx * radius) / z;
+                let sy = cy + (ny * radius) / z;
+                let px = sample_bilinear(src, sx, sy);
+                let di = (gy as usize * side as usize + gx as usize) * 4;
+                patch.rgba[di] = px[0];
+                patch.rgba[di + 1] = px[1];
+                patch.rgba[di + 2] = px[2];
+                patch.rgba[di + 3] = 255;
+            }
+        }
+    }
+    Some(patch)
+}
+
+fn sample_bilinear(src: &PixelBuffer, x: f32, y: f32) -> [u8; 4] {
+    if src.width == 0 || src.height == 0 {
+        return [0, 0, 0, 255];
+    }
+    let cx = (x - 0.5).clamp(0.0, (src.width - 1) as f32);
+    let cy = (y - 0.5).clamp(0.0, (src.height - 1) as f32);
+    let x0 = cx.floor() as i32;
+    let y0 = cy.floor() as i32;
+    let x1 = (x0 + 1).min((src.width - 1) as i32);
+    let y1 = (y0 + 1).min((src.height - 1) as i32);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+
+    let p00 = src.sample_rgba(x0, y0);
+    let p10 = src.sample_rgba(x1, y0);
+    let p01 = src.sample_rgba(x0, y1);
+    let p11 = src.sample_rgba(x1, y1);
+
+    let mut out = [0u8; 4];
+    for c in 0..3 {
+        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+        let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+        out[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out[3] = 255;
+    out
 }
 
 fn draw_counter(
@@ -1011,5 +1532,115 @@ mod tests {
             (px_mid[0] as i32 - 127).abs() <= 6,
             "thin swipe export must average pixels to mid-gray, got {px_mid:?}"
         );
+    }
+
+    #[test]
+    fn flatten_renders_blur_spotlight_magnifier_polyline_and_mosaic_stroke() {
+        // 1. Gaussian blur smooths a sharp black/white boundary inside the target region
+        let mut split = PixelBuffer::solid(120, 120, 0, 0, 0, 255);
+        for y in 0..120 {
+            for x in 60..120 {
+                let i = (y * 120 + x) * 4;
+                split.rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let mut blur_doc = AnnotationDocument::new();
+        blur_doc.add_item(
+            DEFAULT_PALETTE[0],
+            3.0,
+            AnnotationKind::Blur {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 100.0,
+                y1: 100.0,
+                radius: 8,
+            },
+        );
+        let blurred = flatten_annotations(&split, &blur_doc, None);
+        let seam = blurred.sample_rgba(60, 60)[0];
+        assert!(
+            (70..=185).contains(&seam),
+            "blur must smooth sharp black/white edge, got {seam}"
+        );
+        let blur_preview = compute_blur_preview_blocks(&split, 20.0, 20.0, 100.0, 100.0, 8, 400);
+        assert!(!blur_preview.is_empty());
+
+        // 2. Spotlight dims outside region while keeping interior pixels full brightness
+        let white = PixelBuffer::solid(100, 100, 240, 240, 240, 255);
+        let mut spot_doc = AnnotationDocument::new();
+        spot_doc.add_item(
+            DEFAULT_PALETTE[4],
+            2.0,
+            AnnotationKind::Spotlight {
+                x0: 30.0,
+                y0: 30.0,
+                x1: 70.0,
+                y1: 70.0,
+                ellipse: false,
+            },
+        );
+        let spot_flat = flatten_annotations(&white, &spot_doc, None);
+        assert_eq!(spot_flat.sample_rgba(50, 50)[0], 240);
+        assert!(spot_flat.sample_rgba(5, 5)[0] < 130);
+
+        // 3. Magnifier callout zooms a tiny center red dot into a larger red area
+        let mut dot_img = PixelBuffer::solid(100, 100, 255, 255, 255, 255);
+        for y in 47..53 {
+            for x in 47..53 {
+                let i = (y * 100 + x) * 4;
+                dot_img.rgba[i..i + 4].copy_from_slice(&[230, 30, 30, 255]);
+            }
+        }
+        let mut mag_doc = AnnotationDocument::new();
+        mag_doc.add_item(
+            DEFAULT_PALETTE[4],
+            3.0,
+            AnnotationKind::Magnifier {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 80.0,
+                y1: 80.0,
+                zoom: 2.0,
+            },
+        );
+        let mag_flat = flatten_annotations(&dot_img, &mag_doc, None);
+        // At 2x zoom, offset +4px from center (54, 50) samples source (52, 50) which is red!
+        let zoomed_px = mag_flat.sample_rgba(54, 50);
+        assert!(
+            zoomed_px[0] > 180 && zoomed_px[2] < 80,
+            "expected magnified red dot, got {zoomed_px:?}"
+        );
+        assert!(
+            extract_magnifier_callout_patch(&dot_img, 20.0, 20.0, 80.0, 80.0, 2.0, 24).is_some()
+        );
+
+        // 4. Polyline + MosaicStroke
+        let mut poly_doc = AnnotationDocument::new();
+        poly_doc.add_item(
+            DEFAULT_PALETTE[3],
+            4.0,
+            AnnotationKind::Polyline {
+                points: vec![(10.0, 10.0), (90.0, 10.0), (90.0, 90.0)],
+            },
+        );
+        poly_doc.add_item(
+            DEFAULT_PALETTE[0],
+            4.0,
+            AnnotationKind::MosaicStroke {
+                points: vec![(40.0, 50.0), (80.0, 50.0)],
+                brush_width: 16.0,
+                block_size: 10,
+            },
+        );
+        let poly_flat = flatten_annotations(&split, &poly_doc, None);
+        assert!(poly_flat.sample_rgba(90, 50)[1] > 160);
+        let stroke_blocks = compute_mosaic_stroke_blocks(
+            &split,
+            &[(40.0, 50.0), (80.0, 50.0)],
+            16.0,
+            10,
+            Some(500),
+        );
+        assert!(!stroke_blocks.is_empty());
     }
 }

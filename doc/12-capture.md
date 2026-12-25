@@ -17,12 +17,14 @@ M4 只跑图片契约测试。以下任务到 M7 再实现。截图作为独立�
 
 性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。
 
-### 当前实现状态（D29，2026-12-24 · 待双平台真机复测）
+### 当前实现状态（D30，2026-12-25 · 待双平台真机复测）
 
 * 默认全局快捷键：`Ctrl+1` 截图（`StartScreenshot`）、`Ctrl+2` 贴剪贴板（`PinClipboard`，支持图片/清洗规范化文本/色值卡片），两端可在设置页「热键」改绑；托盘菜单提供截图、贴剪贴板、恢复穿透贴图点击与关闭全部贴图入口。
-* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08`：
-  * **窗口与 UI 元素层级吸附及 0ms 拖拽追踪**：Windows 过滤幽灵系统窗口并融合 `EnumChildWindows` + 65ms 限时 `IUIAutomation2`（macOS 支持已授权下的 `AXUIElement`），按物理/逻辑坐标遮挡感知吸附；拖拽选区/绘制标注期间自动隐藏悬浮工具栏并启用 `DispatchPhase::Capture` 全局窗口鼠标监听，快速划过任意 UI 元素零掉帧跟手。
-  * **真实所见即所得马赛克与文字安全提交**：实时预览与导出共享 `compute_mosaic_blocks` 直接对原图像素块求均值（支持细长单行涂抹自动扩宽、线宽三档调粒度、全区无截断覆盖）；`TextInput` 提交/取消经 `window.defer` 延迟派发彻底消除文字标注双重借用闪退，且 `PinContent::Text` 经 `sanitize_pin_text` 规整换行/控制符并限长。
-  * **PixPin 风格三窗滚动长截图**：启动后立即关闭全屏不透明蒙层，改由可穿透防截屏外框（`ScrollFrameView`）、侧边纯图动态拉长预览条（`ScrollPreviewView`，无冗余文案与内嵌按钮，随拼接高度动态增长至屏高上限，超屏高后显示等宽最新尾段）以及锚定在选框正下方的独立截图风横向工具栏（`ScrollToolbarView`：自动滚动/停止、取消、完成拼接）配合后台 `ScrollStitcher` 无阻塞拼接。
+* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08` 并对标 PixPin 体验：
+  * **Windows 零位移蒙层与无缝跨屏截图**：每屏独立无边框 `WS_POPUP` 全屏蒙层（禁用 DWM 非客户区渲染/圆角/边框色，实测 `ClientToScreen`/`GetClientRect` 精准补偿并在解隐前二次对齐），全屏底图 1:1 铺满消除按下快捷键瞬间的画面偏移；所有显示器共享 `Entity<CaptureSessionState>` 与统一虚拟物理像素坐标系，拖拽期采用 OS 物理光标坐标实现跨负坐标与混合 DPI 屏幕无接缝拖选/移动/缩放/标注，单屏锚定尺寸气泡与工具栏，导出由 `composite_virtual_pixel_rect` 拼接连续像素图；`Ctrl+A` 支持当前屏与全部显示器全选切换。
+  * **窗口与 UI 元素层级吸附及 0ms 拖拽追踪**：Windows 过滤幽灵系统窗口并融合 `EnumChildWindows` + 65ms 限时 `IUIAutomation2`（macOS 支持已授权下的 `AXUIElement`），按虚拟物理坐标遮挡感知吸附；拖拽选区/绘制标注期间自动隐藏悬浮工具栏并启用 `DispatchPhase::Capture` 全局窗口鼠标监听，快速划过任意 UI 元素零掉帧跟手。
+  * **对标 PixPin 全量所见即所得标注工具**：支持矩形/椭圆（空心与实心切换）、聚光灯（`Spotlight`）、画笔/荧光笔、箭头/直线、折线（`Polyline`）、放大镜局部标注（`Magnifier`）、文字（`TextInput` 经 `window.defer` 延迟提交防重入）、高斯模糊（`Blur`，三遍可分离滤波）、步骤序号、马赛克（方框/画笔双模式，基于原图像素均值真实渲染）、实色遮盖、橡皮擦（`Eraser`，单次拖动合并为一条撤销记录），以及贴图内联编辑同步支持高斯模糊与橡皮擦。
+  * **PixPin 风格双向（纵向/横向/逆向）长截图与不抢光标自动滚动**：启动后关闭全屏蒙层，由防截屏蓝色穿透外框（`ScrollFrameView`）、纯图预览条（`ScrollPreviewView`，蓝框 + 亮绿当前视口定位框，支持纵向/横向动态尺寸）及底部独立悬浮药丸栏（`ScrollToolbarView`：实时 `W×H`、纵向/横向切换、自动滚动、重置、编辑、OCR、贴图、保存、取消、复制）协作；后台 `ScrollStitcher` 支持正向扩展、逆向回滚定位不重复拼图、逆向向上/向左前置扩展并保留吸顶/吸底固定栏；Windows 自动滚动按 z-order 定位非自身/非幽灵目标子窗直接 `PostMessageW(WM_MOUSEWHEEL / WM_MOUSEHWHEEL)`，不移动用户光标并结合 35ms 帧稳定等待与自适应步进。
   * 与 `clipboard/`、`settings/` 严格三向零依赖，仅由 `app_controller.rs` 装配，且截图/贴图内译文直出不写剪贴板。
-* **待验证项**：Windows 与 macOS 真机实测确认贴文字（标注与 `Ctrl+2`）无闪退、快速拖选跟手、马赛克实时效果、长图动态拉长纯预览条与底部独立工具栏、贴图拖动/穿透恢复、UIA/AX 元素吸附与多屏混 DPI 对齐。
+* **待验证项**：Windows 与 macOS 真机实测确认零位移全屏冻结、多屏混合 DPI 跨屏选区/标注/导出、纵向/横向/逆向长截图拼接与不抢光标自动滚动、全量 PixPin 标注工具导出一致性、贴文字（标注与 `Ctrl+2`）稳定性、贴图拖动/穿透恢复及 UIA/AX 元素吸附。
+

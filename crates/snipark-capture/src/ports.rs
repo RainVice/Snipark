@@ -6,6 +6,7 @@ use crate::model::{
     CaptureError, DisplaySnapshot, PermissionState, PixelBuffer, PixelRect, WindowSnapRect,
 };
 use crate::ocr::{OcrError, OcrResult};
+use crate::scroll_stitch::ScrollDirection;
 
 /// OS clipboard payload read directly by the platform adapter for `Ctrl+2` Pin Clipboard,
 /// keeping capture completely decoupled from `ClipboardService` and history storage.
@@ -30,12 +31,24 @@ pub trait ScreenCapturePort: Send + Sync {
 
     fn list_visible_windows(&self, exclude_pid: u32) -> Vec<WindowSnapRect>;
 
+    /// Sends a synthetic scroll wheel notch along `direction` (`Vertical` or `Horizontal`)
+    /// targeting the window underneath `phys_pt` WITHOUT warping/hijacking the user's cursor.
+    /// When `allow_send_input_fallback` is true, platforms may fall back to hardware wheel
+    /// synthesis if cursor is already inside the target window and message posting had no effect.
     fn send_scroll_wheel_at(
         &self,
         phys_pt: (i32, i32),
         logical_pt: Point,
         delta_lines: i32,
+        direction: ScrollDirection,
+        allow_send_input_fallback: bool,
     ) -> Result<(), CaptureError>;
+
+    /// Returns the OS cursor position in unified virtual physical pixels (Windows `GetCursorPos` /
+    /// macOS `CGEvent::location`), used for exact cross-monitor dragging and non-intrusive auto-scroll.
+    fn current_cursor_physical_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
 
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError>;
 }

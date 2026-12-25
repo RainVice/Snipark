@@ -7,20 +7,20 @@ use std::time::{Duration, Instant};
 use raw_window_handle::RawWindowHandle;
 use snipark_capture::{
     CaptureError, DisplaySnapshot, PermissionState, PinClipboardContent, PixelBuffer, PixelRect,
-    SaveFileDialogPort, ScreenCapturePort, WindowSnapRect,
+    SaveFileDialogPort, ScreenCapturePort, ScrollDirection, WindowSnapRect,
 };
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
-use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
-    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, PtInRect, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
@@ -34,22 +34,27 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2, IUIAutomationElement};
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
-    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetCursorPos, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+    EnumChildWindows, EnumWindows, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetClientRect, GetCursorPos, GetLayeredWindowAttributes, GetTopWindow, GetWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WHEEL_DELTA, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -382,18 +387,57 @@ impl ScreenCapturePort for PlatformScreenCapture {
         phys_pt: (i32, i32),
         _logical_pt: Point,
         delta_lines: i32,
+        direction: ScrollDirection,
+        allow_send_input_fallback: bool,
     ) -> Result<(), CaptureError> {
-        // SAFETY: Moves cursor directly to exact virtual physical coordinates and sends wheel notch.
+        if delta_lines == 0 {
+            return Ok(());
+        }
+        // Win32 sign convention:
+        // - Vertical WM_MOUSEWHEEL: negative WHEEL_DELTA scrolls DOWN (forward).
+        // - Horizontal WM_MOUSEHWHEEL: positive WHEEL_DELTA scrolls RIGHT (forward).
+        let wheel_delta = match direction {
+            ScrollDirection::Vertical => -(delta_lines.saturating_mul(WHEEL_DELTA as i32)),
+            ScrollDirection::Horizontal => delta_lines.saturating_mul(WHEEL_DELTA as i32),
+        };
+
+        // 1. Primary path (never moves or hijacks the user's cursor): walk the live z-order to
+        //    find the deepest visible non-cloaked target HWND beneath `phys_pt` and post
+        //    WM_MOUSEWHEEL / WM_MOUSEHWHEEL directly to it.
+        if !allow_send_input_fallback && let Some(target) = find_scroll_target_hwnd(phys_pt) {
+            let msg = match direction {
+                ScrollDirection::Vertical => WM_MOUSEWHEEL,
+                ScrollDirection::Horizontal => WM_MOUSEHWHEEL,
+            };
+            let wparam = WPARAM(usize::from(wheel_delta as u16) << 16);
+            let lparam = LPARAM(
+                ((usize::from(phys_pt.1 as u16) << 16) | usize::from(phys_pt.0 as u16)) as isize,
+            );
+            // SAFETY: Posts a standard mouse-wheel message to the live external window at `phys_pt`.
+            if unsafe { PostMessageW(Some(target), msg, wparam, lparam) }.is_ok() {
+                return Ok(());
+            }
+        }
+
+        // 2. Fallback path (only when caller explicitly detected no motion from PostMessageW and
+        //    confirmed the cursor is inside the capture rect — NEVER calls SetCursorPos).
+        if !allow_send_input_fallback {
+            return Ok(());
+        }
+        // SAFETY: Standard SendInput mouse wheel synthesis without moving the user's cursor.
         unsafe {
-            let _ = SetCursorPos(phys_pt.0, phys_pt.1);
+            let flags = match direction {
+                ScrollDirection::Vertical => MOUSEEVENTF_WHEEL,
+                ScrollDirection::Horizontal => MOUSEEVENTF_HWHEEL,
+            };
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (delta_lines * WHEEL_DELTA as i32) as u32,
-                        dwFlags: MOUSEEVENTF_WHEEL,
+                        mouseData: wheel_delta as u32,
+                        dwFlags: flags,
                         time: 0,
                         dwExtraInfo: 0,
                     },
@@ -405,6 +449,16 @@ impl ScreenCapturePort for PlatformScreenCapture {
             }
         }
         Ok(())
+    }
+
+    fn current_cursor_physical_pos(&self) -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        // SAFETY: Read-only Win32 virtual-screen physical cursor coordinate query.
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
     }
 
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError> {
@@ -534,9 +588,76 @@ impl SaveFileDialogPort for PlatformSaveFileDialog {
     }
 }
 
+fn find_scroll_target_hwnd(phys_pt: (i32, i32)) -> Option<HWND> {
+    let screen_pt = POINT {
+        x: phys_pt.0,
+        y: phys_pt.1,
+    };
+    // SAFETY: Read-only Win32 z-order walk skipping our own process, cloaked UWP shells, and
+    // click-through transparent overlays (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
+    unsafe {
+        let own_pid = GetCurrentProcessId();
+        let pass_through = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+        let mut cur = GetTopWindow(None).ok()?;
+        let mut top_target: Option<HWND> = None;
+
+        while !cur.is_invalid() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(cur, Some(&mut pid));
+            let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+            let mut bounds = RECT::default();
+            if pid != own_pid
+                && IsWindowVisible(cur).as_bool()
+                && IsWindowEnabled(cur).as_bool()
+                && (ex & pass_through) != pass_through
+                && GetWindowRect(cur, &mut bounds).is_ok()
+                && PtInRect(&bounds, screen_pt).as_bool()
+            {
+                let mut cloaked = 0u32;
+                let is_cloaked = DwmGetWindowAttribute(
+                    cur,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+                .is_ok()
+                    && cloaked != 0;
+                if !is_cloaked {
+                    top_target = Some(cur);
+                    break;
+                }
+            }
+            cur = match GetWindow(cur, GW_HWNDNEXT) {
+                Ok(next) if !next.is_invalid() && next != cur => next,
+                _ => break,
+            };
+        }
+
+        let mut target = top_target?;
+        // Drill into the deepest interactive child HWND under `screen_pt` (bounded to avoid loops).
+        for _ in 0..16 {
+            let mut client_pt = screen_pt;
+            if !ScreenToClient(target, &mut client_pt).as_bool() {
+                break;
+            }
+            let child = ChildWindowFromPointEx(
+                target,
+                client_pt,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+            );
+            if child.is_invalid() || child == target {
+                break;
+            }
+            target = child;
+        }
+        Some(target)
+    }
+}
+
 unsafe fn disable_dwm_chrome(hwnd: HWND) {
     let policy = DWMNCRP_DISABLED;
     let corner = DWMWCP_DONOTROUND;
+    let border_none = DWMWA_COLOR_NONE;
     // SAFETY: Disables DWM non-client border/shadow/rounding on our own borderless overlay HWND.
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -551,6 +672,12 @@ unsafe fn disable_dwm_chrome(hwnd: HWND) {
             std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
         );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&border_none).cast(),
+            std::mem::size_of_val(&border_none) as u32,
+        );
     }
 }
 
@@ -559,8 +686,16 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Configures our own borderless overlay HWND as topmost tool window without DWM chrome.
+    // SAFETY: Converts GPUI's `WindowKind::PopUp` (`WINDOW_STYLE(0)` == `WS_OVERLAPPED`) into a
+    // true zero-frame `WS_POPUP` topmost tool window with no DWM chrome so `WM_NCCALCSIZE` adds
+    // 0px non-client inset and the frozen desktop never jumps or shifts on `Ctrl+1`.
     unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let frame_mask =
+            (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0 | WS_SYSMENU.0) as isize;
+        let next_style = (style & !frame_mask) | (WS_POPUP.0 as isize);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = ex | (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
@@ -582,17 +717,53 @@ pub fn position_capture_overlay_window_physical(raw: RawWindowHandle, phys_rect:
         return;
     };
     let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    // SAFETY: Aligns our fullscreen capture overlay HWND 1:1 with exact monitor physical bounds (including taskbar).
+    let target_w = phys_rect.width.max(1) as i32;
+    let target_h = phys_rect.height.max(1) as i32;
+    // SAFETY: Aligns our fullscreen capture overlay's CLIENT surface 1:1 with exact monitor
+    // physical bounds (`phys_rect`), first applying `SWP_FRAMECHANGED` at the target monitor's DPI
+    // and then compensating any residual non-client delta measured via `ClientToScreen`/`GetClientRect`.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             phys_rect.x,
             phys_rect.y,
-            phys_rect.width.max(1) as i32,
-            phys_rect.height.max(1) as i32,
+            target_w,
+            target_h,
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+
+        let mut win_rect = RECT::default();
+        let mut cli_rect = RECT::default();
+        let mut cli_origin = POINT { x: 0, y: 0 };
+        if GetWindowRect(hwnd, &mut win_rect).is_ok()
+            && GetClientRect(hwnd, &mut cli_rect).is_ok()
+            && ClientToScreen(hwnd, &mut cli_origin).as_bool()
+        {
+            let left_off = (cli_origin.x - win_rect.left).clamp(0, 32);
+            let top_off = (cli_origin.y - win_rect.top).clamp(0, 32);
+            let width_off =
+                ((win_rect.right - win_rect.left) - (cli_rect.right - cli_rect.left)).clamp(0, 64);
+            let height_off =
+                ((win_rect.bottom - win_rect.top) - (cli_rect.bottom - cli_rect.top)).clamp(0, 64);
+            let cli_w = cli_rect.right - cli_rect.left;
+            let cli_h = cli_rect.bottom - cli_rect.top;
+            if cli_origin.x != phys_rect.x
+                || cli_origin.y != phys_rect.y
+                || cli_w != target_w
+                || cli_h != target_h
+            {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    phys_rect.x - left_off,
+                    phys_rect.y - top_off,
+                    target_w + width_off,
+                    target_h + height_off,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 }
 

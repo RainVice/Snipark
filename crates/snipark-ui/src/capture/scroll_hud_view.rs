@@ -1,21 +1,39 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, ObjectFit, Render,
-    RenderImage, Window, WindowControlArea, div, img, prelude::*, px, rgb, rgba,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, ObjectFit,
+    Render, RenderImage, Window, WindowControlArea, canvas, div, img, point, prelude::*, px, rgb,
+    rgba,
 };
-use snipark_capture::PixelBuffer;
+use snipark_capture::{ScrollDirection, ScrollPreviewFrame};
 use snipark_domain::ResolvedLocale;
 use snipark_i18n::{TextKey, t};
 
-use crate::capture::controller::CaptureCoordinator;
+use crate::capture::controller::{CaptureCoordinator, ScrollFinishAction};
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image, replace_render_image};
 use crate::shared::icons::{Icon, icon};
 
+struct ScrollTooltip(&'static str);
+
+impl Render for ScrollTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgba(0x111827EE))
+            .border_1()
+            .border_color(rgba(0xFFFFFF22))
+            .text_size(px(11.0))
+            .text_color(rgb(0xF9FAFB))
+            .child(self.0)
+    }
+}
+
 /// Transparent, click-through, capture-excluded border frame positioned around the active
 /// scrolling-screenshot capture rectangle so user mouse wheel events pass straight through to the
-/// target application while the capture region stays clearly visible.
+/// target application while the capture region stays clearly visible (PixPin blue frame).
 pub struct ScrollFrameView;
 
 impl Render for ScrollFrameView {
@@ -23,18 +41,25 @@ impl Render for ScrollFrameView {
         div()
             .size_full()
             .border_2()
-            .border_color(rgb(0x38BDF8))
-            .rounded(px(3.0))
+            .border_color(rgb(0x3B82F6))
+            .rounded(px(2.0))
     }
 }
 
-/// Pure, chrome-free, capture-excluded live preview strip shown beside the scrolling capture area.
-/// Dynamically grows taller as new frames stitch (clamping at display height without squishing width)
-/// and contains ONLY the preview image — no status paragraphs or embedded action buttons.
+/// Pure, chrome-free, capture-excluded live preview strip shown beside (Vertical) or below/above
+/// (Horizontal) the scrolling capture area.
+///
+/// Matches PixPin's live preview: crisp blue outer border (`#3B82F6`), dynamic growth along the
+/// scroll axis, and a bright green current-viewport rectangle (`#22C55E`) overlaid directly on
+/// top of the stitched preview showing the exact slice currently inside the capture frame
+/// (tracking both forward and reverse scrolling live!).
 pub struct ScrollPreviewView {
     coordinator: Entity<CaptureCoordinator>,
     focus_handle: FocusHandle,
     preview_img: Option<Arc<RenderImage>>,
+    viewport_start_frac: f32,
+    viewport_end_frac: f32,
+    direction: ScrollDirection,
 }
 
 impl ScrollPreviewView {
@@ -43,17 +68,27 @@ impl ScrollPreviewView {
             coordinator,
             focus_handle: cx.focus_handle(),
             preview_img: None,
+            viewport_start_frac: 0.0,
+            viewport_end_frac: 1.0,
+            direction: ScrollDirection::Vertical,
         }
     }
 
     pub fn update_preview(
         &mut self,
-        preview: PixelBuffer,
+        frame: ScrollPreviewFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = bgra_to_render_image(preview.width, preview.height, preview.to_bgra8());
+        let next = bgra_to_render_image(
+            frame.image.width,
+            frame.image.height,
+            frame.image.to_bgra8(),
+        );
         replace_render_image(&mut self.preview_img, next, Some(window), cx);
+        self.viewport_start_frac = frame.viewport_start_frac.clamp(0.0, 1.0);
+        self.viewport_end_frac = frame.viewport_end_frac.clamp(self.viewport_start_frac, 1.0);
+        self.direction = frame.direction;
         cx.notify();
     }
 
@@ -79,7 +114,7 @@ impl ScrollPreviewView {
             }
             "enter" | "return" => {
                 let coord = self.coordinator.clone();
-                coord.update(cx, |c, _| c.stop_scroll_capture());
+                coord.update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Copy));
             }
             _ => {}
         }
@@ -100,14 +135,17 @@ impl Focusable for ScrollPreviewView {
 
 impl Render for ScrollPreviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp_start = self.viewport_start_frac;
+        let vp_end = self.viewport_end_frac;
+        let dir = self.direction;
+
         let mut root = div()
             .id("scroll-preview-root")
+            .relative()
             .size_full()
-            .rounded(px(8.0))
             .bg(rgb(0x090D16))
-            .border_1()
-            .border_color(rgba(0xFFFFFF2E))
-            .p(px(2.0))
+            .border_2()
+            .border_color(rgb(0x3B82F6))
             .overflow_hidden()
             .window_control_area(WindowControlArea::Drag)
             .track_focus(&self.focus_handle)
@@ -125,28 +163,79 @@ impl Render for ScrollPreviewView {
             root = root.child(
                 div()
                     .size_full()
-                    .rounded(px(6.0))
                     .overflow_hidden()
                     .child(img(prev).size_full().object_fit(ObjectFit::Fill)),
             );
         }
+
+        // Bright green current-viewport rectangle overlay matching PixPin!
+        root = root.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let w = bounds.size.width.as_f32();
+                    let h = bounds.size.height.as_f32();
+                    if w < 4.0 || h < 4.0 {
+                        return;
+                    }
+                    let ox = bounds.origin.x.as_f32();
+                    let oy = bounds.origin.y.as_f32();
+                    let vp_rect = match dir {
+                        ScrollDirection::Vertical => {
+                            let y0 = oy + h * vp_start;
+                            let vh = (h * (vp_end - vp_start)).max(8.0).min(h);
+                            Bounds::new(
+                                point(px(ox), px(y0.min(oy + h - vh))),
+                                gpui::size(px(w), px(vh)),
+                            )
+                        }
+                        ScrollDirection::Horizontal => {
+                            let x0 = ox + w * vp_start;
+                            let vw = (w * (vp_end - vp_start)).max(8.0).min(w);
+                            Bounds::new(
+                                point(px(x0.min(ox + w - vw)), px(oy)),
+                                gpui::size(px(vw), px(h)),
+                            )
+                        }
+                    };
+                    window.paint_quad(gpui::quad(
+                        vp_rect,
+                        px(0.0),
+                        gpui::transparent_black(),
+                        gpui::Edges::all(px(2.5)),
+                        rgb(0x22C55E),
+                        gpui::BorderStyle::Solid,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        );
+
         root
     }
 }
 
-/// Separate horizontal screenshot-style floating toolbar anchored directly below the scrolling
-/// capture frame (styled identically to `CaptureOverlayView`'s floating toolbar).
+/// PixPin-style separate horizontal floating toolbar anchored directly below the scrolling capture
+/// frame: drag grip + live `W × H` dimensions + axis indicator + `纵向/横向` toggle + Auto-Scroll
+/// toggle + Reset + Edit + OCR + Pin + Save + Cancel + Copy!
 pub struct ScrollToolbarView {
     coordinator: Entity<CaptureCoordinator>,
     locale: ResolvedLocale,
     focus_handle: FocusHandle,
     scroll_auto: bool,
+    direction: ScrollDirection,
+    total_width: u32,
+    total_height: u32,
 }
 
 impl ScrollToolbarView {
     pub fn new(
         coordinator: Entity<CaptureCoordinator>,
         locale: ResolvedLocale,
+        init_w: u32,
+        init_h: u32,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -154,12 +243,29 @@ impl ScrollToolbarView {
             locale,
             focus_handle: cx.focus_handle(),
             scroll_auto: false,
+            direction: ScrollDirection::Vertical,
+            total_width: init_w,
+            total_height: init_h,
         }
     }
 
-    pub fn set_auto_running(&mut self, running: bool, cx: &mut Context<Self>) {
-        if self.scroll_auto != running {
-            self.scroll_auto = running;
+    pub fn sync_status(
+        &mut self,
+        total_width: u32,
+        total_height: u32,
+        direction: ScrollDirection,
+        auto_running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.total_width != total_width
+            || self.total_height != total_height
+            || self.direction != direction
+            || self.scroll_auto != auto_running;
+        if changed {
+            self.total_width = total_width;
+            self.total_height = total_height;
+            self.direction = direction;
+            self.scroll_auto = auto_running;
             cx.notify();
         }
     }
@@ -182,7 +288,7 @@ impl ScrollToolbarView {
             }
             "enter" | "return" => {
                 let coord = self.coordinator.clone();
-                coord.update(cx, |c, _| c.stop_scroll_capture());
+                coord.update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Copy));
             }
             _ => {}
         }
@@ -198,16 +304,18 @@ impl Focusable for ScrollToolbarView {
 impl Render for ScrollToolbarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let auto_running = self.scroll_auto;
+        let dir = self.direction;
+        let locale = self.locale;
 
         let bar = div()
             .id("scroll-toolbar-root")
             .size_full()
             .rounded(px(10.0))
-            .bg(rgba(0x141923EA))
+            .bg(rgba(0x141923F0))
             .border_1()
-            .border_color(rgba(0xFFFFFF26))
-            .px(px(6.0))
-            .py(px(5.0))
+            .border_color(rgba(0xFFFFFF2A))
+            .px(px(8.0))
+            .py(px(4.0))
             .flex()
             .items_center()
             .justify_between()
@@ -222,73 +330,219 @@ impl Render for ScrollToolbarView {
             window.start_window_move();
         });
 
-        let auto_btn = div()
-            .id("scroll-tb-auto")
-            .h(px(26.0))
-            .px(px(9.0))
-            .rounded(px(6.0))
-            .bg(if auto_running {
-                rgb(0xDC2626)
-            } else {
-                rgb(0x2563EB)
-            })
-            .hover(|s| {
-                s.bg(if auto_running {
-                    rgb(0xB91C1C)
-                } else {
-                    rgb(0x1D4ED8)
+        let icon_btn = |id: &'static str, ic: Icon, tint: u32, tip_key: TextKey| {
+            div()
+                .id(id)
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(move |_w, cx| {
+                    let lbl = t(locale, tip_key);
+                    cx.new(|_| ScrollTooltip(lbl)).into()
                 })
-            })
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.scroll_auto = !v.scroll_auto;
-                let enabled = v.scroll_auto;
-                v.coordinator.update(cx, |c, _| c.set_scroll_auto(enabled));
-                cx.notify();
-            }))
-            .child(icon(Icon::ScrollVertical, 13.0, rgb(0xFFFFFF).into()))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(0xFFFFFF))
-                    .child(if auto_running {
-                        t(self.locale, TextKey::CaptureScrollStop)
-                    } else {
-                        t(self.locale, TextKey::CaptureScrollAuto)
-                    }),
-            );
+                .child(icon(ic, 14.5, rgb(tint).into()))
+        };
 
-        let right_actions = div()
+        // Left: Drag grip + live dimensions (`W x H`) + direction axis icon + Vertical/Horizontal toggle
+        let left_group = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .gap(px(6.0))
+            .child(icon(Icon::GripDots, 13.0, rgba(0xFFFFFF66).into()))
             .child(
                 div()
-                    .id("scroll-tb-cancel")
-                    .w(px(26.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xE5E7EB))
+                    .child(format!("{} × {}", self.total_width, self.total_height)),
+            )
+            .child(icon(
+                match dir {
+                    ScrollDirection::Vertical => Icon::ArrowsVertical,
+                    ScrollDirection::Horizontal => Icon::ScrollHorizontal,
+                },
+                13.5,
+                rgb(0x60A5FA).into(),
+            ))
+            .child(
+                div()
+                    .id("scroll-tb-dir")
                     .h(px(26.0))
+                    .px(px(8.0))
                     .rounded(px(6.0))
-                    .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                    .bg(rgba(0xFFFFFF18))
+                    .hover(|s| s.bg(rgba(0xFFFFFF28)))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(4.0))
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|v, _, _, cx| {
-                        v.coordinator.update(cx, |c, _| c.cancel_scroll_capture());
+                        let next = match v.direction {
+                            ScrollDirection::Vertical => ScrollDirection::Horizontal,
+                            ScrollDirection::Horizontal => ScrollDirection::Vertical,
+                        };
+                        v.direction = next;
+                        v.scroll_auto = false;
+                        v.coordinator
+                            .update(cx, |c, _| c.set_scroll_direction(next));
+                        cx.notify();
                     }))
-                    .child(icon(Icon::Close, 14.0, rgb(0xF87171).into())),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xF9FAFB))
+                            .child(match dir {
+                                ScrollDirection::Vertical => {
+                                    t(locale, TextKey::CaptureScrollVertical)
+                                }
+                                ScrollDirection::Horizontal => {
+                                    t(locale, TextKey::CaptureScrollHorizontal)
+                                }
+                            }),
+                    )
+                    .child(icon(Icon::ChevronDown, 11.0, rgb(0x9CA3AF).into())),
+            );
+
+        // Middle + Right: Auto-Scroll toggle, Reset, Edit, OCR, Pin, Save, Cancel, Copy (matching PixPin!)
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("scroll-tb-auto")
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if auto_running {
+                        rgb(0xDC2626)
+                    } else {
+                        rgb(0x2563EB)
+                    })
+                    .hover(|s| {
+                        s.bg(if auto_running {
+                            rgb(0xB91C1C)
+                        } else {
+                            rgb(0x1D4ED8)
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .tooltip(move |_w, cx| {
+                        let lbl = if auto_running {
+                            t(locale, TextKey::CaptureScrollStop)
+                        } else {
+                            t(locale, TextKey::CaptureScrollAuto)
+                        };
+                        cx.new(|_| ScrollTooltip(lbl)).into()
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.scroll_auto = !v.scroll_auto;
+                        let enabled = v.scroll_auto;
+                        v.coordinator.update(cx, |c, _| c.set_scroll_auto(enabled));
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::MouseScroll, 14.0, rgb(0xFFFFFF).into()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(if auto_running {
+                                t(locale, TextKey::CaptureScrollStop)
+                            } else {
+                                t(locale, TextKey::CaptureScrollAuto)
+                            }),
+                    ),
+            )
+            .child(
+                icon_btn(
+                    "scroll-tb-reset",
+                    Icon::Refresh,
+                    0xE5E7EB,
+                    TextKey::CaptureScrollReset,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.scroll_auto = false;
+                    v.coordinator.update(cx, |c, _| c.reset_scroll_capture());
+                    cx.notify();
+                })),
+            )
+            .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFFFF22)))
+            .child(
+                icon_btn(
+                    "scroll-tb-edit",
+                    Icon::Pencil,
+                    0xE5E7EB,
+                    TextKey::CaptureScrollEdit,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.coordinator
+                        .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Edit));
+                })),
+            )
+            .child(
+                icon_btn(
+                    "scroll-tb-ocr",
+                    Icon::ScanText,
+                    0xE5E7EB,
+                    TextKey::CaptureActionOcr,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.coordinator
+                        .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Ocr));
+                })),
+            )
+            .child(
+                icon_btn(
+                    "scroll-tb-pin",
+                    Icon::Pin,
+                    0xE5E7EB,
+                    TextKey::CaptureActionPin,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.coordinator
+                        .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Pin));
+                })),
+            )
+            .child(
+                icon_btn(
+                    "scroll-tb-save",
+                    Icon::Save,
+                    0xE5E7EB,
+                    TextKey::CaptureActionSave,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.coordinator
+                        .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Save));
+                })),
+            )
+            .child(
+                icon_btn(
+                    "scroll-tb-cancel",
+                    Icon::Close,
+                    0xF87171,
+                    TextKey::CaptureActionCancel,
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.coordinator.update(cx, |c, _| c.cancel_scroll_capture());
+                })),
             )
             .child(
                 div()
-                    .id("scroll-tb-done")
-                    .h(px(26.0))
-                    .px(px(10.0))
+                    .id("scroll-tb-copy")
+                    .h(px(28.0))
+                    .px(px(9.0))
                     .rounded(px(6.0))
                     .bg(rgb(0x16A34A))
                     .hover(|s| s.bg(rgb(0x15803D)))
@@ -296,21 +550,17 @@ impl Render for ScrollToolbarView {
                     .items_center()
                     .gap(px(4.0))
                     .cursor_pointer()
+                    .tooltip(move |_w, cx| {
+                        let lbl = t(locale, TextKey::CaptureActionCopy);
+                        cx.new(|_| ScrollTooltip(lbl)).into()
+                    })
                     .on_click(cx.listener(|v, _, _, cx| {
-                        v.coordinator.update(cx, |c, _| c.stop_scroll_capture());
+                        v.coordinator
+                            .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Copy));
                     }))
-                    .child(icon(Icon::Check, 13.0, rgb(0xFFFFFF).into()))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(t(self.locale, TextKey::CaptureScrollDone)),
-                    ),
+                    .child(icon(Icon::Copy, 13.5, rgb(0xFFFFFF).into())),
             );
 
-        bar.child(auto_btn)
-            .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFFFF22)))
-            .child(right_actions)
+        bar.child(left_group).child(actions)
     }
 }

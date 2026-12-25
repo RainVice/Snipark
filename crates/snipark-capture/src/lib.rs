@@ -13,7 +13,7 @@ pub use annotation::{
 };
 pub use model::{
     CaptureError, CaptureMode, DisplaySnapshot, PermissionState, PixelBuffer, PixelRect,
-    WindowSnapRect,
+    WindowSnapRect, composite_virtual_pixel_rect, sample_virtual_rgba,
 };
 pub use ocr::{OcrError, OcrLine, OcrResult, OcrWord};
 pub use pin::{
@@ -23,11 +23,13 @@ pub use pin::{
 };
 pub use ports::{OcrEnginePort, PinClipboardContent, SaveFileDialogPort, ScreenCapturePort};
 pub use raster::{
-    MosaicBlock, TextRasterizer, compute_mosaic_blocks, extract_magnifier_patch,
-    flatten_annotations,
+    MosaicBlock, TextRasterizer, apply_gaussian_blur, compute_blur_preview_blocks,
+    compute_mosaic_blocks, compute_mosaic_stroke_blocks, extract_magnifier_callout_patch,
+    extract_magnifier_patch, extract_virtual_magnifier_patch, flatten_annotations,
 };
 pub use scroll_stitch::{
-    SCROLL_PREVIEW_CHROME_PX, ScrollStitcher, StitchConfig, StitchStepOutcome,
-    compute_scroll_preview_window_size,
+    SCROLL_PREVIEW_CHROME_PX, ScrollDirection, ScrollPreviewFrame, ScrollStitcher, StitchConfig,
+    StitchStepOutcome, adaptive_scroll_notches, compute_scroll_preview_window_size,
+    frame_motion_diff,
 };
 pub use selection::{ResizeHandle, SelectionState, hit_test_window_stack};

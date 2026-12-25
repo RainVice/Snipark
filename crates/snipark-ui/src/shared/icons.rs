@@ -73,6 +73,14 @@ pub enum Icon {
     Save,
     ScanText,
     ScrollVertical,
+    ScrollHorizontal,
+    ArrowsVertical,
+    GripDots,
+    MouseScroll,
+    Lightbulb,
+    Polyline,
+    Droplet,
+    Eraser,
     Maximize,
 }
 
@@ -135,6 +143,14 @@ impl Icon {
         Self::Save,
         Self::ScanText,
         Self::ScrollVertical,
+        Self::ScrollHorizontal,
+        Self::ArrowsVertical,
+        Self::GripDots,
+        Self::MouseScroll,
+        Self::Lightbulb,
+        Self::Polyline,
+        Self::Droplet,
+        Self::Eraser,
         Self::Maximize,
     ];
 
@@ -197,6 +213,14 @@ impl Icon {
             Self::Save => "icons/save.svg",
             Self::ScanText => "icons/scan-text.svg",
             Self::ScrollVertical => "icons/scroll-vertical.svg",
+            Self::ScrollHorizontal => "icons/scroll-horizontal.svg",
+            Self::ArrowsVertical => "icons/arrows-vertical.svg",
+            Self::GripDots => "icons/grip-dots.svg",
+            Self::MouseScroll => "icons/mouse-scroll.svg",
+            Self::Lightbulb => "icons/lightbulb.svg",
+            Self::Polyline => "icons/polyline.svg",
+            Self::Droplet => "icons/droplet.svg",
+            Self::Eraser => "icons/eraser.svg",
             Self::Maximize => "icons/maximize.svg",
         }
     }
@@ -260,6 +284,14 @@ impl Icon {
             Self::Save => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 3.4c0-.7.5-1.2 1.2-1.2h7l2.6 2.6v7.8c0 .7-.5 1.2-1.2 1.2H3.8c-.7 0-1.2-.5-1.2-1.2V3.4z"/><path d="M5.2 2.2v3.2h4.6V2.2M5 13.8V9.4h6v4.4"/></svg>"##,
             Self::ScanText => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 5V3.4c0-.7.5-1.2 1.2-1.2H5M11 2.2h1.6c.7 0 1.2.5 1.2 1.2V5M13.8 11v1.6c0 .7-.5 1.2-1.2 1.2H11M5 13.8H3.4c-.7 0-1.2-.5-1.2-1.2V11"/><path d="M4.8 6h6.4M4.8 8.4h6.4M4.8 10.8h4"/></svg>"##,
             Self::ScrollVertical => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="2.2" width="9.2" height="11.6" rx="1.4"/><path d="M8 5.2v5.6M6 7l2-2 2 2M6 9l2 2 2-2"/></svg>"##,
+            Self::ScrollHorizontal => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 8h10.4M5.4 5.4L2.8 8l2.6 2.6M10.6 5.4L13.2 8l-2.6 2.6"/></svg>"##,
+            Self::ArrowsVertical => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.8v10.4M5.4 5.4L8 2.8l2.6 2.6M5.4 10.6L8 13.2l2.6-2.6"/></svg>"##,
+            Self::GripDots => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000"><circle cx="5.5" cy="4" r="1.1"/><circle cx="10.5" cy="4" r="1.1"/><circle cx="5.5" cy="8" r="1.1"/><circle cx="10.5" cy="8" r="1.1"/><circle cx="5.5" cy="12" r="1.1"/><circle cx="10.5" cy="12" r="1.1"/></svg>"##,
+            Self::MouseScroll => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="4.2" y="2" width="7.6" height="12" rx="3.8"/><path d="M8 5v4.6M6.5 8.1L8 9.6l1.5-1.5"/></svg>"##,
+            Self::Lightbulb => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M5.8 11.4c0-1.1-.8-1.9-1.4-2.8a4.2 4.2 0 1 1 7.2 0c-.6.9-1.4 1.7-1.4 2.8"/><path d="M6.2 13.6h3.6M6.6 11.4h2.8"/></svg>"##,
+            Self::Polyline => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 11.8L5.8 6.4l3.8 3.6 4.2-5.8"/></svg>"##,
+            Self::Droplet => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2S3.6 7.3 3.6 10.1a4.4 4.4 0 0 0 8.8 0C12.4 7.3 8 2.2 8 2.2z"/></svg>"##,
+            Self::Eraser => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 3L13.4 7l-5.6 5.6H4.2L2.4 10.8 9.4 3z"/><path d="M6.4 6l4 4M7.8 12.6h5.8"/></svg>"##,
             Self::Maximize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6V2.6H6M10 2.6h3.4V6M13.4 10v3.4H10M6 13.4H2.6V10"/></svg>"##,
         }
     }

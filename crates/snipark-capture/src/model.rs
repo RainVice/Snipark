@@ -81,6 +81,75 @@ impl PixelRect {
             height: (y1 - y0).max(0) as u32,
         }
     }
+
+    pub fn from_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        let left = x0.min(x1);
+        let top = y0.min(y1);
+        let right = x0.max(x1);
+        let bottom = y0.max(y1);
+        Self {
+            x: left,
+            y: top,
+            width: right.saturating_sub(left).max(0) as u32,
+            height: bottom.saturating_sub(top).max(0) as u32,
+        }
+    }
+
+    pub fn contains_point(self, x: i32, y: i32) -> bool {
+        !self.is_empty() && x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some(Self {
+                x: x0,
+                y: y0,
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            })
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0) as u32,
+            height: (y1 - y0).max(0) as u32,
+        }
+    }
+
+    pub fn clamp_within(self, bounds: Self) -> Self {
+        if bounds.is_empty() {
+            return Self::new(bounds.x, bounds.y, 0, 0);
+        }
+        let x0 = self.x.clamp(bounds.x, bounds.right());
+        let y0 = self.y.clamp(bounds.y, bounds.bottom());
+        let x1 = self.right().clamp(x0, bounds.right());
+        let y1 = self.bottom().clamp(y0, bounds.bottom());
+        Self {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0) as u32,
+            height: (y1 - y0).max(0) as u32,
+        }
+    }
 }
 
 /// Owned top-down straight RGBA8 pixel buffer decoupled from GPUI, clipboard, and OS handles.
@@ -297,9 +366,105 @@ pub struct WindowSnapRect {
     pub title: Option<String>,
 }
 
+/// Composites an arbitrary OS virtual-screen `target` rectangle across one or more monitors
+/// (supporting negative monitor coordinates, mixed DPIs, and cross-bezel selections).
+/// Fast-paths single-monitor crops without extra copies.
+pub fn composite_virtual_pixel_rect(
+    displays: &[(PixelRect, std::sync::Arc<PixelBuffer>)],
+    target: PixelRect,
+) -> Result<PixelBuffer, CaptureError> {
+    if target.is_empty() {
+        return Err(CaptureError::InvalidImage(
+            "virtual capture rectangle is empty".into(),
+        ));
+    }
+    let total_bytes = (target.width as usize)
+        .checked_mul(target.height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| {
+            CaptureError::BudgetExceeded("virtual capture dimensions overflow".into())
+        })?;
+    if total_bytes > 256 * 1024 * 1024 {
+        return Err(CaptureError::BudgetExceeded(
+            "virtual capture exceeds 256 MiB budget".into(),
+        ));
+    }
+
+    for (disp_rect, buf) in displays {
+        if target.x >= disp_rect.x
+            && target.y >= disp_rect.y
+            && target.right() <= disp_rect.right()
+            && target.bottom() <= disp_rect.bottom()
+        {
+            let local = PixelRect::new(
+                target.x - disp_rect.x,
+                target.y - disp_rect.y,
+                target.width,
+                target.height,
+            );
+            return buf.crop(local);
+        }
+    }
+
+    let mut out = vec![0u8; total_bytes];
+    let dst_stride = (target.width as usize) * 4;
+    let mut touched = false;
+
+    for (disp_rect, buf) in displays {
+        let Some(ov) = target.intersection(*disp_rect) else {
+            continue;
+        };
+        let src_x0 = (ov.x - disp_rect.x).max(0) as usize;
+        let src_y0 = (ov.y - disp_rect.y).max(0) as usize;
+        let dst_x0 = (ov.x - target.x).max(0) as usize;
+        let dst_y0 = (ov.y - target.y).max(0) as usize;
+        let copy_w = (ov.width as usize).min(buf.width as usize - src_x0.min(buf.width as usize));
+        let copy_h =
+            (ov.height as usize).min(buf.height as usize - src_y0.min(buf.height as usize));
+        if copy_w == 0 || copy_h == 0 {
+            continue;
+        }
+        let src_stride = (buf.width as usize) * 4;
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let si = (src_y0 + row) * src_stride + src_x0 * 4;
+            let di = (dst_y0 + row) * dst_stride + dst_x0 * 4;
+            out[di..di + row_bytes].copy_from_slice(&buf.rgba[si..si + row_bytes]);
+        }
+        touched = true;
+    }
+
+    if !touched {
+        return Err(CaptureError::InvalidImage(
+            "virtual capture rectangle does not intersect any display".into(),
+        ));
+    }
+
+    Ok(PixelBuffer {
+        width: target.width,
+        height: target.height,
+        rgba: out,
+    })
+}
+
+/// Samples a single RGBA pixel across all displays in OS virtual physical coordinates.
+pub fn sample_virtual_rgba(
+    displays: &[(PixelRect, std::sync::Arc<PixelBuffer>)],
+    x: i32,
+    y: i32,
+) -> Option<[u8; 4]> {
+    for (disp_rect, buf) in displays {
+        if disp_rect.contains_point(x, y) {
+            return Some(buf.sample_rgba(x - disp_rect.x, y - disp_rect.y));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn pixel_buffer_crop_encode_and_bgra_roundtrip() {
@@ -323,5 +488,25 @@ mod tests {
         let png = cropped.to_png().unwrap();
         let decoded = PixelBuffer::from_encoded_bytes(&png).unwrap();
         assert_eq!(decoded, cropped);
+    }
+
+    #[test]
+    fn composites_cross_monitor_rect_with_negative_coords_and_mixed_heights() {
+        let left_rect = PixelRect::new(-100, 0, 100, 60);
+        let right_rect = PixelRect::new(0, -20, 120, 100);
+        let left_buf = Arc::new(PixelBuffer::solid(100, 60, 220, 40, 40, 255));
+        let right_buf = Arc::new(PixelBuffer::solid(120, 100, 40, 80, 220, 255));
+        let displays = vec![(left_rect, left_buf), (right_rect, right_buf)];
+
+        let target = PixelRect::new(-30, -10, 70, 60);
+        let stitched = composite_virtual_pixel_rect(&displays, target).unwrap();
+        assert_eq!(stitched.width, 70);
+        assert_eq!(stitched.height, 60);
+
+        assert_eq!(stitched.sample_rgba(5, 5), [0, 0, 0, 0]);
+        assert_eq!(stitched.sample_rgba(15, 30), [220, 40, 40, 255]);
+        assert_eq!(stitched.sample_rgba(29, 30), [220, 40, 40, 255]);
+        assert_eq!(stitched.sample_rgba(30, 30), [40, 80, 220, 255]);
+        assert_eq!(stitched.sample_rgba(40, 5), [40, 80, 220, 255]);
     }
 }
