@@ -2406,7 +2406,7 @@ mod tests {
         let wake = EventWake::new();
         let notify = wake.notifier();
         notify();
-        let mut fut = Box::pin(wake.notified());
+        let mut fut = std::pin::pin!(wake.notified());
         let waker = std::task::Waker::noop();
         let mut tcx = std::task::Context::from_waker(waker);
         assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
