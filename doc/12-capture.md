@@ -17,16 +17,16 @@ M4 只跑图片契约测试。以下任务到 M7 再实现。截图作为独立�
 
 性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。
 
-### 当前实现状态（D34，2026-12-25 · 待双平台真机复测）
+### 当前实现状态（D35，2026-12-25 · 待双平台真机复测）
 
 * 默认全局快捷键：`Ctrl+1` 截图（`StartScreenshot`）、`Ctrl+2` 贴剪贴板（`PinClipboard`，支持图片/清洗规范化文本/色值卡片），两端可在设置页「热键」改绑；托盘菜单提供截图、贴剪贴板、恢复穿透贴图点击与关闭全部贴图入口。
-* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08` 并完成 D34 生产级精修：
+* 已在独立 `snipark-capture` 核心库与 `snipark-ui/src/capture/` 落地 `G01–G08` 并完成 D34–D35 生产级精修：
   * **Windows 零位移蒙层、无缝跨屏截图、全程可调选区与标注缩放手柄**：每屏独立无边框 `WS_POPUP` 全屏蒙层与统一虚拟物理像素坐标系，支持负坐标与混合 DPI 跨屏拖选/移动/缩放/标注；四边整条边缘与 8 个角/中点手柄在**框选期与标注编辑期全程常驻可用**（编辑期仍可随时拖动选区边界调整截图范围，OS 缩放光标实时切换）；选中任意矩形/椭圆/箭头/直线/马赛克/模糊/实色遮盖/聚光灯/放大镜标注后即显示青色圆形缩放手柄（四角或双端点），支持直接拖拽改变标注尺寸与端点（截图蒙层、独立编辑器与贴图窗均支持）；右键采用分层安全回退杜绝误清空。
-  * **设置页同源磨砂液态玻璃与公共控件底层（`shared/glass_controls.rs`）**：所有窄高悬浮工具岛全面改用设置窗同源 `render_frosted_dock_glass_bgra`（全核心 3 遍高斯磨砂 + `min_dim` 约束纤细光边，彻底消除放大镜拉扯感），并从设置页抽离 `GlassControlPalette`、`glass_resting_pill`、`glass_drag_capsule_layer`、`glass_slider_visual` 唯一实现供设置页、截图主岛/属性岛/下拉菜单/右侧胶囊、长截图悬浮条与贴图迷你栏统一复用；全线零垂直硬分割线、圆形高对比单色 `Icon::Copy` 主按钮，并按双语实际文案宽度 + 窗口可用宽度自适应防裁切与窄屏紧凑缩放。
+  * **设置页同源磨砂液态玻璃、公共控件底层与真实 Snell 液态玻璃拖拽水滴（`shared/glass_controls.rs`）**：所有窄高悬浮工具岛全面使用设置窗同源 `render_frosted_dock_glass_bgra`（全核心 3 遍高斯磨砂 + `min_dim` 约束纤细光边），并统一复用抽离自设置页与主面板的 `GlassControlPalette`、`glass_resting_pill`、`glass_drag_capsule_layer`、`glass_snell_droplet_layer`、`glass_slider_visual`。在 Windows 上拖拽截图 8 槽工具轨道、属性分段药丸（`[描边|填充]`/`[矩形|椭圆]`/`[框选|涂抹]`/`[2×|3×|4×]`）与粗细滑块时，采用与设置页切换按钮完全一致的 2 帧去药丸实拍（`capture_own_window_region_rgba(..., capture_excluded = false)`）+ 顶层真实通透 Snell 液态玻璃水滴（`center_magnify = false`，中心严格 `1.00×` 零放大镜缩放，外缘保留真实 Snell 弯曲折射、RGB 边缘色散、Fresnel 高光弧、底部内焦散与悬浮柔影；滑块水滴由上下净磨砂像素重建沟槽底色，向左回拖零旧蓝条残影）；全线零垂直硬分割线、圆形高对比单色 `Icon::Copy` 主按钮，并按双语实际文案宽度 + 窗口可用宽度自适应防裁切与窄屏紧凑缩放。
   * **长截图全线液态玻璃与透明磨砂独立编辑器**：`ScrollToolbarView` 升级为透明圆角设置页级液态玻璃悬浮条（真实桌面底图折射、无硬分割线、圆形单色复制按钮、液态玻璃方向下拉列表，中/英文精确防裁切宽度 `616px`/`658px`）；长截图/旧图进入编辑时不再展示生硬纯黑面板，而是居中弹出 `18px` 圆角设置页级磨砂液态玻璃工作室浮窗（`38px` 可拖拽顶栏 + 尺寸/工具徽章 + 圆形关闭键 + 细描边立起画布）。
   * **严格空心外投阴影 + 异步非重入实时刷新**：选区外阴影改用严格空心 `synthesize_exterior_selection_shadow`（选区内部 `alpha == 0` 绝不内渗，外周双层柔和阴影与 `apply_export_style` 导出 1:1 一致）；右侧「刷新」按钮改用 `cx.defer` + 后台线程非重入 `request_refresh_overlay_displays`（彻底根治同步双击/实体重入 `double_lease_panic` 闪退），单击即时重采背后画面、长按 ~7 FPS 连续刷新且保留选区、圆角、比例锁、阴影与全部标注。
   * **深度穿透窗口内部 UI 元素吸附**：修复 Windows UIA 与 macOS AX 深度 1 等大包装容器提前剪枝子树缺陷，Windows 改用 `FindAllBuildCache` 批量遍历（深度 6 / 80ms）并增加 28ms 防抖后台 MTA 线程 24 层定向下钻探针（`probe_ui_elements_at`，`ControlViewCondition` + `RawViewCondition` 兜底），悬停 Chrome/Edge/Electron/VS Code/Explorer/WinUI3 窗口内部按钮、标签栏与卡片即可实时吸附并支持滚轮/`Tab` 逐级切换层级。
   * **全局「悬停在谁身上，滚轮就改谁」与抗干扰双向长截图**：16 工具独立记忆尺寸，画布元素/工具槽/下拉项/滑块/圆角/阴影/贴图均支持悬停滚轮直调与光标旁 Wheel HUD；`ScrollStitcher` 锚定已拼接画布 + 截断 2D SAD 支持纵/横双向连续与逆向长截图；与 `clipboard/`、`settings/` 严格三向零依赖，译文直出不写剪贴板。
-* **待验证项**：Windows 与 macOS 真机实测确认 D34 全部 8 项修复——选区外投阴影零内渗、框选及编辑期 8 手柄/整边与标注缩放手柄拖拽手感、设置页级磨砂液态玻璃（零放大镜畸变）、Chrome/VS Code/Explorer 等窗口内部 UI 元素实时吸附、单击/长按刷新按钮稳定无闪退、长截图液态玻璃底部横条与方向下拉、透明圆角液态玻璃独立编辑器窗口，以及双语/窄屏下所有横条零裁切。
+* **待验证项**：Windows 与 macOS 真机实测确认 D35 截图工具轨道、属性分段药丸与粗细滑块拖拽的真实 Snell 液态玻璃水滴质感（与设置页切换按钮一致且中心严格 `1.00×` 零放大镜缩放、滑块左右拖动零残影），并复核 D34 其余实机体验。
 
 

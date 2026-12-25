@@ -31,13 +31,13 @@ use crate::clipboard::workspace::{
 };
 use crate::shared::config_store::{DismissPanel, resolve_adaptive_panel_dark};
 use crate::shared::event_wake::{keystroke_to_chord, replace_render_image};
+use crate::shared::glass_controls::{glass_drag_capsule_layer, glass_snell_droplet_layer};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
-    GLASS_SHADOW_PAD, LENS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile,
-    SPRING_GLASS_PRESS, SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE,
-    SPRING_SOLID_SNAP, backdrop_fingerprint, measure_average_luminance,
-    synthesize_live_window_glass, synthesize_popover_glass_image,
-    synthesize_segmented_lens_droplet,
+    GLASS_SHADOW_PAD, OVERLAY_SHADOW_PAD, RealtimeGlassProfile, SPRING_GLASS_PRESS,
+    SPRING_PANEL_ENTER, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE, SPRING_SOLID_SNAP,
+    backdrop_fingerprint, measure_average_luminance, synthesize_live_window_glass,
+    synthesize_popover_glass_image, synthesize_segmented_lens_droplet,
 };
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::{
@@ -1509,6 +1509,7 @@ impl MainPanelView {
                             theme.is_dark,
                             hovered_accent,
                             &glass_settings,
+                            true,
                         );
                         if let Some(old) = drag.cached_lens.replace(CategoryLensCache {
                             key: cache_key,
@@ -1880,78 +1881,28 @@ impl MainPanelView {
                     })
                     // Fallback behind-text capsule (macOS/Linux without own-window capture)
                     .when_some(fallback_capsule, |el, (lens_img, cx_pos, lens_w, _)| {
-                        let left_px = cx_pos - lens_w * 0.5;
                         let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(left_px))
-                                .top(px(top_px))
-                                .w(px(lens_w))
-                                .h(px(CAT_LENS_HEIGHT))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-LENS_SHADOW_PAD))
-                                        .right(px(-LENS_SHADOW_PAD))
-                                        .top(px(-LENS_SHADOW_PAD))
-                                        .bottom(px(-LENS_SHADOW_PAD))
-                                        .child(
-                                            img(lens_img).size_full().object_fit(ObjectFit::Fill),
-                                        ),
-                                )
-                                .with_spring(
-                                    "cat-capsule-pop",
-                                    SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
-                                    move |el, p| {
-                                        let swell_x = (1.0 - p) * -4.0;
-                                        let swell_y = (1.0 - p) * -3.0;
-                                        el.left(px(left_px - swell_x))
-                                            .top(px(top_px - swell_y))
-                                            .w(px((lens_w + swell_x * 2.0).max(20.0)))
-                                            .h(px((CAT_LENS_HEIGHT + swell_y * 2.0).max(20.0)))
-                                            .opacity((p * 1.9).clamp(0.0, 1.0))
-                                    },
-                                ),
-                        )
+                        el.child(glass_drag_capsule_layer(
+                            "cat-capsule-pop",
+                            cx_pos,
+                            top_px,
+                            lens_w,
+                            CAT_LENS_HEIGHT,
+                            lens_img,
+                        ))
                     })
                     .child(tabs_row)
-                    // Real Snell's-law refraction droplet ON TOP of tabs (Windows penetration ON/OFF)
+                    // Real Snell's-law refraction droplet ON TOP of tabs (shared with Settings & Capture!)
                     .when_some(top_snell_lens, |el, (lens_img, cx_pos, lens_w, _)| {
-                        let left_px = cx_pos - lens_w * 0.5;
                         let top_px = (CAT_PILL_HEIGHT - CAT_LENS_HEIGHT) * 0.5;
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(left_px))
-                                .top(px(top_px))
-                                .w(px(lens_w))
-                                .h(px(CAT_LENS_HEIGHT))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-LENS_SHADOW_PAD))
-                                        .right(px(-LENS_SHADOW_PAD))
-                                        .top(px(-LENS_SHADOW_PAD))
-                                        .bottom(px(-LENS_SHADOW_PAD))
-                                        .child(
-                                            img(lens_img).size_full().object_fit(ObjectFit::Fill),
-                                        ),
-                                )
-                                .with_spring(
-                                    "cat-snell-pop",
-                                    SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
-                                    move |el, p| {
-                                        let swell_x = (1.0 - p) * -2.5;
-                                        let swell_y = (1.0 - p) * -2.0;
-                                        el.left(px(left_px - swell_x))
-                                            .top(px(top_px - swell_y))
-                                            .w(px((lens_w + swell_x * 2.0).max(20.0)))
-                                            .h(px((CAT_LENS_HEIGHT + swell_y * 2.0).max(20.0)))
-                                            .opacity((p * 2.2).clamp(0.0, 1.0))
-                                    },
-                                ),
-                        )
+                        el.child(glass_snell_droplet_layer(
+                            "cat-snell-pop",
+                            cx_pos,
+                            top_px,
+                            lens_w,
+                            CAT_LENS_HEIGHT,
+                            lens_img,
+                        ))
                     }),
             );
 

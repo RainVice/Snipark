@@ -1147,12 +1147,15 @@ fn render_realtime_window_glass_bgra(
 }
 
 /// Synthesizes an Apple iOS 26 / macOS 26 Liquid Glass lens droplet for segmented controls and
-/// the MainPanel category strip:
+/// Synthesizes the Apple Liquid Glass dragging pill/droplet for segmented controls, tool tracks,
+/// and the MainPanel category strip:
 /// - When `strip_rgba` is `Some`: runs [`render_snell_lens_image`] directly over the captured
 ///   real UI track pixels (`alpha == 255` inside the droplet, continuous Snell's-law edge bending,
 ///   RGB chromatic dispersion, top-left Fresnel specular crescent, and bottom internal caustic).
-///   Center lens curvature (`dome_mag`) scales smoothly with `settings.refraction` (`0%` → `1.00×`
-///   flat glass, default `74%` → `~1.10×` Apple convex lens, `100%` → `~1.136×` matching `v0.1.2`).
+///   When `center_magnify` is `true`, center curvature (`dome_mag`) scales smoothly with
+///   `settings.refraction` (`0%` → `1.00×`, default `74%` → `~1.10×`, `100%` → `~1.136×`).
+///   When `center_magnify` is `false`, `dome_mag` is locked to `1.00` (**zero magnifying-glass
+///   center zoom** while retaining full crystal-clear curved-rim Snell Liquid Glass refraction).
 /// - When `strip_rgba` is `None` (macOS/Linux fallback): renders the sleek translucent behind-text
 ///   capsule via [`render_liquid_glass_capsule_image`].
 /// - Returns `None` when `settings.engine == GlassEngine::Solid`.
@@ -1168,6 +1171,7 @@ pub fn synthesize_segmented_lens_droplet(
     is_dark: bool,
     accent_rgb: Option<[u8; 3]>,
     settings: &GlassSettings,
+    center_magnify: bool,
 ) -> Option<Arc<RenderImage>> {
     if settings.engine == GlassEngine::Solid || lens_w <= 4.0 || lens_h <= 4.0 {
         return None;
@@ -1177,7 +1181,11 @@ pub fn synthesize_segmented_lens_droplet(
     let refract_frac = cfg.refraction as f32 / 100.0;
     let refract_strength = 0.65 + refract_frac * 0.65;
     let dispersion_strength = 0.50 + (cfg.dispersion as f32 / 100.0) * 0.90;
-    let dome_mag = (1.0 - refract_frac * 0.12).clamp(0.88, 1.0);
+    let dome_mag = if center_magnify {
+        (1.0 - refract_frac * 0.12).clamp(0.88, 1.0)
+    } else {
+        1.0
+    };
 
     if let Some(strip) = strip_rgba {
         let sw = strip.width as usize;
@@ -1624,32 +1632,6 @@ pub(crate) fn render_exterior_selection_shadow_bgra(
     out_bgra
 }
 
-/// Synthesizes a strictly non-magnifying (`1.00×`, zero dome zoom) translucent Liquid Glass
-/// sliding/dragging capsule for floating capture toolbars and segmented controls.
-/// Returns `None` when `settings.engine == GlassEngine::Solid`.
-pub fn synthesize_non_magnifying_glass_capsule(
-    lens_w: f32,
-    lens_h: f32,
-    is_dark: bool,
-    accent_rgb: Option<[u8; 3]>,
-    settings: &GlassSettings,
-) -> Option<Arc<RenderImage>> {
-    if settings.engine == GlassEngine::Solid || lens_w <= 4.0 || lens_h <= 4.0 {
-        return None;
-    }
-    let cfg = settings.clamped();
-    let refract_frac = cfg.refraction as f32 / 100.0;
-    render_liquid_glass_capsule_image(
-        lens_w,
-        lens_h,
-        is_dark,
-        accent_rgb,
-        cfg.engine,
-        0.55 + refract_frac * 0.55,
-        0.35 + (cfg.dispersion as f32 / 100.0) * 0.70,
-    )
-}
-
 /// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex Liquid Glass lens droplet over
 /// a mathematically synthesized rounded toggle switch track (`blue`/`grey`, subtle `|`/`O` glyph,
 /// and card backdrop) so dragging on every OS magnifies & optically bends the switch track.
@@ -1761,10 +1743,14 @@ pub fn synthesize_switch_lens_droplet(
     )
 }
 
-/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law convex Liquid Glass lens droplet over
-/// a mathematically synthesized `6px` rounded slider bar + vibrant blue fill up to `ratio` + card
-/// backdrop so scrubbing on every OS magnifies & optically bends the blue bar inside the droplet.
-/// Returns `None` when `settings.engine == GlassEngine::Solid`.
+/// Synthesizes a true Apple iOS 26 / macOS 26 Snell's-law Liquid Glass water droplet over a
+/// `6px` rounded slider bar + vibrant blue fill up to `ratio`.
+/// - When `backdrop_strip` is `Some((strip, strip_w, strip_h, pad_l, pad_t))`, samples the real
+///   frosted Liquid Glass dock surface behind the slider so there is zero mismatched card rectangle.
+/// - When `center_magnify` is `false`, locks `dome_mag = 1.0` (zero magnifying-glass center zoom
+///   while preserving full crystal-clear curved-rim Snell refraction of the blue bar).
+/// - Returns `None` when `settings.engine == GlassEngine::Solid`.
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_slider_lens_droplet(
     track_w: f32,
     track_h: f32,
@@ -1773,6 +1759,8 @@ pub fn synthesize_slider_lens_droplet(
     lens_h: f32,
     is_dark: bool,
     settings: &GlassSettings,
+    backdrop_strip: Option<(&BackdropRgba, f32, f32, f32, f32)>,
+    center_magnify: bool,
 ) -> Option<Arc<RenderImage>> {
     if settings.engine == GlassEngine::Solid
         || track_w <= 4.0
@@ -1786,6 +1774,7 @@ pub fn synthesize_slider_lens_droplet(
     let cfg = settings.clamped();
     let refract_strength = (0.75 + (cfg.refraction as f32 / 100.0) * 0.55) * 1.18;
     let dispersion_strength = 0.55 + (cfg.dispersion as f32 / 100.0) * 0.85;
+    let dome_mag = if center_magnify { 0.88 } else { 1.0 };
 
     let ratio_c = ratio.clamp(0.0, 1.0);
     let center_x = track_w * ratio_c;
@@ -1808,6 +1797,28 @@ pub fn synthesize_slider_lens_droplet(
         0.0
     };
 
+    let valid_strip = backdrop_strip.and_then(|(strip, strip_w, strip_h, pad_l, pad_t)| {
+        let sw = strip.width as usize;
+        let sh = strip.height as usize;
+        let min_bytes = sw.checked_mul(sh)?.checked_mul(4)?;
+        (sw >= 2
+            && sh >= 2
+            && strip.rgba.len() >= min_bytes
+            && strip_w.is_finite()
+            && strip_h.is_finite()
+            && strip_w > 1.0
+            && strip_h > 1.0)
+            .then_some((
+                strip.rgba.as_slice(),
+                sw,
+                sh,
+                sw as f32 / strip_w,
+                sh as f32 / strip_h,
+                pad_l,
+                pad_t,
+            ))
+    });
+
     render_snell_lens_image(
         center_x,
         center_y,
@@ -1817,7 +1828,7 @@ pub fn synthesize_slider_lens_droplet(
         cfg.engine,
         refract_strength,
         dispersion_strength,
-        0.88,
+        dome_mag,
         |lx, ly| {
             let sd_bg = sd_round_box(
                 lx - track_w * 0.5,
@@ -1827,7 +1838,46 @@ pub fn synthesize_slider_lens_droplet(
                 bar_half_h,
             );
             let bg_cov = smoothstep(0.50, -0.50, sd_bg);
-            let mut col = lerp3(card_col, bar_bg_col, bg_cov);
+            let bg_sample = if let Some((data, sw, sh, sx, sy, pad_l, pad_t)) = valid_strip {
+                let dy = ly - center_y;
+                let band = bar_half_h + 1.5;
+                if dy.abs() < band {
+                    // Reconstruct clean bar-free frosted dock surface from pixels immediately
+                    // above and below the 6px groove so dragging left never ghosts the initial
+                    // Frame-2 blue fill bar.
+                    let clean_off = bar_half_h + 3.5;
+                    let top_s = sample_bilinear_rgba_255(
+                        data,
+                        sw,
+                        sh,
+                        (lx + pad_l) * sx,
+                        (center_y - clean_off + pad_t) * sy,
+                    );
+                    let bot_s = sample_bilinear_rgba_255(
+                        data,
+                        sw,
+                        sh,
+                        (lx + pad_l) * sx,
+                        (center_y + clean_off + pad_t) * sy,
+                    );
+                    let vt = ((dy + clean_off) / (clean_off * 2.0)).clamp(0.0, 1.0);
+                    lerp3(top_s, bot_s, vt)
+                } else {
+                    sample_bilinear_rgba_255(data, sw, sh, (lx + pad_l) * sx, (ly + pad_t) * sy)
+                }
+            } else {
+                card_col
+            };
+            let groove_col = if valid_strip.is_some() {
+                if is_dark {
+                    lerp3(bg_sample, [255.0, 255.0, 255.0], 0.16)
+                } else {
+                    lerp3(bg_sample, [15.0, 23.0, 42.0], 0.14)
+                }
+            } else {
+                bar_bg_col
+            };
+            let mut col = lerp3(bg_sample, groove_col, bg_cov);
 
             if fill_w > 0.0 && bg_cov > 0.005 {
                 let half_fw = fill_w * 0.5;
@@ -3207,6 +3257,7 @@ mod tests {
                     is_dark,
                     Some([225, 29, 72]),
                     &cfg,
+                    true,
                 )
                 .expect("Liquid Glass capsule fallback");
                 let sz = capsule.size(0);
@@ -3288,6 +3339,7 @@ mod tests {
             true,
             None,
             &high_cfg,
+            true,
         )
         .expect("real Snell lens");
         let snell_flat = synthesize_segmented_lens_droplet(
@@ -3301,6 +3353,7 @@ mod tests {
             true,
             None,
             &flat_cfg,
+            true,
         )
         .expect("flat Snell lens");
         let sz = snell_high.size(0);
@@ -3323,6 +3376,82 @@ mod tests {
             "refraction setting must visibly modulate Snell rim bend / dome curvature"
         );
 
+        // Non-magnifying mode (`center_magnify = false`, used by Capture toolbar) MUST preserve
+        // exact 1.00x center geometry (zero magnifying-glass zoom) while still refracting the rim!
+        let mut stripe_rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if x < 58 {
+                    stripe_rgba[idx] = 220;
+                    stripe_rgba[idx + 1] = 40;
+                    stripe_rgba[idx + 2] = 60;
+                } else if x == 89 || x == 90 {
+                    // Sharp green marker at logical offset +9..+10 inside the flat core
+                    stripe_rgba[idx] = 20;
+                    stripe_rgba[idx + 1] = 230;
+                    stripe_rgba[idx + 2] = 40;
+                } else {
+                    stripe_rgba[idx] = 20;
+                    stripe_rgba[idx + 1] = 110;
+                    stripe_rgba[idx + 2] = 220;
+                }
+                stripe_rgba[idx + 3] = 255;
+            }
+        }
+        let stripe_strip = BackdropRgba {
+            width: w,
+            height: h,
+            rgba: stripe_rgba,
+        };
+        let snell_1x_high = synthesize_segmented_lens_droplet(
+            Some(&stripe_strip),
+            160.0,
+            48.0,
+            80.0,
+            24.0,
+            68.0,
+            34.0,
+            false,
+            None,
+            &high_cfg,
+            false,
+        )
+        .expect("1x Snell high lens");
+        let snell_1x_flat = synthesize_segmented_lens_droplet(
+            Some(&stripe_strip),
+            160.0,
+            48.0,
+            80.0,
+            24.0,
+            68.0,
+            34.0,
+            false,
+            None,
+            &flat_cfg,
+            false,
+        )
+        .expect("1x Snell flat lens");
+        let b_1x_high = snell_1x_high.as_bytes(0).expect("1x high bytes");
+        let b_1x_flat = snell_1x_flat.as_bytes(0).expect("1x flat bytes");
+        // At logical offset +9.5 (physical +19 from center): 1.00x non-magnifying center keeps the
+        // green marker locked at exact +9.5px (G >> B in BGRA)!
+        let core_x = sz.width.0 as usize / 2 + 19;
+        let core_idx = ((sz.height.0 as usize / 2) * sz.width.0 as usize + core_x) * 4;
+        assert!(
+            b_1x_high[core_idx + 1] > b_1x_high[core_idx].saturating_add(40),
+            "center_magnify=false must preserve exact 1.00x center coordinates without zoom (B={}, G={}, R={})",
+            b_1x_high[core_idx],
+            b_1x_high[core_idx + 1],
+            b_1x_high[core_idx + 2],
+        );
+        // Meanwhile the curved outer meniscus rim STILL visibly bends with Snell refraction!
+        assert_ne!(
+            &b_1x_high[rim_idx..rim_idx + 3],
+            &b_1x_flat[rim_idx..rim_idx + 3],
+            "center_magnify=false must keep real Snell curved-rim Liquid Glass refraction"
+        );
+
         let solid = GlassSettings {
             engine: GlassEngine::Solid,
             ..GlassSettings::default()
@@ -3339,6 +3468,7 @@ mod tests {
                 false,
                 None,
                 &solid,
+                false,
             )
             .is_none()
         );
@@ -3404,9 +3534,10 @@ mod tests {
                 ..GlassSettings::default()
             };
             for is_dark in [false, true] {
-                let mid =
-                    synthesize_slider_lens_droplet(172.0, 28.0, 0.5, 36.0, 22.0, is_dark, &cfg)
-                        .expect("slider mid droplet");
+                let mid = synthesize_slider_lens_droplet(
+                    172.0, 28.0, 0.5, 36.0, 22.0, is_dark, &cfg, None, true,
+                )
+                .expect("slider mid droplet");
                 let sz = mid.size(0);
                 let bytes = mid.as_bytes(0).expect("slider bytes");
                 assert_eq!(bytes[3], 0);
@@ -3423,27 +3554,89 @@ mod tests {
                 let right_blue_delta = bytes[right_idx] as i32 - bytes[right_idx + 2] as i32;
                 assert!(
                     left_blue_delta > right_blue_delta + 35,
-                    "slider droplet left side should magnify blue fill bar vs right grey track (left B-R={left_blue_delta}, right B-R={right_blue_delta})"
+                    "slider droplet left side should refract blue fill bar vs right grey track (left B-R={left_blue_delta}, right B-R={right_blue_delta})"
                 );
 
                 // Endpoints 0.0 and 1.0 must synthesize cleanly
                 assert!(
-                    synthesize_slider_lens_droplet(172.0, 28.0, 0.0, 36.0, 22.0, is_dark, &cfg)
-                        .is_some()
+                    synthesize_slider_lens_droplet(
+                        172.0, 28.0, 0.0, 36.0, 22.0, is_dark, &cfg, None, true,
+                    )
+                    .is_some()
                 );
                 assert!(
-                    synthesize_slider_lens_droplet(172.0, 28.0, 1.0, 36.0, 22.0, is_dark, &cfg)
-                        .is_some()
+                    synthesize_slider_lens_droplet(
+                        172.0, 28.0, 1.0, 36.0, 22.0, is_dark, &cfg, None, true,
+                    )
+                    .is_some()
                 );
             }
         }
+
+        // Captured frosted dock backdrop (`Some(strip)`) with stale blue pixels along the center
+        // groove MUST reconstruct the clean warm dock surface on the unfilled right side when
+        // dragged left (`center_magnify = false`, Capture SizeSlider).
+        let sw = 120u32;
+        let sh = 40u32;
+        let mut s_rgba = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let idx = ((y * sw + x) as usize) * 4;
+                if (17..=23).contains(&y) {
+                    // Simulated stale initial blue bar across entire groove
+                    s_rgba[idx] = 37;
+                    s_rgba[idx + 1] = 99;
+                    s_rgba[idx + 2] = 235;
+                } else {
+                    // Clean warm frosted dock backdrop above and below the bar
+                    s_rgba[idx] = 230;
+                    s_rgba[idx + 1] = 215;
+                    s_rgba[idx + 2] = 200;
+                }
+                s_rgba[idx + 3] = 255;
+            }
+        }
+        let dock_strip = BackdropRgba {
+            width: sw,
+            height: sh,
+            rgba: s_rgba,
+        };
+        let cfg = GlassSettings::default();
+        let cap_slider = synthesize_slider_lens_droplet(
+            104.0,
+            24.0,
+            0.35,
+            36.0,
+            24.0,
+            false,
+            &cfg,
+            Some((&dock_strip, 120.0, 40.0, 8.0, 8.0)),
+            false,
+        )
+        .expect("capture slider droplet over frosted dock strip");
+        let sz = cap_slider.size(0);
+        let bytes = cap_slider.as_bytes(0).expect("cap slider bytes");
+        let w = sz.width.0 as usize;
+        let cy = sz.height.0 as usize / 2;
+        let cx = w / 2;
+        let left_idx = (cy * w + (cx - 10)) * 4;
+        let right_idx = (cy * w + (cx + 10)) * 4;
+        let left_blue_delta = bytes[left_idx] as i32 - bytes[left_idx + 2] as i32;
+        let right_blue_delta = bytes[right_idx] as i32 - bytes[right_idx + 2] as i32;
+        assert!(
+            left_blue_delta > right_blue_delta + 50,
+            "captured slider droplet must show live blue fill on left without ghosting stale blue on right (left B-R={left_blue_delta}, right B-R={right_blue_delta})"
+        );
 
         let solid = GlassSettings {
             engine: GlassEngine::Solid,
             ..GlassSettings::default()
         };
         assert!(
-            synthesize_slider_lens_droplet(172.0, 28.0, 0.5, 36.0, 22.0, false, &solid).is_none()
+            synthesize_slider_lens_droplet(
+                172.0, 28.0, 0.5, 36.0, 22.0, false, &solid, None, false,
+            )
+            .is_none()
         );
     }
 
@@ -3511,9 +3704,6 @@ mod tests {
             ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
         assert_eq!(bytes[center_idx + 3], 255);
 
-        assert!(
-            synthesize_non_magnifying_glass_capsule(44.0, 30.0, true, None, &settings).is_some()
-        );
         let solid = GlassSettings {
             engine: GlassEngine::Solid,
             ..settings

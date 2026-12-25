@@ -203,9 +203,9 @@ pub fn glass_resting_pill(
         .into_any_element()
 }
 
-/// Renders the shared strictly non-magnifying (`1.00×`, zero dome zoom) translucent Liquid Glass
-/// dragging capsule with `SPRING_GLASS_PRESS` elastic pop-in and `LENS_SHADOW_PAD` soft drop shadow.
-/// Positioned behind crisp `1.0×` icons/labels so text and glyphs are never distorted or clipped.
+/// Renders the shared behind-text translucent Liquid Glass dragging capsule (used on macOS/Linux
+/// when own-window strip capture is unavailable) with `SPRING_GLASS_PRESS` elastic pop-in and
+/// `LENS_SHADOW_PAD` soft drop shadow.
 #[allow(clippy::too_many_arguments)]
 pub fn glass_drag_capsule_layer(
     spring_id: impl Into<SharedString>,
@@ -247,9 +247,54 @@ pub fn glass_drag_capsule_layer(
         .into_any_element()
 }
 
-/// Renders the shared Settings-page Liquid Glass slider interior (centered 6px rounded bar +
+/// Renders the shared Settings-page real crystal-clear Snell's-law Liquid Glass water droplet
+/// **ON TOP OF** track icons, text labels, or slider bars (reused identically by Settings
+/// `segmented_control`, Clipboard category strip, and Capture tool track / property pills / slider).
+#[allow(clippy::too_many_arguments)]
+pub fn glass_snell_droplet_layer(
+    spring_id: impl Into<SharedString>,
+    center_x: f32,
+    top_px: f32,
+    lens_w: f32,
+    lens_h: f32,
+    droplet_img: Arc<RenderImage>,
+) -> AnyElement {
+    let left_px = center_x - lens_w * 0.5;
+    div()
+        .absolute()
+        .left(px(left_px))
+        .top(px(top_px))
+        .w(px(lens_w))
+        .h(px(lens_h))
+        .child(
+            div()
+                .absolute()
+                .left(px(-LENS_SHADOW_PAD))
+                .right(px(-LENS_SHADOW_PAD))
+                .top(px(-LENS_SHADOW_PAD))
+                .bottom(px(-LENS_SHADOW_PAD))
+                .child(img(droplet_img).size_full().object_fit(ObjectFit::Fill)),
+        )
+        .with_spring(
+            spring_id.into(),
+            SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
+            move |el, p| {
+                let swell_x = (1.0 - p) * -2.5;
+                let swell_y = (1.0 - p) * -2.0;
+                el.left(px(left_px - swell_x))
+                    .top(px(top_px - swell_y))
+                    .w(px((lens_w + swell_x * 2.0).max(20.0)))
+                    .h(px((lens_h + swell_y * 2.0).max(18.0)))
+                    .opacity((p * 2.2).clamp(0.0, 1.0))
+            },
+        )
+        .into_any_element()
+}
+
+/// Renders the shared Settings-page Liquid Glass slider interior (centered rounded bar +
 /// `SPRING_SLIDE_CAPSULE` blue accent fill + 100% opaque white pearl resting knob with
-/// `SPRING_GLASS_PRESS` swell-out on drag + optional non-magnifying crystal thumb capsule).
+/// `SPRING_GLASS_PRESS` swell-out on drag + real Snell's-law crystal Liquid Glass water droplet
+/// mounted ON TOP of the bar while dragging).
 #[allow(clippy::too_many_arguments)]
 pub fn glass_slider_visual(
     id_prefix: &str,
@@ -258,9 +303,12 @@ pub fn glass_slider_visual(
     bar_h: f32,
     knob_w: f32,
     knob_h: f32,
+    lens_w: f32,
+    lens_h: f32,
     live_ratio: f32,
     is_dragging: bool,
-    drag_capsule: Option<Arc<RenderImage>>,
+    hide_rest_knob: bool,
+    drag_droplet: Option<Arc<RenderImage>>,
     palette: &GlassControlPalette,
 ) -> AnyElement {
     let ratio = live_ratio.clamp(0.0, 1.0);
@@ -271,7 +319,7 @@ pub fn glass_slider_visual(
     } else {
         SpringPlayback::Running
     };
-    let hide_knob = is_dragging && drag_capsule.is_some();
+    let hide_knob = is_dragging && (hide_rest_knob || drag_droplet.is_some());
 
     let knob_body = if palette.is_glass {
         div()
@@ -306,10 +354,8 @@ pub fn glass_slider_visual(
             .into_any_element()
     };
 
-    let drag_w = (knob_w + 8.0).max(26.0);
-    let drag_h = (knob_h + 6.0).max(20.0);
-    let drag_center_x = (thumb_target_x + knob_w * 0.5).clamp(drag_w * 0.5, track_w - drag_w * 0.5);
-    let drag_top = (track_h - drag_h) * 0.5;
+    let drag_center_x = (track_w * ratio).clamp(0.0, track_w);
+    let drag_top = (track_h - lens_h) * 0.5;
 
     div()
         .relative()
@@ -356,15 +402,15 @@ pub fn glass_slider_visual(
                     move |el, x| el.left(px(x.clamp(0.0, max_thumb_x))),
                 ),
         )
-        // Strictly 1.00× non-magnifying translucent crystal thumb while dragging
-        .when_some(drag_capsule, |el, cap| {
-            el.child(glass_drag_capsule_layer(
-                format!("{id_prefix}-drag-pop"),
+        // Real crystal-clear Snell Liquid Glass water droplet ON TOP of the blue bar!
+        .when_some(drag_droplet, |el, droplet| {
+            el.child(glass_snell_droplet_layer(
+                format!("{id_prefix}-snell-pop"),
                 drag_center_x,
                 drag_top,
-                drag_w,
-                drag_h,
-                cap,
+                lens_w,
+                lens_h,
+                droplet,
             ))
         })
         .into_any_element()

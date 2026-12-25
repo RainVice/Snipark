@@ -35,7 +35,7 @@ use crate::shared::event_wake::{
     drop_render_image, format_bytes, keystroke_to_chord, replace_render_image,
 };
 use crate::shared::glass_controls::{
-    GlassControlPalette, glass_drag_capsule_layer, glass_resting_pill,
+    GlassControlPalette, glass_drag_capsule_layer, glass_resting_pill, glass_snell_droplet_layer,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
@@ -4151,6 +4151,7 @@ fn segmented_control(
                             theme.is_dark,
                             None,
                             &glass,
+                            true,
                         );
                         seg.lens_key = Some(key);
                     }
@@ -4455,40 +4456,17 @@ fn segmented_control(
                 })
                 // Single-layer razor-sharp 1.0x text labels
                 .child(items_row)
-                // Real Snell's-law refraction droplet ON TOP of text (Windows penetration ON/OFF)
+                // Real Snell's-law refraction droplet ON TOP of text (shared with Clipboard & Capture!)
                 .when_some(top_snell_lens, |el, (cx_pos, lens_w, lens_arc, _)| {
-                    let left_px = cx_pos - lens_w * 0.5;
                     let top_px = (SEG_ITEM_H - SEG_LENS_H) * 0.5;
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(left_px))
-                            .top(px(top_px))
-                            .w(px(lens_w))
-                            .h(px(SEG_LENS_H))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(-LENS_SHADOW_PAD))
-                                    .right(px(-LENS_SHADOW_PAD))
-                                    .top(px(-LENS_SHADOW_PAD))
-                                    .bottom(px(-LENS_SHADOW_PAD))
-                                    .child(img(lens_arc).size_full().object_fit(ObjectFit::Fill)),
-                            )
-                            .with_spring(
-                                gpui::SharedString::from(format!("seg-snell-pop-{control_id}")),
-                                SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
-                                move |el, p| {
-                                    let swell_x = (1.0 - p) * -2.5;
-                                    let swell_y = (1.0 - p) * -2.0;
-                                    el.left(px(left_px - swell_x))
-                                        .top(px(top_px - swell_y))
-                                        .w(px((lens_w + swell_x * 2.0).max(20.0)))
-                                        .h(px((SEG_LENS_H + swell_y * 2.0).max(20.0)))
-                                        .opacity((p * 2.2).clamp(0.0, 1.0))
-                                },
-                            ),
-                    )
+                    el.child(glass_snell_droplet_layer(
+                        format!("seg-snell-pop-{control_id}"),
+                        cx_pos,
+                        top_px,
+                        lens_w,
+                        SEG_LENS_H,
+                        lens_arc,
+                    ))
                 }),
         )
         .into_any_element()
@@ -4970,6 +4948,8 @@ fn glass_param_row(
                             SLIDER_GLASS_LENS_H,
                             theme.is_dark,
                             &glass,
+                            None,
+                            true,
                         );
                         s.lens_key = Some(key);
                     }

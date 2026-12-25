@@ -8,6 +8,7 @@ use gpui::{
     SharedString, SpringAnimation, Subscription, Task, Window, WindowControlArea, canvas, div, img,
     point, prelude::*, px, rgb, rgba,
 };
+use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
     AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind,
     AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DEFAULT_PALETTE, DisplaySnapshot,
@@ -21,17 +22,20 @@ use snipark_domain::{
     CaptureSettings, EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode,
 };
 use snipark_i18n::{TextKey, t};
+use snipark_platform::{BackdropRgba, capture_own_window_region_rgba};
 
 use crate::capture::controller::CaptureCoordinator;
 use crate::shared::config_store::{DismissPanel, resolve_adaptive_panel_dark};
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image, replace_render_image};
 use crate::shared::glass_controls::{
     GlassControlPalette, glass_drag_capsule_layer, glass_resting_pill, glass_slider_visual,
+    glass_snell_droplet_layer,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     SPRING_POPOVER_ENTER, compute_segment_drag_geometry, synthesize_dock_glass_surface,
-    synthesize_exterior_selection_shadow, synthesize_non_magnifying_glass_capsule,
+    synthesize_exterior_selection_shadow, synthesize_segmented_lens_droplet,
+    synthesize_slider_lens_droplet,
 };
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::ThemeTokens;
@@ -45,7 +49,16 @@ pub const EDITOR_GLASS_PAD: f32 = 14.0;
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 10.0;
 const HANDLE_VISUAL_SIZE: f32 = 8.0;
 const DOCK_GLASS_PAD: f32 = 16.0;
+const CAPTURE_STRIP_PAD: f32 = 10.0;
+const SLIDER_STRIP_PAD: f32 = 8.0;
 const TOOL_TRACK_H: f32 = 34.0;
+const TOOL_LENS_H: f32 = 36.0;
+const SEG_LENS_H: f32 = 32.0;
+const SLIDER_BAR_H: f32 = 6.0;
+const SLIDER_KNOB_W: f32 = 22.0;
+const SLIDER_KNOB_H: f32 = 14.0;
+const SLIDER_LENS_W: f32 = 36.0;
+const SLIDER_LENS_H: f32 = 24.0;
 const TOOL_SLOT_SINGLE_W: f32 = 32.0;
 const TOOL_SLOT_DROP_W: f32 = 42.0;
 const TOOL_SLOT_GAP: f32 = 2.0;
@@ -84,7 +97,30 @@ enum OverlayDrag {
     },
 }
 
-#[derive(Debug, Clone)]
+/// Real Settings-page 2-frame track strip capture + synthesized Snell's-law Liquid Glass water
+/// droplet cache attached to an active `CaptureUiDrag` (`ToolTrack`, `Segment`, or `SizeSlider`).
+#[derive(Clone, Default)]
+struct UiStripLensState {
+    drag_epoch: u64,
+    strip_capture_pending: bool,
+    strip: Option<BackdropRgba>,
+    strip_w: f32,
+    strip_h: f32,
+    pad_l: f32,
+    pad_t: f32,
+    lens_key: Option<(i32, i32, bool, bool, GlassSettings)>,
+    lens_img: Option<Arc<RenderImage>>,
+}
+
+impl UiStripLensState {
+    fn release(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        drop_render_image(&mut self.lens_img, window, cx);
+        self.lens_key = None;
+        self.strip = None;
+    }
+}
+
+#[derive(Clone)]
 enum CaptureUiDrag {
     None,
     ToolTrack {
@@ -97,6 +133,7 @@ enum CaptureUiDrag {
         pill_w: f32,
         moved: bool,
         clicked_caret: bool,
+        lens: UiStripLensState,
     },
     Segment {
         control_id: &'static str,
@@ -108,6 +145,7 @@ enum CaptureUiDrag {
         center_x: f32,
         pill_w: f32,
         moved: bool,
+        lens: UiStripLensState,
     },
     SizeSlider {
         tool: AnnotationTool,
@@ -117,7 +155,28 @@ enum CaptureUiDrag {
         max_val: f32,
         step: f32,
         current_ratio: f32,
+        lens: UiStripLensState,
     },
+}
+
+impl CaptureUiDrag {
+    fn lens_state(&self) -> Option<&UiStripLensState> {
+        match self {
+            Self::None => None,
+            Self::ToolTrack { lens, .. }
+            | Self::Segment { lens, .. }
+            | Self::SizeSlider { lens, .. } => Some(lens),
+        }
+    }
+
+    fn lens_state_mut(&mut self) -> Option<&mut UiStripLensState> {
+        match self {
+            Self::None => None,
+            Self::ToolTrack { lens, .. }
+            | Self::Segment { lens, .. }
+            | Self::SizeSlider { lens, .. } => Some(lens),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1460,10 +1519,9 @@ pub struct CaptureOverlayView {
     prop_dock_glass: CachedDockGlass,
     side_dock_glass: CachedDockGlass,
     dropdown_glass: CachedDockGlass,
-    drag_capsule_img: Option<Arc<RenderImage>>,
-    drag_capsule_key: Option<(i32, i32, bool, GlassSettings)>,
     sel_shadow_img: Option<(Arc<RenderImage>, f32, f32, f32)>,
     sel_shadow_key: Option<(i32, i32, i32, i32)>,
+    ui_drag_epoch: u64,
     ui_drag: CaptureUiDrag,
     hover_cursor: CursorStyle,
     wheel_hud_task: Option<Task<()>>,
@@ -1544,10 +1602,9 @@ impl CaptureOverlayView {
             prop_dock_glass: CachedDockGlass::default(),
             side_dock_glass: CachedDockGlass::default(),
             dropdown_glass: CachedDockGlass::default(),
-            drag_capsule_img: None,
-            drag_capsule_key: None,
             sel_shadow_img: None,
             sel_shadow_key: None,
+            ui_drag_epoch: 0,
             ui_drag: CaptureUiDrag::None,
             hover_cursor: CursorStyle::Crosshair,
             wheel_hud_task: None,
@@ -1595,8 +1652,7 @@ impl CaptureOverlayView {
         self.prop_dock_glass.release(Some(window), cx);
         self.side_dock_glass.release(Some(window), cx);
         self.dropdown_glass.release(Some(window), cx);
-        drop_render_image(&mut self.drag_capsule_img, Some(window), cx);
-        self.drag_capsule_key = None;
+        self.clear_ui_drag(Some(window), cx);
         if let Some((old_sh, _, _, _)) = self.sel_shadow_img.take() {
             let mut opt = Some(old_sh);
             drop_render_image(&mut opt, Some(window), cx);
@@ -1777,31 +1833,89 @@ impl CaptureOverlayView {
         next
     }
 
-    fn resolve_drag_capsule_image(
+    fn clear_ui_drag(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(lens) = self.ui_drag.lens_state_mut() {
+            lens.release(window, cx);
+        }
+        self.ui_drag = CaptureUiDrag::None;
+    }
+
+    /// Initiates Settings-page 2-frame pill-free own-window strip capture (`BitBlt` via
+    /// `capture_own_window_region_rgba`, `capture_excluded = false` → zero `DwmFlush` flicker)
+    /// so Windows renders the real crystal-clear Snell's-law Liquid Glass water droplet ON TOP
+    /// of the tool icons, segmented text, or slider bar.
+    fn begin_ui_strip_capture(
         &mut self,
-        lens_w: f32,
-        lens_h: f32,
-        is_dark: bool,
-        glass: GlassSettings,
+        track_rect: Rect,
+        pad: f32,
+        is_glass: bool,
         window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Arc<RenderImage>> {
-        if glass.engine == GlassEngine::Solid {
-            return None;
+        cx: &mut Context<Self>,
+    ) -> UiStripLensState {
+        self.clear_ui_drag(Some(window), cx);
+        self.ui_drag_epoch = self.ui_drag_epoch.wrapping_add(1);
+        let drag_epoch = self.ui_drag_epoch;
+        let needs_capture = is_glass && cfg!(target_os = "windows");
+
+        let strip_x = (track_rect.origin.x - pad).max(0.0);
+        let strip_y = (track_rect.origin.y - pad).max(0.0);
+        let pad_l = track_rect.origin.x - strip_x;
+        let pad_t = track_rect.origin.y - strip_y;
+        let strip_w = track_rect.size.width + pad_l + pad;
+        let strip_h = track_rect.size.height + pad_t + pad;
+
+        if needs_capture {
+            let weak_self = cx.entity().downgrade();
+            let capture_rect = Rect::new(strip_x, strip_y, strip_w, strip_h);
+            // Wait 1 full present cycle so Frame 1 hides the resting pill/knob cleanly before
+            // capture_own_window_region_rgba grabs the real frosted track pixels.
+            window.on_next_frame(move |window, _cx| {
+                window.on_next_frame(move |window, cx| {
+                    let still_active = weak_self
+                        .read_with(cx, |this, _| {
+                            this.ui_drag
+                                .lens_state()
+                                .is_some_and(|st| st.drag_epoch == drag_epoch)
+                        })
+                        .unwrap_or(false);
+                    if !still_active {
+                        return;
+                    }
+                    let captured = HasWindowHandle::window_handle(window).ok().and_then(|raw| {
+                        capture_own_window_region_rgba(
+                            raw.as_raw(),
+                            0.0,
+                            window.scale_factor(),
+                            false,
+                            Some(capture_rect),
+                        )
+                    });
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if let Some(st) = this.ui_drag.lens_state_mut()
+                            && st.drag_epoch == drag_epoch
+                        {
+                            st.strip = captured;
+                            st.strip_capture_pending = false;
+                            st.lens_key = None;
+                            drop_render_image(&mut st.lens_img, Some(window), cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
         }
-        let key = (
-            lens_w.round() as i32,
-            lens_h.round() as i32,
-            is_dark,
-            glass.clamped(),
-        );
-        if self.drag_capsule_key == Some(key) && self.drag_capsule_img.is_some() {
-            return self.drag_capsule_img.clone();
+
+        UiStripLensState {
+            drag_epoch,
+            strip_capture_pending: needs_capture,
+            strip: None,
+            strip_w,
+            strip_h,
+            pad_l,
+            pad_t,
+            lens_key: None,
+            lens_img: None,
         }
-        let next = synthesize_non_magnifying_glass_capsule(lens_w, lens_h, is_dark, None, &glass);
-        replace_render_image(&mut self.drag_capsule_img, next.clone(), Some(window), cx);
-        self.drag_capsule_key = next.is_some().then_some(key);
-        next
     }
 
     /// Triggers a debounced off-UI-thread deep UIA/AX probe beneath `virt` inside the frontmost
@@ -2343,6 +2457,7 @@ impl CaptureOverlayView {
                 max_val,
                 step,
                 current_ratio,
+                ..
             } => {
                 let ratio = ((px_x - *track_left) / (*track_width).max(1.0)).clamp(0.0, 1.0);
                 if (ratio - *current_ratio).abs() > 0.002 {
@@ -2377,7 +2492,10 @@ impl CaptureOverlayView {
 
     fn handle_ui_drag_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_refresh_hold(cx);
-        let taken = std::mem::replace(&mut self.ui_drag, CaptureUiDrag::None);
+        let mut taken = std::mem::replace(&mut self.ui_drag, CaptureUiDrag::None);
+        if let Some(lens) = taken.lens_state_mut() {
+            lens.release(Some(window), cx);
+        }
         match taken {
             CaptureUiDrag::None => {}
             CaptureUiDrag::ToolTrack {
@@ -3374,7 +3492,7 @@ impl Drop for CaptureOverlayView {
         self.prop_dock_glass.image = None;
         self.side_dock_glass.image = None;
         self.dropdown_glass.image = None;
-        self.drag_capsule_img = None;
+        self.ui_drag = CaptureUiDrag::None;
         self.sel_shadow_img = None;
         self.editor_backdrop = None;
     }
@@ -4742,75 +4860,120 @@ impl Render for CaptureOverlayView {
             let ink_muted = main_pal.ink_muted;
             let hover_pill_bg = main_pal.hover_bg;
 
-            let track_left_abs = main_x + dock_px + 2.0;
+            let track_x = main_x + dock_px;
+            let track_y = main_y + (MAIN_DOCK_H - TOOL_TRACK_H) * 0.5;
+            let tool_track_rect = Rect::new(track_x, track_y, track_outer_w, TOOL_TRACK_H);
+            let track_left_abs = track_x + 2.0;
             let active_group_idx = active_tool.group().index();
-            let tool_drag_info = match &self.ui_drag {
+
+            struct ToolDragRender {
+                hover_idx: usize,
+                center_x: f32,
+                lens_w: f32,
+                lens: Option<Arc<RenderImage>>,
+                has_strip: bool,
+                hide_rest: bool,
+            }
+            let tool_drag_render: Option<ToolDragRender> = match &mut self.ui_drag {
                 CaptureUiDrag::ToolTrack {
                     hover_idx,
                     center_x,
                     pill_w,
-                    moved,
+                    lens,
                     ..
-                } => Some((*hover_idx, *center_x, *pill_w, *moved)),
+                } => {
+                    let lens_w = (*pill_w + 12.0).max(46.0);
+                    let has_strip = lens.strip.is_some();
+                    let hide_rest = is_glass
+                        && (lens.strip_capture_pending
+                            || has_strip
+                            || !cfg!(target_os = "windows"));
+                    let lens_img = if is_glass && !lens.strip_capture_pending {
+                        let strip_cx = lens.pad_l + 2.0 + *center_x;
+                        let strip_cy = lens.pad_t + TOOL_TRACK_H * 0.5;
+                        let key = (
+                            (strip_cx * 2.0).round() as i32,
+                            (lens_w * 2.0).round() as i32,
+                            has_strip,
+                            dock_dark,
+                            glass.clamped(),
+                        );
+                        if lens.lens_key != Some(key) {
+                            let next = synthesize_segmented_lens_droplet(
+                                lens.strip.as_ref(),
+                                lens.strip_w,
+                                lens.strip_h,
+                                strip_cx,
+                                strip_cy,
+                                lens_w,
+                                TOOL_LENS_H,
+                                dock_dark,
+                                None,
+                                &glass,
+                                false,
+                            );
+                            replace_render_image(&mut lens.lens_img, next, Some(window), cx);
+                            lens.lens_key = Some(key);
+                        }
+                        lens.lens_img.clone()
+                    } else {
+                        None
+                    };
+                    Some(ToolDragRender {
+                        hover_idx: *hover_idx,
+                        center_x: *center_x,
+                        lens_w,
+                        lens: lens_img,
+                        has_strip,
+                        hide_rest,
+                    })
+                }
                 _ => None,
             };
-            let tool_drag_capsule = if let Some((_, cx_pos, pw, _)) = tool_drag_info {
-                self.resolve_drag_capsule_image(
-                    pw + 4.0,
-                    TOOL_TRACK_H,
-                    dock_dark,
-                    glass,
-                    window,
-                    cx,
-                )
-                .map(|arc| (cx_pos, pw + 4.0, arc))
-            } else {
-                None
-            };
 
-            // 6a. Build Q-elastic draggable 8-slot Tool Group Track (shared Settings glass_controls!)
-            let mut tool_track = div()
-                .id("cap-tool-track")
-                .relative()
-                .w(px(track_outer_w))
-                .h(px(TOOL_TRACK_H))
-                .p(px(2.0))
-                .rounded_full()
-                .bg(main_pal.track_bg)
-                .flex()
-                .items_center();
-
-            let rest_slot_idx = tool_drag_info
-                .map(|(h, _, _, _)| h)
+            let dragging_tool = tool_drag_render.is_some();
+            let rest_slot_idx = tool_drag_render
+                .as_ref()
+                .map(|r| r.hover_idx)
                 .unwrap_or(active_group_idx);
             let (rest_x, rest_w) = tool_rects
                 .get(rest_slot_idx)
                 .copied()
                 .unwrap_or((0.0, slot_single_w));
+            let tool_top_px = (TOOL_TRACK_H - 4.0 - TOOL_LENS_H) * 0.5;
 
-            if annot_mode || tool_drag_info.is_some() {
-                let dragging_now = tool_drag_info.is_some();
-                let hide_rest = dragging_now && tool_drag_capsule.is_some();
-                tool_track = tool_track.child(glass_resting_pill(
+            let mut tool_inner = div()
+                .relative()
+                .h(px(TOOL_TRACK_H - 4.0))
+                .flex()
+                .items_center();
+
+            if annot_mode || dragging_tool {
+                let hide_rest = tool_drag_render.as_ref().is_some_and(|r| r.hide_rest);
+                tool_inner = tool_inner.child(glass_resting_pill(
                     "cap-tool-cap",
-                    rest_x + 2.0,
+                    rest_x,
                     rest_w,
                     TOOL_TRACK_H - 4.0,
-                    2.0,
-                    dragging_now,
+                    0.0,
+                    dragging_tool,
                     hide_rest,
                     &main_pal,
                 ));
             }
 
-            if let Some((cx_pos, lens_w, lens_arc)) = tool_drag_capsule {
-                tool_track = tool_track.child(glass_drag_capsule_layer(
+            // Fallback behind-icon capsule (macOS/Linux without own-window strip capture)
+            if let Some(ref td) = tool_drag_render
+                && !td.has_strip
+                && let Some(ref lens_arc) = td.lens
+            {
+                tool_inner = tool_inner.child(glass_drag_capsule_layer(
                     "cap-tool-drag-pop",
-                    2.0 + cx_pos,
-                    0.0,
-                    lens_w,
-                    TOOL_TRACK_H,
-                    lens_arc,
+                    td.center_x,
+                    tool_top_px,
+                    td.lens_w,
+                    TOOL_LENS_H,
+                    lens_arc.clone(),
                 ));
             }
 
@@ -4821,8 +4984,8 @@ impl Render for CaptureOverlayView {
                 let (slot_x, slot_w) = tool_rects[gidx];
                 let remembered = group_last_tool[gidx];
                 let is_open = open_tool_dropdown == Some(group);
-                let is_highlighted = match tool_drag_info {
-                    Some((h, _, _, _)) => h == gidx,
+                let is_highlighted = match tool_drag_render.as_ref() {
+                    Some(td) => td.hover_idx == gidx,
                     None => annot_mode && active_group_idx == gidx,
                 };
                 let ic = tool_icon(remembered);
@@ -4845,7 +5008,7 @@ impl Render for CaptureOverlayView {
                             .h(px(TOOL_TRACK_H - 4.0))
                             .rounded_full()
                             .hover(move |st| {
-                                if is_highlighted {
+                                if is_highlighted || dragging_tool {
                                     st
                                 } else {
                                     st.bg(hover_pill_bg)
@@ -4871,8 +5034,15 @@ impl Render for CaptureOverlayView {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                        cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
+                                            let lens = v.begin_ui_strip_capture(
+                                                tool_track_rect,
+                                                CAPTURE_STRIP_PAD,
+                                                is_glass,
+                                                window,
+                                                cx,
+                                            );
                                             v.ui_drag = CaptureUiDrag::ToolTrack {
                                                 track_left: track_left_abs,
                                                 rects: rects_for_main.clone(),
@@ -4883,6 +5053,7 @@ impl Render for CaptureOverlayView {
                                                 pill_w: slot_w,
                                                 moved: false,
                                                 clicked_caret: false,
+                                                lens,
                                             };
                                             cx.notify();
                                         }),
@@ -4900,8 +5071,15 @@ impl Render for CaptureOverlayView {
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                        cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
+                                            let lens = v.begin_ui_strip_capture(
+                                                tool_track_rect,
+                                                CAPTURE_STRIP_PAD,
+                                                is_glass,
+                                                window,
+                                                cx,
+                                            );
                                             v.ui_drag = CaptureUiDrag::ToolTrack {
                                                 track_left: track_left_abs,
                                                 rects: rects_for_caret.clone(),
@@ -4912,6 +5090,7 @@ impl Render for CaptureOverlayView {
                                                 pill_w: slot_w,
                                                 moved: false,
                                                 clicked_caret: true,
+                                                lens,
                                             };
                                             cx.notify();
                                         }),
@@ -4939,7 +5118,7 @@ impl Render for CaptureOverlayView {
                             .h(px(TOOL_TRACK_H - 4.0))
                             .rounded_full()
                             .hover(move |st| {
-                                if is_highlighted {
+                                if is_highlighted || dragging_tool {
                                     st
                                 } else {
                                     st.bg(hover_pill_bg)
@@ -4958,8 +5137,15 @@ impl Render for CaptureOverlayView {
                             }))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    let lens = v.begin_ui_strip_capture(
+                                        tool_track_rect,
+                                        CAPTURE_STRIP_PAD,
+                                        is_glass,
+                                        window,
+                                        cx,
+                                    );
                                     v.ui_drag = CaptureUiDrag::ToolTrack {
                                         track_left: track_left_abs,
                                         rects: rects_for_main.clone(),
@@ -4970,6 +5156,7 @@ impl Render for CaptureOverlayView {
                                         pill_w: slot_w,
                                         moved: false,
                                         clicked_caret: false,
+                                        lens,
                                     };
                                     cx.notify();
                                 }),
@@ -4978,7 +5165,36 @@ impl Render for CaptureOverlayView {
                     );
                 }
             }
-            tool_track = tool_track.child(slots_row);
+            tool_inner = tool_inner.child(slots_row);
+
+            // Real Settings-grade Snell's-law Liquid Glass water droplet ON TOP of icons
+            // (`center_magnify = false`: exact 1.00x crystal center + curved-rim Snell refraction!)
+            if let Some(td) = tool_drag_render
+                && td.has_strip
+                && let Some(lens_arc) = td.lens
+            {
+                tool_inner = tool_inner.child(glass_snell_droplet_layer(
+                    "cap-tool-snell-pop",
+                    td.center_x,
+                    tool_top_px,
+                    td.lens_w,
+                    TOOL_LENS_H,
+                    lens_arc,
+                ));
+            }
+
+            // 6a. Build Q-elastic draggable 8-slot Tool Group Track (shared Settings glass_controls!)
+            let tool_track = div()
+                .id("cap-tool-track")
+                .relative()
+                .w(px(track_outer_w))
+                .h(px(TOOL_TRACK_H))
+                .p(px(2.0))
+                .rounded_full()
+                .bg(main_pal.track_bg)
+                .flex()
+                .items_center()
+                .child(tool_inner);
 
             // 6b. Action cluster + refined pure-icon circular monochrome Copy button (ZERO divider lines!)
             let action_btn = |id: &'static str, ic: Icon, tint: Hsla, tip: TextKey| {
@@ -5359,24 +5575,73 @@ impl Render for CaptureOverlayView {
                 let p_hover = prop_pal.hover_bg;
                 let p_disabled = prop_pal.ink_disabled;
 
-                let seg_drag_info = match (&self.ui_drag, &seg_spec) {
+                struct SegDragRender {
+                    hover_idx: usize,
+                    center_x: f32,
+                    lens_w: f32,
+                    lens: Option<Arc<RenderImage>>,
+                    has_strip: bool,
+                    hide_rest: bool,
+                }
+                let seg_drag_render: Option<SegDragRender> = match (&mut self.ui_drag, &seg_spec) {
                     (
                         CaptureUiDrag::Segment {
                             control_id,
                             hover_idx,
                             center_x,
                             pill_w,
+                            lens,
                             ..
                         },
                         Some((spec_id, _, _)),
-                    ) if control_id == spec_id => Some((*hover_idx, *center_x, *pill_w)),
+                    ) if control_id == spec_id => {
+                        let lens_w = (*pill_w + 10.0).max(46.0);
+                        let has_strip = lens.strip.is_some();
+                        let hide_rest = is_glass
+                            && (lens.strip_capture_pending
+                                || has_strip
+                                || !cfg!(target_os = "windows"));
+                        let lens_img = if is_glass && !lens.strip_capture_pending {
+                            let strip_cx = lens.pad_l + 2.0 + *center_x;
+                            let strip_cy = lens.pad_t + 14.0;
+                            let key = (
+                                (strip_cx * 2.0).round() as i32,
+                                (lens_w * 2.0).round() as i32,
+                                has_strip,
+                                prop_dark,
+                                glass.clamped(),
+                            );
+                            if lens.lens_key != Some(key) {
+                                let next = synthesize_segmented_lens_droplet(
+                                    lens.strip.as_ref(),
+                                    lens.strip_w,
+                                    lens.strip_h,
+                                    strip_cx,
+                                    strip_cy,
+                                    lens_w,
+                                    SEG_LENS_H,
+                                    prop_dark,
+                                    None,
+                                    &glass,
+                                    false,
+                                );
+                                replace_render_image(&mut lens.lens_img, next, Some(window), cx);
+                                lens.lens_key = Some(key);
+                            }
+                            lens.lens_img.clone()
+                        } else {
+                            None
+                        };
+                        Some(SegDragRender {
+                            hover_idx: *hover_idx,
+                            center_x: *center_x,
+                            lens_w,
+                            lens: lens_img,
+                            has_strip,
+                            hide_rest,
+                        })
+                    }
                     _ => None,
-                };
-                let seg_drag_cap = if let Some((_, cx_pos, pw)) = seg_drag_info {
-                    self.resolve_drag_capsule_image(pw + 4.0, 28.0, prop_dark, glass, window, cx)
-                        .map(|arc| (cx_pos, pw + 4.0, arc))
-                } else {
-                    None
                 };
 
                 let mut prop_left = div().flex().items_center().gap(px(prop_gap));
@@ -5387,43 +5652,49 @@ impl Render for CaptureOverlayView {
                     let rects: Vec<(f32, f32)> = (0..count)
                         .map(|i| (i as f32 * seg_slot_w, seg_slot_w))
                         .collect();
+                    let seg_track_rect = Rect::new(
+                        cursor_x_in_prop,
+                        prop_y + (PROP_DOCK_H - 28.0) * 0.5,
+                        seg_track_w,
+                        28.0,
+                    );
                     let seg_track_left = cursor_x_in_prop + 2.0;
                     cursor_x_in_prop += seg_track_w + prop_gap;
 
-                    let display_idx = seg_drag_info.map(|(h, _, _)| h).unwrap_or(active_seg_idx);
+                    let display_idx = seg_drag_render
+                        .as_ref()
+                        .map(|r| r.hover_idx)
+                        .unwrap_or(active_seg_idx);
                     let (rx, rw) = rects[display_idx.min(count - 1)];
-                    let dragging_seg = seg_drag_info.is_some();
-                    let hide_seg_rest = dragging_seg && seg_drag_cap.is_some();
+                    let dragging_seg = seg_drag_render.is_some();
+                    let hide_seg_rest = seg_drag_render.as_ref().is_some_and(|r| r.hide_rest);
+                    let seg_top_px = (24.0 - SEG_LENS_H) * 0.5;
 
-                    let mut seg_track = div()
-                        .id(SharedString::from(format!("cap-seg-track-{seg_id}")))
-                        .relative()
-                        .w(px(seg_track_w))
-                        .h(px(28.0))
-                        .p(px(2.0))
-                        .rounded_full()
-                        .bg(prop_pal.track_bg)
-                        .flex()
-                        .items_center()
-                        .child(glass_resting_pill(
+                    let mut seg_inner = div().relative().h(px(24.0)).flex().items_center().child(
+                        glass_resting_pill(
                             &format!("cap-seg-{seg_id}"),
-                            rx + 2.0,
+                            rx,
                             rw,
                             24.0,
-                            2.0,
+                            0.0,
                             dragging_seg,
                             hide_seg_rest,
                             &prop_pal,
-                        ));
+                        ),
+                    );
 
-                    if let Some((cx_pos, lw, lens_arc)) = seg_drag_cap {
-                        seg_track = seg_track.child(glass_drag_capsule_layer(
+                    // Fallback behind-text capsule (macOS/Linux without own-window strip capture)
+                    if let Some(ref sd) = seg_drag_render
+                        && !sd.has_strip
+                        && let Some(ref lens_arc) = sd.lens
+                    {
+                        seg_inner = seg_inner.child(glass_drag_capsule_layer(
                             format!("cap-seg-drag-{seg_id}"),
-                            2.0 + cx_pos,
-                            0.0,
-                            lw,
-                            28.0,
-                            lens_arc,
+                            sd.center_x,
+                            seg_top_px,
+                            sd.lens_w,
+                            SEG_LENS_H,
+                            lens_arc.clone(),
                         ));
                     }
 
@@ -5450,9 +5721,16 @@ impl Render for CaptureOverlayView {
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                    cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         let (ix, iw) = rects_c[idx];
+                                        let lens = v.begin_ui_strip_capture(
+                                            seg_track_rect,
+                                            CAPTURE_STRIP_PAD,
+                                            is_glass,
+                                            window,
+                                            cx,
+                                        );
                                         v.ui_drag = CaptureUiDrag::Segment {
                                             control_id: seg_id,
                                             track_left: seg_track_left,
@@ -5463,6 +5741,7 @@ impl Render for CaptureOverlayView {
                                             center_x: ix + iw * 0.5,
                                             pill_w: iw,
                                             moved: false,
+                                            lens,
                                         };
                                         cx.notify();
                                     }),
@@ -5470,7 +5749,35 @@ impl Render for CaptureOverlayView {
                                 .child(lbl),
                         );
                     }
-                    seg_track = seg_track.child(seg_items);
+                    seg_inner = seg_inner.child(seg_items);
+
+                    // Real Settings-grade Snell's-law Liquid Glass water droplet ON TOP of labels
+                    // (`center_magnify = false`: exact 1.00x crystal center + curved-rim Snell refraction!)
+                    if let Some(sd) = seg_drag_render
+                        && sd.has_strip
+                        && let Some(lens_arc) = sd.lens
+                    {
+                        seg_inner = seg_inner.child(glass_snell_droplet_layer(
+                            format!("cap-seg-snell-{seg_id}"),
+                            sd.center_x,
+                            seg_top_px,
+                            sd.lens_w,
+                            SEG_LENS_H,
+                            lens_arc,
+                        ));
+                    }
+
+                    let mut seg_track = div()
+                        .id(SharedString::from(format!("cap-seg-track-{seg_id}")))
+                        .relative()
+                        .w(px(seg_track_w))
+                        .h(px(28.0))
+                        .p(px(2.0))
+                        .rounded_full()
+                        .bg(prop_pal.track_bg)
+                        .flex()
+                        .items_center()
+                        .child(seg_inner);
                     if active_tool == AnnotationTool::Magnifier {
                         seg_track = seg_track.on_scroll(cx.listener(|v, ev, window, cx| {
                             v.handle_tool_wheel(AnnotationTool::Magnifier, ev, window, cx);
@@ -5536,24 +5843,63 @@ impl Render for CaptureOverlayView {
                         AnnotationTool::Magnifier => magnifier_zoom,
                         _ => active_stroke,
                     };
-                    let dragging_slider = matches!(
-                        self.ui_drag,
-                        CaptureUiDrag::SizeSlider { tool, .. } if tool == st_tool
-                    );
-                    let ratio = match self.ui_drag {
-                        CaptureUiDrag::SizeSlider {
-                            tool,
-                            current_ratio,
-                            ..
-                        } if tool == st_tool => current_ratio,
-                        _ => ((cur_v - min_v) / (max_v - min_v).max(1.0)).clamp(0.0, 1.0),
-                    };
                     let slider_left_abs = cursor_x_in_prop;
-                    let slider_drag_cap = if dragging_slider {
-                        self.resolve_drag_capsule_image(26.0, 20.0, prop_dark, glass, window, cx)
-                    } else {
-                        None
-                    };
+                    let slider_track_rect = Rect::new(
+                        slider_left_abs,
+                        prop_y + (PROP_DOCK_H - 24.0) * 0.5,
+                        slider_w,
+                        24.0,
+                    );
+                    let rest_ratio = ((cur_v - min_v) / (max_v - min_v).max(1.0)).clamp(0.0, 1.0);
+                    let (dragging_slider, ratio, hide_rest_knob, slider_droplet) =
+                        match &mut self.ui_drag {
+                            CaptureUiDrag::SizeSlider {
+                                tool,
+                                current_ratio,
+                                lens,
+                                ..
+                            } if *tool == st_tool => {
+                                let pending = is_glass && lens.strip_capture_pending;
+                                let droplet = if is_glass && !lens.strip_capture_pending {
+                                    let has_strip = lens.strip.is_some();
+                                    let key = (
+                                        (*current_ratio * 200.0).round() as i32,
+                                        (slider_w * 2.0).round() as i32,
+                                        has_strip,
+                                        prop_dark,
+                                        glass.clamped(),
+                                    );
+                                    if lens.lens_key != Some(key) {
+                                        let strip_arg = lens.strip.as_ref().map(|s| {
+                                            (s, lens.strip_w, lens.strip_h, lens.pad_l, lens.pad_t)
+                                        });
+                                        let next = synthesize_slider_lens_droplet(
+                                            slider_w,
+                                            24.0,
+                                            *current_ratio,
+                                            SLIDER_LENS_W,
+                                            SLIDER_LENS_H,
+                                            prop_dark,
+                                            &glass,
+                                            strip_arg,
+                                            false,
+                                        );
+                                        replace_render_image(
+                                            &mut lens.lens_img,
+                                            next,
+                                            Some(window),
+                                            cx,
+                                        );
+                                        lens.lens_key = Some(key);
+                                    }
+                                    lens.lens_img.clone()
+                                } else {
+                                    None
+                                };
+                                (true, *current_ratio, pending, droplet)
+                            }
+                            _ => (false, rest_ratio, false, None),
+                        };
 
                     let slider_group = div()
                         .id("cap-size-slider-wrap")
@@ -5580,6 +5926,13 @@ impl Render for CaptureOverlayView {
                                         let snapped = (min_v
                                             + ((raw - min_v) / step_v).round() * step_v)
                                             .clamp(min_v, max_v);
+                                        let lens = v.begin_ui_strip_capture(
+                                            slider_track_rect,
+                                            SLIDER_STRIP_PAD,
+                                            is_glass,
+                                            window,
+                                            cx,
+                                        );
                                         v.ui_drag = CaptureUiDrag::SizeSlider {
                                             tool: st_tool,
                                             track_left: slider_left_abs,
@@ -5588,6 +5941,7 @@ impl Render for CaptureOverlayView {
                                             max_val: max_v,
                                             step: step_v,
                                             current_ratio: r,
+                                            lens,
                                         };
                                         let sync_text = v.session.update(cx, |s, cx| {
                                             s.set_tool_size(st_tool, snapped);
@@ -5612,12 +5966,15 @@ impl Render for CaptureOverlayView {
                                     "cap-size-sl",
                                     slider_w,
                                     24.0,
-                                    5.0,
-                                    18.0,
-                                    14.0,
+                                    SLIDER_BAR_H,
+                                    SLIDER_KNOB_W,
+                                    SLIDER_KNOB_H,
+                                    SLIDER_LENS_W,
+                                    SLIDER_LENS_H,
                                     ratio,
                                     dragging_slider,
-                                    slider_drag_cap,
+                                    hide_rest_knob,
+                                    slider_droplet,
                                     &prop_pal,
                                 )),
                         )
