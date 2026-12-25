@@ -83,6 +83,9 @@ pub enum Icon {
     Droplet,
     Eraser,
     Maximize,
+    CornerRadius,
+    AspectRatio,
+    DropShadow,
 }
 
 impl Icon {
@@ -154,6 +157,9 @@ impl Icon {
         Self::Droplet,
         Self::Eraser,
         Self::Maximize,
+        Self::CornerRadius,
+        Self::AspectRatio,
+        Self::DropShadow,
     ];
 
     pub const fn asset_path(self) -> &'static str {
@@ -225,6 +231,9 @@ impl Icon {
             Self::Droplet => "icons/droplet.svg",
             Self::Eraser => "icons/eraser.svg",
             Self::Maximize => "icons/maximize.svg",
+            Self::CornerRadius => "icons/corner-radius.svg",
+            Self::AspectRatio => "icons/aspect-ratio.svg",
+            Self::DropShadow => "icons/drop-shadow.svg",
         }
     }
 
@@ -297,6 +306,9 @@ impl Icon {
             Self::Droplet => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2S3.6 7.3 3.6 10.1a4.4 4.4 0 0 0 8.8 0C12.4 7.3 8 2.2 8 2.2z"/></svg>"##,
             Self::Eraser => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 3L13.4 7l-5.6 5.6H4.2L2.4 10.8 9.4 3z"/><path d="M6.4 6l4 4M7.8 12.6h5.8"/></svg>"##,
             Self::Maximize => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6V2.6H6M10 2.6h3.4V6M13.4 10v3.4H10M6 13.4H2.6V10"/></svg>"##,
+            Self::CornerRadius => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 13.2V8.2A5.4 5.4 0 0 1 8.2 2.8h5"/><circle cx="8.2" cy="8.2" r="1.4"/></svg>"##,
+            Self::AspectRatio => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.5"/><path d="M5.2 10.2l5.6-4.4M8.4 5.8h2.4v2.4M7.6 10.2H5.2V7.8"/></svg>"##,
+            Self::DropShadow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="2.4" width="8.4" height="8.4" rx="1.6"/><path d="M10.8 5.4h1.4c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H6.8c-.8 0-1.4-.6-1.4-1.4v-1.4" stroke-dasharray="2.1 1.6"/></svg>"##,
         }
     }
 }

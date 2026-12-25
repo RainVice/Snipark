@@ -41,9 +41,10 @@ use crate::shared::liquid_glass::{
     PREVIEW_PANEL_TOP, PREVIEW_PANEL_W, PREVIEW_SHADOW_PAD, PREVIEW_STAGE_H, PREVIEW_STAGE_W,
     PreviewBackdropPreset, RealtimeGlassProfile, SPRING_GLASS_PRESS, SPRING_SLIDE_CAPSULE,
     SPRING_SOLID_SNAP, SPRING_TOGGLE_THUMB, backdrop_fingerprint, build_monitor_glass_backdrop,
-    measure_average_luminance, synthesize_live_window_glass, synthesize_realtime_window_glass,
-    synthesize_segmented_lens_droplet, synthesize_settings_glass_preview,
-    synthesize_slider_lens_droplet, synthesize_switch_lens_droplet,
+    compute_segment_drag_geometry, measure_average_luminance, synthesize_live_window_glass,
+    synthesize_realtime_window_glass, synthesize_segmented_lens_droplet,
+    synthesize_settings_glass_preview, synthesize_slider_lens_droplet,
+    synthesize_switch_lens_droplet,
 };
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::{RADIUS_CARD, RADIUS_CHIP, RADIUS_ROW, ThemeTokens};
@@ -275,48 +276,6 @@ fn snap_slider_value(min: u8, max: u8, step: u8, ratio: f32) -> u8 {
     let step_f = f32::from(step.max(1));
     let snapped = f32::from(min) + ((raw - f32::from(min)) / step_f).round() * step_f;
     (snapped.round() as i32).clamp(i32::from(min), i32::from(max)) as u8
-}
-
-/// Computes next `(hover_idx, center_x, pill_w)` during a segmented-control drag with smooth
-/// mercury width interpolation and strict horizontal clamping inside the fixed-height track.
-fn compute_segment_drag_geometry(
-    rects: &[(f32, f32)],
-    rel_x: f32,
-    moved: bool,
-    initial_idx: usize,
-    prev_w: f32,
-) -> (usize, f32, f32) {
-    if rects.is_empty() {
-        return (0, 0.0, prev_w.max(24.0));
-    }
-    let total_w = rects
-        .last()
-        .map(|&(x, w)| x + w)
-        .unwrap_or(prev_w.max(24.0));
-    let mut best_idx = initial_idx.min(rects.len() - 1);
-    let mut best_dist = f32::INFINITY;
-    for (idx, &(rx, rw)) in rects.iter().enumerate() {
-        let center = rx + rw * 0.5;
-        let dist = (rel_x - center).abs();
-        if dist < best_dist {
-            best_dist = dist;
-            best_idx = idx;
-        }
-    }
-    let (target_rx, target_rw) = rects[best_idx];
-    let next_w = if moved {
-        prev_w + (target_rw - prev_w) * 0.35
-    } else {
-        target_rw
-    };
-    let half_w = next_w * 0.5;
-    let max_center = (total_w - half_w).max(half_w);
-    let center_x = if moved {
-        rel_x.clamp(half_w, max_center)
-    } else {
-        target_rx + target_rw * 0.5
-    };
-    (best_idx, center_x, next_w)
 }
 
 /// Tabbed Preferences Window (`840 × 600`) covering all 9 M1–M4 configuration pages (`doc/08-settings.md`).

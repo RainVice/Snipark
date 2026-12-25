@@ -139,6 +139,95 @@ impl AnnotationTool {
     pub const fn uses_stroke(self) -> bool {
         !matches!(self, Self::Select)
     }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Select => 0,
+            Self::Rect => 1,
+            Self::Ellipse => 2,
+            Self::Spotlight => 3,
+            Self::Arrow => 4,
+            Self::Line => 5,
+            Self::Polyline => 6,
+            Self::Magnifier => 7,
+            Self::Brush => 8,
+            Self::Highlighter => 9,
+            Self::Text => 10,
+            Self::Blur => 11,
+            Self::Mosaic => 12,
+            Self::SolidRedact => 13,
+            Self::Counter => 14,
+            Self::Eraser => 15,
+        }
+    }
+
+    pub const fn size_range(self) -> (f32, f32) {
+        match self {
+            Self::Text => (12.0, 72.0),
+            Self::Magnifier => (2.0, 4.0),
+            _ => (1.0, 24.0),
+        }
+    }
+
+    pub const fn size_step(self) -> f32 {
+        match self {
+            Self::Text => 2.0,
+            Self::Magnifier => 1.0,
+            _ => 1.0,
+        }
+    }
+
+    pub fn format_size(self, value: f32) -> String {
+        match self {
+            Self::Magnifier => format!("{}×", value.round().clamp(2.0, 4.0) as u32),
+            _ => format!("{}px", value.round().max(1.0) as u32),
+        }
+    }
+}
+
+/// Independent per-tool remembered logical size/thickness/font-size/zoom across all 16 tools.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSizeMemory {
+    values: [f32; 16],
+}
+
+impl ToolSizeMemory {
+    pub fn new(initial_stroke: f32) -> Self {
+        let base = initial_stroke.clamp(1.0, 24.0);
+        let mut values = [base; 16];
+        values[AnnotationTool::Spotlight.index()] = base.min(3.0);
+        values[AnnotationTool::Magnifier.index()] = 2.0;
+        values[AnnotationTool::Highlighter.index()] = base.clamp(6.0, 24.0);
+        values[AnnotationTool::Text.index()] = 22.0;
+        values[AnnotationTool::Blur.index()] = 6.0;
+        values[AnnotationTool::Mosaic.index()] = 6.0;
+        values[AnnotationTool::Eraser.index()] = 8.0;
+        Self { values }
+    }
+
+    pub fn get(&self, tool: AnnotationTool) -> f32 {
+        self.values[tool.index()]
+    }
+
+    pub fn set(&mut self, tool: AnnotationTool, value: f32) -> f32 {
+        let (min_v, max_v) = tool.size_range();
+        let clamped = value.clamp(min_v, max_v);
+        self.values[tool.index()] = clamped;
+        clamped
+    }
+
+    pub fn adjust(&mut self, tool: AnnotationTool, step: i32) -> Option<f32> {
+        if step == 0 || !tool.uses_stroke() {
+            return None;
+        }
+        let cur = self.get(tool);
+        let next = self.set(tool, cur + (step as f32) * tool.size_step());
+        if (next - cur).abs() < 0.01 {
+            None
+        } else {
+            Some(next)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +599,14 @@ fn point_to_segment_dist(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -
 
 const MAX_UNDO_STEPS: usize = 64;
 
+/// Summary of an annotation size/thickness/zoom adjustment for cursor HUD feedback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjustedAnnotationSize {
+    pub label_value: String,
+    pub color: RgbaColor,
+    pub is_zoom: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AnnotationDocument {
     pub items: Vec<AnnotationItem>,
@@ -605,13 +702,16 @@ impl AnnotationDocument {
         true
     }
 
-    pub fn select_at(&mut self, px: f32, py: f32, tolerance: f32) -> Option<AnnotationId> {
-        let hit = self
-            .items
+    pub fn hit_test_topmost(&self, px: f32, py: f32, tolerance: f32) -> Option<AnnotationId> {
+        self.items
             .iter()
             .rev()
             .find(|item| item.hit_test(px, py, tolerance))
-            .map(|item| item.id);
+            .map(|item| item.id)
+    }
+
+    pub fn select_at(&mut self, px: f32, py: f32, tolerance: f32) -> Option<AnnotationId> {
+        let hit = self.hit_test_topmost(px, py, tolerance);
         self.selected_id = hit;
         hit
     }
@@ -724,94 +824,199 @@ impl AnnotationDocument {
         true
     }
 
-    /// Adjusts the active size/thickness/intensity/font-size/zoom of the currently selected
-    /// annotation via mouse wheel (`step` > 0 increases, `step` < 0 decreases).
-    pub fn adjust_selected_size(&mut self, step: i32) -> bool {
+    /// Adjusts the thickness/size/intensity/font-size/zoom of any specific annotation `id`
+    /// directly (supporting hover-over-element wheel adjustment without prior selection).
+    /// `scale_x` maps logical UI steps cleanly onto physical image pixel coordinates.
+    pub fn adjust_item_size(
+        &mut self,
+        id: AnnotationId,
+        step: i32,
+        scale_x: f32,
+    ) -> Option<AdjustedAnnotationSize> {
         if step == 0 {
-            return false;
+            return None;
         }
-        let Some(id) = self.selected_id else {
-            return false;
-        };
-        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
-            return false;
-        };
+        let scale = scale_x.max(0.5);
+        let item = self.items.iter_mut().find(|i| i.id == id)?;
         let s = step as f32;
+        let color = item.color;
         match &mut item.kind {
             AnnotationKind::Text { font_size, .. } => {
-                let next = (*font_size + s * 2.0).clamp(12.0, 96.0);
+                let next = (*font_size + s * 2.0 * scale).clamp(12.0 * scale, 96.0 * scale);
                 if (next - *font_size).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 *font_size = next;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
             AnnotationKind::Counter { radius, .. } => {
-                let next_r = (*radius + s * 2.0).clamp(10.0, 40.0);
-                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                let next_r = (*radius + s * 2.0 * scale).clamp(10.0 * scale, 40.0 * scale);
+                let next_w = (item.stroke_width + s * scale).clamp(1.0 * scale, 24.0 * scale);
                 if (next_r - *radius).abs() < 0.01 && (next_w - item.stroke_width).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 *radius = next_r;
                 item.stroke_width = next_w;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next_r / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
             AnnotationKind::Blur { radius, .. } => {
-                let next_r = ((*radius as i32) + step * 2).clamp(4, 36) as u32;
-                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                let raw_delta = (s * 2.0 * scale).round() as i32;
+                let delta = if raw_delta == 0 {
+                    step.signum() * 2
+                } else {
+                    raw_delta
+                };
+                let min_r = (4.0 * scale).round().clamp(4.0, 48.0) as i32;
+                let max_r = (36.0 * scale).round().clamp(min_r as f32, 48.0) as i32;
+                let next_r = ((*radius as i32) + delta).clamp(min_r, max_r) as u32;
+                let next_w = (item.stroke_width + s * scale).clamp(1.0 * scale, 24.0 * scale);
                 if next_r == *radius && (next_w - item.stroke_width).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 *radius = next_r;
                 item.stroke_width = next_w;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next_r as f32 / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
             AnnotationKind::Mosaic { block_size, .. } => {
-                let next_b = ((*block_size as i32) + step * 2).clamp(6, 38) as u32;
-                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                let raw_delta = (s * 2.0 * scale).round() as i32;
+                let delta = if raw_delta == 0 {
+                    step.signum() * 2
+                } else {
+                    raw_delta
+                };
+                let min_b = (6.0 * scale).round().clamp(6.0, 64.0) as i32;
+                let max_b = (38.0 * scale).round().clamp(min_b as f32, 64.0) as i32;
+                let next_b = ((*block_size as i32) + delta).clamp(min_b, max_b) as u32;
+                let next_w = (item.stroke_width + s * scale).clamp(1.0 * scale, 24.0 * scale);
                 if next_b == *block_size && (next_w - item.stroke_width).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 *block_size = next_b;
                 item.stroke_width = next_w;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next_b as f32 / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
             AnnotationKind::MosaicStroke {
                 brush_width,
                 block_size,
                 ..
             } => {
-                let next_bw = (*brush_width + s * 4.0).clamp(12.0, 120.0);
-                let next_b = ((*block_size as i32) + step * 2).clamp(6, 38) as u32;
-                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                let next_bw = (*brush_width + s * 4.0 * scale).clamp(12.0 * scale, 120.0 * scale);
+                let raw_delta = (s * 2.0 * scale).round() as i32;
+                let delta = if raw_delta == 0 {
+                    step.signum() * 2
+                } else {
+                    raw_delta
+                };
+                let min_b = (6.0 * scale).round().clamp(6.0, 64.0) as i32;
+                let max_b = (38.0 * scale).round().clamp(min_b as f32, 64.0) as i32;
+                let next_b = ((*block_size as i32) + delta).clamp(min_b, max_b) as u32;
+                let next_w = (item.stroke_width + s * scale).clamp(1.0 * scale, 24.0 * scale);
                 if (next_bw - *brush_width).abs() < 0.01
                     && next_b == *block_size
                     && (next_w - item.stroke_width).abs() < 0.01
                 {
-                    return false;
+                    return None;
                 }
                 *brush_width = next_bw;
                 *block_size = next_b;
                 item.stroke_width = next_w;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next_bw / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
             AnnotationKind::Magnifier { zoom, .. } => {
                 let next_z = (*zoom + s).clamp(2.0, 4.0);
                 if (next_z - *zoom).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 *zoom = next_z;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}×", next_z.round() as u32),
+                    color,
+                    is_zoom: true,
+                })
+            }
+            AnnotationKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled: true,
+            }
+            | AnnotationKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                filled: true,
+            }
+            | AnnotationKind::SolidRedact { x0, y0, x1, y1 } => {
+                let cx = (*x0 + *x1) * 0.5;
+                let cy = (*y0 + *y1) * 0.5;
+                let half_w = ((*x1 - *x0).abs() * 0.5).max(1.0);
+                let half_h = ((*y1 - *y0).abs() * 0.5).max(1.0);
+                let factor = (1.0 + s * 0.06).clamp(0.5, 2.0);
+                let min_half = 4.0 * scale;
+                let next_hw = (half_w * factor).max(min_half);
+                let next_hh = (half_h * factor).max(min_half);
+                if (next_hw - half_w).abs() < 0.25 && (next_hh - half_h).abs() < 0.25 {
+                    return None;
+                }
+                let sx = if *x1 >= *x0 { 1.0 } else { -1.0 };
+                let sy = if *y1 >= *y0 { 1.0 } else { -1.0 };
+                *x0 = cx - sx * next_hw;
+                *x1 = cx + sx * next_hw;
+                *y0 = cy - sy * next_hh;
+                *y1 = cy + sy * next_hh;
+                Some(AdjustedAnnotationSize {
+                    label_value: format!(
+                        "{}×{}",
+                        ((next_hw * 2.0) / scale).round().max(1.0) as u32,
+                        ((next_hh * 2.0) / scale).round().max(1.0) as u32
+                    ),
+                    color,
+                    is_zoom: false,
+                })
             }
             _ => {
-                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                let next_w = (item.stroke_width + s * scale).clamp(1.0 * scale, 24.0 * scale);
                 if (next_w - item.stroke_width).abs() < 0.01 {
-                    return false;
+                    return None;
                 }
                 item.stroke_width = next_w;
-                true
+                Some(AdjustedAnnotationSize {
+                    label_value: format!("{}px", (next_w / scale).round().max(1.0) as u32),
+                    color,
+                    is_zoom: false,
+                })
             }
         }
+    }
+
+    /// Adjusts the active size/thickness/intensity/font-size/zoom of the currently selected
+    /// annotation via mouse wheel (`step` > 0 increases, `step` < 0 decreases).
+    pub fn adjust_selected_size(&mut self, step: i32) -> bool {
+        self.selected_id
+            .and_then(|id| self.adjust_item_size(id, step, 1.0))
+            .is_some()
     }
 
     pub fn set_selected_color(&mut self, color: RgbaColor) -> bool {
@@ -1058,5 +1263,64 @@ mod tests {
         assert!(AnnotationToolGroup::Redact.has_dropdown());
         assert!(!AnnotationToolGroup::Select.has_dropdown());
         assert!(!AnnotationToolGroup::Eraser.has_dropdown());
+    }
+
+    #[test]
+    fn hover_adjust_item_size_and_per_tool_size_memory() {
+        let mut doc = AnnotationDocument::new();
+        let arrow_id = doc.add_item(
+            DEFAULT_PALETTE[0],
+            6.0, // 3 logical px at 2x DPI
+            AnnotationKind::Arrow {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 120.0,
+                y1: 20.0,
+            },
+        );
+        let filled_id = doc.add_item(
+            DEFAULT_PALETTE[4],
+            4.0,
+            AnnotationKind::Rect {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 200.0,
+                y1: 150.0,
+                filled: true,
+            },
+        );
+        // Clear selection to prove hover-adjust works without prior click/selection
+        doc.selected_id = None;
+        assert_eq!(doc.hit_test_topmost(70.0, 20.0, 8.0), Some(arrow_id));
+        assert_eq!(doc.hit_test_topmost(150.0, 125.0, 8.0), Some(filled_id));
+
+        // 2x HiDPI step increases physical stroke by 2.0 (1 logical px)
+        let adj_arrow = doc
+            .adjust_item_size(arrow_id, 1, 2.0)
+            .expect("arrow adjusted");
+        assert_eq!(adj_arrow.label_value, "4px");
+        assert!((doc.items[0].stroke_width - 8.0).abs() < 0.01);
+
+        // Filled shape scales uniformly around its center on wheel!
+        let adj_filled = doc
+            .adjust_item_size(filled_id, 1, 1.0)
+            .expect("filled shape scaled");
+        assert_eq!(adj_filled.label_value, "106×53");
+        if let AnnotationKind::Rect { x0, y0, x1, y1, .. } = doc.items[1].kind {
+            assert!(((x0 + x1) * 0.5 - 150.0).abs() < 0.01);
+            assert!(((y0 + y1) * 0.5 - 125.0).abs() < 0.01);
+            assert!((x1 - x0 - 106.0).abs() < 0.01);
+        } else {
+            panic!("expected Rect");
+        }
+
+        // Per-tool size memory remembers independent sizes per tool
+        let mut mem = ToolSizeMemory::new(3.0);
+        assert_eq!(mem.adjust(AnnotationTool::Arrow, 2), Some(5.0));
+        assert_eq!(mem.get(AnnotationTool::Arrow), 5.0);
+        assert_eq!(mem.get(AnnotationTool::Rect), 3.0);
+        assert_eq!(mem.adjust(AnnotationTool::Text, 3), Some(28.0));
+        assert_eq!(mem.adjust(AnnotationTool::Magnifier, 1), Some(3.0));
+        assert_eq!(AnnotationTool::Magnifier.format_size(3.0), "3×");
     }
 }

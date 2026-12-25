@@ -27,7 +27,7 @@ use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
     configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
     configure_scroll_hud_window, display_id_from_work_area, force_activate_floating_window,
-    position_capture_overlay_window_physical, position_floating_window,
+    native_window_token, position_capture_overlay_window_physical, position_floating_window,
     prepare_cloaked_floating_window, raise_floating_window, reveal_floating_window,
     write_png_to_os_clipboard,
 };
@@ -128,6 +128,7 @@ impl ScrollWorkerControl {
 struct OverlayWindowEntry {
     handle: AnyWindowHandle,
     view: Entity<CaptureOverlayView>,
+    raw_token: usize,
 }
 
 struct PinWindowEntry {
@@ -228,9 +229,18 @@ impl CaptureCoordinator {
         self.locale = locale;
         self.theme_mode = theme_mode;
         self.glass = glass;
+        if let Some(first) = self.overlays.first() {
+            let session = first.view.read(cx).session_entity();
+            session.update(cx, |s, cx| {
+                s.locale = locale;
+                s.theme_mode = theme_mode;
+                s.glass = glass;
+                cx.notify();
+            });
+        }
         for entry in self.pins.values() {
             entry.view.update(cx, |v, cx| {
-                v.sync_appearance(locale, theme_mode, cx);
+                v.sync_appearance(locale, theme_mode, glass, cx);
             });
         }
         cx.notify();
@@ -310,6 +320,7 @@ impl CaptureCoordinator {
                 self.settings.clone(),
                 self.locale,
                 self.theme_mode,
+                self.glass,
                 self.last_tool,
                 self.last_color,
                 self.last_stroke_width,
@@ -352,7 +363,7 @@ impl CaptureCoordinator {
             let is_active_display = idx == 0;
 
             cx.open_window(options, move |window, cx| {
-                if let Ok(raw) = HasWindowHandle::window_handle(window) {
+                let raw_token = if let Ok(raw) = HasWindowHandle::window_handle(window) {
                     let raw_handle = raw.as_raw();
                     configure_capture_overlay_window(raw_handle);
                     position_capture_overlay_window_physical(raw_handle, disp_phys);
@@ -360,7 +371,10 @@ impl CaptureCoordinator {
                     if defer_show {
                         prepare_cloaked_floating_window(raw_handle);
                     }
-                }
+                    native_window_token(raw_handle).unwrap_or(0)
+                } else {
+                    0
+                };
                 let view = cx.new(|cx| {
                     CaptureOverlayView::new(
                         coord_for_view.clone(),
@@ -380,6 +394,7 @@ impl CaptureCoordinator {
                         c.overlays.push(OverlayWindowEntry {
                             handle,
                             view: view.clone(),
+                            raw_token,
                         });
                         true
                     } else {
@@ -419,6 +434,80 @@ impl CaptureCoordinator {
             })
             .detach();
         }
+    }
+
+    /// Recaptures fresh desktop pixels behind all active screenshot overlays (single click or
+    /// continuous hold-to-refresh) while preserving the current selection, corner radius, aspect
+    /// lock, drop shadow, and every drawn annotation.
+    pub fn refresh_overlay_displays(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(first_entry) = self.overlays.first() else {
+            return false;
+        };
+        let session = first_entry.view.read(cx).session_entity();
+        if session.read(cx).editor_only {
+            return false;
+        }
+
+        let mut exclude_tokens = if self.settings.exclude_snipark_windows {
+            (self.callbacks.exclude_tokens_provider)(cx)
+        } else {
+            Vec::new()
+        };
+        for entry in &self.overlays {
+            if entry.raw_token != 0 && !exclude_tokens.contains(&entry.raw_token) {
+                exclude_tokens.push(entry.raw_token);
+            }
+        }
+
+        let Ok(fresh_displays) = self.capture_port.capture_all_displays(&exclude_tokens) else {
+            return false;
+        };
+        if fresh_displays.is_empty() {
+            return false;
+        }
+
+        let mut updated = false;
+        session.update(cx, |s, cx| {
+            for (i, meta) in s.displays.iter_mut().enumerate() {
+                let matched = fresh_displays
+                    .iter()
+                    .find(|f| f.physical_bounds == meta.physical_bounds)
+                    .or_else(|| fresh_displays.get(i));
+                if let Some(fresh) = matched {
+                    let next_arc = Arc::new(fresh.image.clone());
+                    meta.image = next_arc.clone();
+                    if let Some(pair) = s.display_pairs.get_mut(i) {
+                        pair.1 = next_arc;
+                    }
+                    updated = true;
+                }
+            }
+            if updated {
+                s.refresh_count = s.refresh_count.wrapping_add(1);
+                s.magnifier_last_px = None;
+                let cur = s.cursor_phys;
+                s.update_magnifier_at(cur);
+                cx.notify();
+            }
+        });
+
+        if !updated {
+            return false;
+        }
+
+        let targets: Vec<(AnyWindowHandle, Entity<CaptureOverlayView>)> = self
+            .overlays
+            .iter()
+            .map(|e| (e.handle, e.view.clone()))
+            .collect();
+        for (handle, view) in targets {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.reload_display_image(window, cx));
+                });
+            });
+        }
+        true
     }
 
     /// Opens the annotation/export editor directly on an existing or stitched image (`G07`).
@@ -471,6 +560,7 @@ impl CaptureCoordinator {
                 self.settings.clone(),
                 self.locale,
                 self.theme_mode,
+                self.glass,
                 self.last_tool,
                 self.last_color,
                 self.last_stroke_width,
@@ -506,7 +596,7 @@ impl CaptureCoordinator {
         self.pending_overlay_opens = 1;
 
         cx.open_window(options, move |window, cx| {
-            if let Ok(raw) = HasWindowHandle::window_handle(window) {
+            let raw_token = if let Ok(raw) = HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
                 configure_capture_overlay_window(raw_handle);
                 position_floating_window(raw_handle, win_rect, window.scale_factor());
@@ -514,7 +604,10 @@ impl CaptureCoordinator {
                 if defer_show {
                     prepare_cloaked_floating_window(raw_handle);
                 }
-            }
+                native_window_token(raw_handle).unwrap_or(0)
+            } else {
+                0
+            };
             let view =
                 cx.new(|cx| CaptureOverlayView::new(coord.clone(), session, 0, image_rect, cx));
             view.read(cx).focus_handle(cx).focus(window, cx);
@@ -525,6 +618,7 @@ impl CaptureCoordinator {
                     c.overlays.push(OverlayWindowEntry {
                         handle,
                         view: view.clone(),
+                        raw_token,
                     });
                     true
                 } else {
@@ -748,6 +842,7 @@ impl CaptureCoordinator {
         let coord = cx.entity();
         let locale = self.locale;
         let theme_mode = self.theme_mode;
+        let glass = self.glass;
         let dbl_close = self.settings.pin_double_click_closes;
 
         cx.open_window(options, move |window, cx| {
@@ -761,7 +856,15 @@ impl CaptureCoordinator {
                 }
             }
             let view = cx.new(|cx| {
-                PinWindowView::new(coord.clone(), item, locale, theme_mode, dbl_close, cx)
+                PinWindowView::new(
+                    coord.clone(),
+                    item,
+                    locale,
+                    theme_mode,
+                    glass,
+                    dbl_close,
+                    cx,
+                )
             });
             let handle = gpui::Window::window_handle(window);
             coord.update(cx, |c, cx| {

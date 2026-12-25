@@ -369,6 +369,20 @@ pub enum TextKey {
     SettingCaptureOcrAutoCopy,
     SettingCaptureAutoOcrBg,
     SettingCaptureOcrEngineNote,
+    CaptureSideCornerRadius,
+    CaptureSideCornerRadiusShort,
+    CaptureSideAspectRatio,
+    CaptureSideAspectLocked,
+    CaptureSideShadow,
+    CaptureSideShadowShort,
+    CaptureSideRefresh,
+    CaptureSideRefreshActive,
+    CaptureSideRefreshed,
+    CaptureWheelSizeLabel,
+    CaptureWheelZoomLabel,
+    CaptureWheelRadiusLabel,
+    CaptureWheelShadowLabel,
+    CapturePinDone,
 }
 
 impl TextKey {
@@ -685,6 +699,20 @@ impl TextKey {
         Self::SettingCaptureOcrAutoCopy,
         Self::SettingCaptureAutoOcrBg,
         Self::SettingCaptureOcrEngineNote,
+        Self::CaptureSideCornerRadius,
+        Self::CaptureSideCornerRadiusShort,
+        Self::CaptureSideAspectRatio,
+        Self::CaptureSideAspectLocked,
+        Self::CaptureSideShadow,
+        Self::CaptureSideShadowShort,
+        Self::CaptureSideRefresh,
+        Self::CaptureSideRefreshActive,
+        Self::CaptureSideRefreshed,
+        Self::CaptureWheelSizeLabel,
+        Self::CaptureWheelZoomLabel,
+        Self::CaptureWheelRadiusLabel,
+        Self::CaptureWheelShadowLabel,
+        Self::CapturePinDone,
     ];
 }
 
@@ -1038,6 +1066,20 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingCaptureOcrEngineNote => {
             "默认使用零体积系统原生离线引擎：Windows.Media.Ocr / Apple Vision（原图不出设备）。"
         }
+        TextKey::CaptureSideCornerRadius => "圆角（点击开关 · 滚轮调节 0–48px）",
+        TextKey::CaptureSideCornerRadiusShort => "圆角",
+        TextKey::CaptureSideAspectRatio => "保持横纵比",
+        TextKey::CaptureSideAspectLocked => "等比",
+        TextKey::CaptureSideShadow => "截图阴影（点击开关 · 滚轮调节柔焦）",
+        TextKey::CaptureSideShadowShort => "阴影",
+        TextKey::CaptureSideRefresh => "刷新截图（单击单次 · 按住持续刷新）",
+        TextKey::CaptureSideRefreshActive => "实时刷新中",
+        TextKey::CaptureSideRefreshed => "已刷新画面",
+        TextKey::CaptureWheelSizeLabel => "粗细",
+        TextKey::CaptureWheelZoomLabel => "倍率",
+        TextKey::CaptureWheelRadiusLabel => "圆角",
+        TextKey::CaptureWheelShadowLabel => "阴影",
+        TextKey::CapturePinDone => "完成标注",
     }
 }
 
@@ -1387,6 +1429,20 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingCaptureOcrEngineNote => {
             "Uses zero-bloat native offline engines by default: Windows.Media.Ocr / Apple Vision (images never leave device)."
         }
+        TextKey::CaptureSideCornerRadius => "Corner Radius (Click toggle · Scroll 0–48px)",
+        TextKey::CaptureSideCornerRadiusShort => "Radius",
+        TextKey::CaptureSideAspectRatio => "Lock Aspect Ratio",
+        TextKey::CaptureSideAspectLocked => "Locked",
+        TextKey::CaptureSideShadow => "Drop Shadow (Click toggle · Scroll blur)",
+        TextKey::CaptureSideShadowShort => "Shadow",
+        TextKey::CaptureSideRefresh => "Refresh Capture (Click once · Hold for live)",
+        TextKey::CaptureSideRefreshActive => "Refreshing",
+        TextKey::CaptureSideRefreshed => "Refreshed",
+        TextKey::CaptureWheelSizeLabel => "Size",
+        TextKey::CaptureWheelZoomLabel => "Zoom",
+        TextKey::CaptureWheelRadiusLabel => "Radius",
+        TextKey::CaptureWheelShadowLabel => "Shadow",
+        TextKey::CapturePinDone => "Done",
     }
 }
 

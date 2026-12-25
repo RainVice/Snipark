@@ -28,6 +28,8 @@ pub struct SelectionState {
     pub active_handle: ResizeHandle,
     pub drag_origin: Option<(i32, i32)>,
     pub drag_initial_rect: Option<PixelRect>,
+    pub aspect_locked: bool,
+    pub locked_ratio: Option<f32>,
 }
 
 impl SelectionState {
@@ -47,17 +49,42 @@ impl SelectionState {
             active_handle: ResizeHandle::None,
             drag_origin: None,
             drag_initial_rect: None,
+            aspect_locked: false,
+            locked_ratio: None,
         }
+    }
+
+    pub fn set_aspect_locked(&mut self, locked: bool) {
+        self.aspect_locked = locked;
+        self.locked_ratio = if locked {
+            self.rect
+                .filter(|r| r.width > 0 && r.height > 0)
+                .map(|r| r.width as f32 / r.height as f32)
+        } else {
+            None
+        };
     }
 
     pub fn select_display(&mut self, display_rect: PixelRect) {
         self.rect = Some(display_rect.clamp_within(self.virtual_bounds));
         self.hover_snap = None;
+        if self.aspect_locked {
+            self.locked_ratio = self
+                .rect
+                .filter(|r| r.width > 0 && r.height > 0)
+                .map(|r| r.width as f32 / r.height as f32);
+        }
     }
 
     pub fn select_all_displays(&mut self) {
         self.rect = Some(self.virtual_bounds);
         self.hover_snap = None;
+        if self.aspect_locked {
+            self.locked_ratio = self
+                .rect
+                .filter(|r| r.width > 0 && r.height > 0)
+                .map(|r| r.width as f32 / r.height as f32);
+        }
     }
 
     /// Selects `current_display` first; if `current_display` is already selected and multiple
@@ -77,6 +104,14 @@ impl SelectionState {
         self.active_handle = handle;
         self.drag_origin = Some(clamped);
         self.drag_initial_rect = self.rect;
+        if self.aspect_locked
+            && self.locked_ratio.is_none()
+            && let Some(r) = self.rect
+            && r.width > 0
+            && r.height > 0
+        {
+            self.locked_ratio = Some(r.width as f32 / r.height as f32);
+        }
         if handle == ResizeHandle::None {
             self.rect = Some(PixelRect::new(clamped.0, clamped.1, 0, 0));
         }
@@ -92,33 +127,126 @@ impl SelectionState {
         let dx = cur.0.saturating_sub(origin.0);
         let dy = cur.1.saturating_sub(origin.1);
 
-        let next = match (self.active_handle, self.drag_initial_rect) {
-            (ResizeHandle::None, _) => PixelRect::from_points(origin.0, origin.1, cur.0, cur.1),
-            (ResizeHandle::Move, Some(r)) => {
+        let ratio = if self.aspect_locked {
+            self.locked_ratio
+                .or_else(|| {
+                    self.drag_initial_rect
+                        .filter(|r| r.width > 0 && r.height > 0)
+                        .map(|r| r.width as f32 / r.height as f32)
+                })
+                .filter(|r| r.is_finite() && *r > 0.01)
+        } else {
+            None
+        };
+
+        let next = match (self.active_handle, self.drag_initial_rect, ratio) {
+            (ResizeHandle::None, _, Some(ratio)) => {
+                let dir_x = if cur.0 >= origin.0 { 1 } else { -1 };
+                let dir_y = if cur.1 >= origin.1 { 1 } else { -1 };
+                aspect_corner_rect(origin.0, origin.1, dir_x, dir_y, cur, ratio, vb)
+            }
+            (ResizeHandle::None, _, None) => {
+                PixelRect::from_points(origin.0, origin.1, cur.0, cur.1)
+            }
+            (ResizeHandle::Move, Some(r), _) => {
                 let max_x = vb.right().saturating_sub(r.width as i32).max(vb.x);
                 let max_y = vb.bottom().saturating_sub(r.height as i32).max(vb.y);
                 let nx = r.x.saturating_add(dx).clamp(vb.x, max_x);
                 let ny = r.y.saturating_add(dy).clamp(vb.y, max_y);
                 PixelRect::new(nx, ny, r.width, r.height)
             }
-            (ResizeHandle::North, Some(r)) => {
+            (ResizeHandle::NorthWest, Some(r), Some(ratio)) => {
+                aspect_corner_rect(r.right(), r.bottom(), -1, -1, cur, ratio, vb)
+            }
+            (ResizeHandle::NorthEast, Some(r), Some(ratio)) => {
+                aspect_corner_rect(r.x, r.bottom(), 1, -1, cur, ratio, vb)
+            }
+            (ResizeHandle::SouthWest, Some(r), Some(ratio)) => {
+                aspect_corner_rect(r.right(), r.y, -1, 1, cur, ratio, vb)
+            }
+            (ResizeHandle::SouthEast, Some(r), Some(ratio)) => {
+                aspect_corner_rect(r.x, r.y, 1, 1, cur, ratio, vb)
+            }
+            (ResizeHandle::East, Some(r), Some(ratio)) => {
+                let ax = r.x;
+                let cy = r.y as f32 + r.height as f32 * 0.5;
+                let max_w = ((vb.right() - ax).max(4) as f32).min(vb.height as f32 * ratio);
+                let w = ((cur.0 - ax).max(4) as f32).clamp(4.0, max_w.max(4.0));
+                let h = (w / ratio).round().clamp(4.0, vb.height as f32);
+                let wi = w.round().max(4.0) as u32;
+                let hi = h.max(4.0) as u32;
+                let ny = (cy - hi as f32 * 0.5)
+                    .round()
+                    .clamp(vb.y as f32, (vb.bottom() - hi as i32).max(vb.y) as f32)
+                    as i32;
+                PixelRect::new(ax, ny, wi, hi)
+            }
+            (ResizeHandle::West, Some(r), Some(ratio)) => {
+                let ax = r.right();
+                let cy = r.y as f32 + r.height as f32 * 0.5;
+                let max_w = ((ax - vb.x).max(4) as f32).min(vb.height as f32 * ratio);
+                let w = ((ax - cur.0).max(4) as f32).clamp(4.0, max_w.max(4.0));
+                let h = (w / ratio).round().clamp(4.0, vb.height as f32);
+                let wi = w.round().max(4.0) as u32;
+                let hi = h.max(4.0) as u32;
+                let ny = (cy - hi as f32 * 0.5)
+                    .round()
+                    .clamp(vb.y as f32, (vb.bottom() - hi as i32).max(vb.y) as f32)
+                    as i32;
+                PixelRect::new(ax - wi as i32, ny, wi, hi)
+            }
+            (ResizeHandle::South, Some(r), Some(ratio)) => {
+                let ay = r.y;
+                let cx = r.x as f32 + r.width as f32 * 0.5;
+                let max_h = ((vb.bottom() - ay).max(4) as f32).min(vb.width as f32 / ratio);
+                let h = ((cur.1 - ay).max(4) as f32).clamp(4.0, max_h.max(4.0));
+                let w = (h * ratio).round().clamp(4.0, vb.width as f32);
+                let wi = w.max(4.0) as u32;
+                let hi = h.round().max(4.0) as u32;
+                let nx = (cx - wi as f32 * 0.5)
+                    .round()
+                    .clamp(vb.x as f32, (vb.right() - wi as i32).max(vb.x) as f32)
+                    as i32;
+                PixelRect::new(nx, ay, wi, hi)
+            }
+            (ResizeHandle::North, Some(r), Some(ratio)) => {
+                let ay = r.bottom();
+                let cx = r.x as f32 + r.width as f32 * 0.5;
+                let max_h = ((ay - vb.y).max(4) as f32).min(vb.width as f32 / ratio);
+                let h = ((ay - cur.1).max(4) as f32).clamp(4.0, max_h.max(4.0));
+                let w = (h * ratio).round().clamp(4.0, vb.width as f32);
+                let wi = w.max(4.0) as u32;
+                let hi = h.round().max(4.0) as u32;
+                let nx = (cx - wi as f32 * 0.5)
+                    .round()
+                    .clamp(vb.x as f32, (vb.right() - wi as i32).max(vb.x) as f32)
+                    as i32;
+                PixelRect::new(nx, ay - hi as i32, wi, hi)
+            }
+            (ResizeHandle::North, Some(r), None) => {
                 PixelRect::from_points(r.x, cur.1, r.right(), r.bottom())
             }
-            (ResizeHandle::South, Some(r)) => PixelRect::from_points(r.x, r.y, r.right(), cur.1),
-            (ResizeHandle::West, Some(r)) => {
+            (ResizeHandle::South, Some(r), None) => {
+                PixelRect::from_points(r.x, r.y, r.right(), cur.1)
+            }
+            (ResizeHandle::West, Some(r), None) => {
                 PixelRect::from_points(cur.0, r.y, r.right(), r.bottom())
             }
-            (ResizeHandle::East, Some(r)) => PixelRect::from_points(r.x, r.y, cur.0, r.bottom()),
-            (ResizeHandle::NorthWest, Some(r)) => {
+            (ResizeHandle::East, Some(r), None) => {
+                PixelRect::from_points(r.x, r.y, cur.0, r.bottom())
+            }
+            (ResizeHandle::NorthWest, Some(r), None) => {
                 PixelRect::from_points(cur.0, cur.1, r.right(), r.bottom())
             }
-            (ResizeHandle::NorthEast, Some(r)) => {
+            (ResizeHandle::NorthEast, Some(r), None) => {
                 PixelRect::from_points(r.x, cur.1, cur.0, r.bottom())
             }
-            (ResizeHandle::SouthWest, Some(r)) => {
+            (ResizeHandle::SouthWest, Some(r), None) => {
                 PixelRect::from_points(cur.0, r.y, r.right(), cur.1)
             }
-            (ResizeHandle::SouthEast, Some(r)) => PixelRect::from_points(r.x, r.y, cur.0, cur.1),
+            (ResizeHandle::SouthEast, Some(r), None) => {
+                PixelRect::from_points(r.x, r.y, cur.0, cur.1)
+            }
             _ => return,
         };
         self.rect = Some(next.clamp_within(vb));
@@ -130,6 +258,14 @@ impl SelectionState {
         {
             // Short click without dragging snaps cleanly to the hovered window/element.
             self.rect = self.hover_snap;
+        }
+        if self.aspect_locked
+            && self.locked_ratio.is_none()
+            && let Some(r) = self.rect
+            && r.width > 0
+            && r.height > 0
+        {
+            self.locked_ratio = Some(r.width as f32 / r.height as f32);
         }
         self.active_handle = ResizeHandle::None;
         self.drag_origin = None;
@@ -194,6 +330,45 @@ impl SelectionState {
             pt.1.clamp(self.virtual_bounds.y, self.virtual_bounds.bottom()),
         )
     }
+}
+
+fn aspect_corner_rect(
+    ax: i32,
+    ay: i32,
+    dir_x: i32,
+    dir_y: i32,
+    cur: (i32, i32),
+    ratio: f32,
+    vb: PixelRect,
+) -> PixelRect {
+    let raw_w = ((cur.0 - ax) * dir_x).max(4) as f32;
+    let raw_h = ((cur.1 - ay) * dir_y).max(4) as f32;
+    let max_w = if dir_x > 0 {
+        vb.right() - ax
+    } else {
+        ax - vb.x
+    }
+    .max(4) as f32;
+    let max_h = if dir_y > 0 {
+        vb.bottom() - ay
+    } else {
+        ay - vb.y
+    }
+    .max(4) as f32;
+
+    let cand_w = if raw_w / ratio >= raw_h {
+        raw_w
+    } else {
+        raw_h * ratio
+    };
+    let max_w_fit = max_w.min(max_h * ratio);
+    let w = cand_w.clamp(4.0, max_w_fit.max(4.0));
+    let h = (w / ratio).clamp(4.0, max_h);
+    let wi = w.round().max(4.0) as i32;
+    let hi = h.round().max(4.0) as i32;
+    let x1 = ax + dir_x * wi;
+    let y1 = ay + dir_y * hi;
+    PixelRect::from_points(ax, ay, x1, y1)
 }
 
 /// Finds the occlusion-aware snapping hierarchy under `virt_phys` in unified OS virtual physical
@@ -411,5 +586,49 @@ mod tests {
         assert_eq!(stack[0], PixelRect::new(-2420, 240, 150, 75));
         // Full front window stays intact across the seam!
         assert_eq!(stack[1], PixelRect::new(-2500, 150, 2800, 600));
+    }
+
+    #[test]
+    fn aspect_locked_selection_preserves_ratio_across_handles_and_clamps() {
+        let mut sel = SelectionState::new(vec![PixelRect::new(0, 0, 1600, 900)]);
+        sel.rect = Some(PixelRect::new(200, 200, 400, 200)); // 2:1 ratio
+        sel.set_aspect_locked(true);
+        assert!(sel.aspect_locked);
+        assert!((sel.locked_ratio.unwrap_or(0.0) - 2.0).abs() < 1e-4);
+
+        // Drag SouthEast handle asymmetrically — ratio stays locked at 2:1
+        assert_eq!(
+            sel.begin_new_or_adjust((600, 400), 10),
+            ResizeHandle::SouthEast
+        );
+        sel.update_drag((800, 450));
+        sel.end_drag();
+        let r1 = sel.rect.expect("rect");
+        assert_eq!((r1.width, r1.height), (600, 300));
+
+        // Drag East handle — height grows symmetrically around vertical center keeping 2:1
+        assert_eq!(
+            sel.begin_new_or_adjust((r1.right(), r1.y + (r1.height as i32) / 2), 10),
+            ResizeHandle::East
+        );
+        sel.update_drag((1000, 350));
+        sel.end_drag();
+        let r2 = sel.rect.expect("rect");
+        assert_eq!((r2.width, r2.height), (800, 400));
+
+        // Drag South handle way past bottom — stays clamped inside virtual_bounds AND keeps 2:1!
+        assert_eq!(
+            sel.begin_new_or_adjust((r2.x + (r2.width as i32) / 2, r2.bottom()), 10),
+            ResizeHandle::South
+        );
+        sel.update_drag((600, 900));
+        sel.end_drag();
+        let r3 = sel.rect.expect("rect");
+        let ratio3 = r3.width as f32 / r3.height as f32;
+        assert!(
+            (ratio3 - 2.0).abs() < 0.05,
+            "expected ~2.0 ratio, got {ratio3} ({r3:?})"
+        );
+        assert!(r3.right() <= 1600 && r3.bottom() <= 900);
     }
 }

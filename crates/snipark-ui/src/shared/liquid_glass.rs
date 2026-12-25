@@ -184,13 +184,15 @@ pub(crate) fn render_glass_bgra_pixels(
 
     let bevel_depth = settings.refraction as f32 / 100.0;
     let bevel_frac = settings.bevel_width as f32 / 100.0;
-    let bevel_px = (bevel_frac * min_dim).clamp(10.0, 38.0);
+    let bevel_px = (bevel_frac * min_dim)
+        .clamp(6.0, 38.0)
+        .min((min_dim * 0.44).max(4.0));
     let aberration = settings.dispersion as f32 / 100.0;
     let use_apple = settings.engine == GlassEngine::AppleMeniscus;
 
     let mut out_bgra = vec![0u8; ow * oh * 4];
     let shadow_strength = if is_dark { 0.44 } else { 0.22 };
-    let shadow_y_off = (pad_px * 0.36).min(5.0);
+    let shadow_y_off = (pad_px * 0.30).min(4.0);
 
     for y in 0..oh {
         let fy = y as f32 + 0.5;
@@ -202,13 +204,14 @@ pub(crate) fn render_glass_bgra_pixels(
             let dmask = sd_round_box(px, py, half_w, half_h, radius);
             let out_idx = (y * ow + x) * 4;
 
-            // Outside the glass silhouette: soft elevation drop shadow fading smoothly to 0 before window edge
-            if dmask > 1.2 {
+            // Outside the glass silhouette: soft elevation drop shadow fading smoothly to 0 before edge.
+            // Clamping `sd` at 0.0 ensures the shadow attaches right below the bottom edge with zero bright gap.
+            if dmask > 0.75 {
                 if pad_px >= 2.0 {
-                    let sd = sd_round_box(px, py - shadow_y_off, half_w, half_h, radius);
-                    if sd >= 0.0 && sd < pad_px {
-                        let edge_fade = 1.0 - smoothstep(pad_px * 0.65, pad_px, dmask);
-                        let drop = (-sd * (2.6 / pad_px)).exp() * shadow_strength * edge_fade;
+                    let sd = sd_round_box(px, py - shadow_y_off, half_w, half_h, radius).max(0.0);
+                    if sd < pad_px {
+                        let edge_fade = 1.0 - smoothstep(pad_px * 0.55, pad_px, dmask);
+                        let drop = (-sd * (2.8 / pad_px)).exp() * shadow_strength * edge_fade;
                         let a = (drop * 255.0).clamp(0.0, 255.0) as u8;
                         out_bgra[out_idx + 3] = a; // Straight black `[0, 0, 0, a]`
                     }
@@ -963,12 +966,12 @@ fn render_realtime_window_glass_bgra(
             let dmask = sd_round_box(px, py, half_w, half_h, radius);
             let out_idx = row_base + x * 4;
 
-            if !opaque_full_bleed && dmask > 1.2 {
+            if !opaque_full_bleed && dmask > 0.75 {
                 if pad_px >= 2.0 {
-                    let sd = sd_round_box(px, py - shadow_y_off, half_w, half_h, radius);
-                    if sd >= 0.0 && sd < pad_px {
-                        let edge_fade = 1.0 - smoothstep(pad_px * 0.65, pad_px, dmask);
-                        let drop = (-sd * (2.6 / pad_px)).exp() * shadow_strength * edge_fade;
+                    let sd = sd_round_box(px, py - shadow_y_off, half_w, half_h, radius).max(0.0);
+                    if sd < pad_px {
+                        let edge_fade = 1.0 - smoothstep(pad_px * 0.55, pad_px, dmask);
+                        let drop = (-sd * (2.8 / pad_px)).exp() * shadow_strength * edge_fade;
                         out_bgra[out_idx + 3] = (drop * 255.0).clamp(0.0, 255.0) as u8;
                     }
                 }
@@ -1206,6 +1209,171 @@ pub fn synthesize_segmented_lens_droplet(
         }
     }
 
+    render_liquid_glass_capsule_image(
+        lens_w,
+        lens_h,
+        is_dark,
+        accent_rgb,
+        cfg.engine,
+        0.55 + refract_frac * 0.55,
+        0.35 + (cfg.dispersion as f32 / 100.0) * 0.70,
+    )
+}
+
+/// Computes next `(hover_idx, center_x, pill_w)` during a Q-elastic horizontal segmented-control
+/// or toolbar track drag with smooth mercury width interpolation and strict clamping inside the
+/// track. Shared single implementation reused by Settings, Clipboard, and Capture toolbars.
+pub fn compute_segment_drag_geometry(
+    rects: &[(f32, f32)],
+    rel_x: f32,
+    moved: bool,
+    initial_idx: usize,
+    prev_w: f32,
+) -> (usize, f32, f32) {
+    if rects.is_empty() {
+        return (0, 0.0, prev_w.max(24.0));
+    }
+    let total_w = rects
+        .last()
+        .map(|&(x, w)| x + w)
+        .unwrap_or(prev_w.max(24.0));
+    let mut best_idx = initial_idx.min(rects.len() - 1);
+    let mut best_dist = f32::INFINITY;
+    for (idx, &(rx, rw)) in rects.iter().enumerate() {
+        let center = rx + rw * 0.5;
+        let dist = (rel_x - center).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    let (target_rx, target_rw) = rects[best_idx];
+    let next_w = if moved {
+        prev_w + (target_rw - prev_w) * 0.35
+    } else {
+        target_rw
+    };
+    let half_w = next_w * 0.5;
+    let max_center = (total_w - half_w).max(half_w);
+    let center_x = if moved {
+        rel_x.clamp(half_w, max_center)
+    } else {
+        target_rx + target_rw * 0.5
+    };
+    (best_idx, center_x, next_w)
+}
+
+/// Extracts an edge-clamped [`BackdropRgba`] patch from an in-memory RGBA8 buffer (such as a
+/// frozen capture display image or pinned image) with zero OS screen-capture IPC.
+/// Edge coordinates outside `[0, src_w) × [0, src_h)` clamp cleanly to the nearest border pixel
+/// so floating Liquid Glass islands near screen edges never bleed transparent black.
+pub fn extract_backdrop_from_rgba_clamped(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    region_px: Rect,
+    max_dim: u32,
+) -> Option<BackdropRgba> {
+    let min_bytes = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if src_w < 2
+        || src_h < 2
+        || src_rgba.len() < min_bytes
+        || !region_px.size.width.is_finite()
+        || !region_px.size.height.is_finite()
+        || region_px.size.width < 2.0
+        || region_px.size.height < 2.0
+    {
+        return None;
+    }
+    let max_d = max_dim.clamp(16, 420) as f32;
+    let longest = region_px.size.width.max(region_px.size.height);
+    let scale = (max_d / longest).min(1.0);
+    let dst_w = ((region_px.size.width * scale).round() as u32).max(8);
+    let dst_h = ((region_px.size.height * scale).round() as u32).max(8);
+
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let max_sx = (src_w - 1) as i32;
+    let max_sy = (src_h - 1) as i32;
+    let inv_dw = region_px.size.width / dst_w as f32;
+    let inv_dh = region_px.size.height / dst_h as f32;
+    let sw_usize = src_w as usize;
+
+    for y in 0..dst_h {
+        let sy = (region_px.origin.y + (y as f32 + 0.5) * inv_dh)
+            .floor()
+            .clamp(0.0, max_sy as f32) as usize;
+        let src_row = sy * sw_usize;
+        let dst_row = y as usize * dst_w as usize;
+        for x in 0..dst_w {
+            let sx = (region_px.origin.x + (x as f32 + 0.5) * inv_dw)
+                .floor()
+                .clamp(0.0, max_sx as f32) as usize;
+            let si = (src_row + sx) * 4;
+            let di = (dst_row + x as usize) * 4;
+            out[di] = src_rgba[si];
+            out[di + 1] = src_rgba[si + 1];
+            out[di + 2] = src_rgba[si + 2];
+            out[di + 3] = 255;
+        }
+    }
+
+    Some(BackdropRgba {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+    })
+}
+
+/// Synthesizes a borderless Liquid Glass floating island directly from an in-RAM RGBA8 scene
+/// buffer (`display_image` in screenshot overlays or `image_pixels` in pin windows), returning
+/// `(RenderImage, average_luminance)` so callers can adapt icon/text contrast with zero OS IPC.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_dock_glass_surface(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    region_px: Rect,
+    logical_width: f32,
+    logical_height: f32,
+    corner_radius_logical: f32,
+    shadow_pad_logical: f32,
+    is_dark: bool,
+    settings: &GlassSettings,
+) -> Option<(Arc<RenderImage>, f32)> {
+    if settings.engine == GlassEngine::Solid {
+        return None;
+    }
+    let backdrop = extract_backdrop_from_rgba_clamped(src_rgba, src_w, src_h, region_px, 320)?;
+    let luma = measure_average_luminance(&backdrop);
+    let img = synthesize_liquid_glass_image(
+        &backdrop,
+        logical_width + shadow_pad_logical * 2.0,
+        logical_height + shadow_pad_logical * 2.0,
+        corner_radius_logical,
+        shadow_pad_logical,
+        is_dark,
+        settings,
+    )?;
+    Some((img, luma))
+}
+
+/// Synthesizes a strictly non-magnifying (`1.00×`, zero dome zoom) translucent Liquid Glass
+/// sliding/dragging capsule for floating capture toolbars and segmented controls.
+/// Returns `None` when `settings.engine == GlassEngine::Solid`.
+pub fn synthesize_non_magnifying_glass_capsule(
+    lens_w: f32,
+    lens_h: f32,
+    is_dark: bool,
+    accent_rgb: Option<[u8; 3]>,
+    settings: &GlassSettings,
+) -> Option<Arc<RenderImage>> {
+    if settings.engine == GlassEngine::Solid || lens_w <= 4.0 || lens_h <= 4.0 {
+        return None;
+    }
+    let cfg = settings.clamped();
+    let refract_frac = cfg.refraction as f32 / 100.0;
     render_liquid_glass_capsule_image(
         lens_w,
         lens_h,
@@ -3011,6 +3179,94 @@ mod tests {
         };
         assert!(
             synthesize_slider_lens_droplet(172.0, 28.0, 0.5, 36.0, 22.0, false, &solid).is_none()
+        );
+    }
+
+    #[test]
+    fn liquid_glass_shadow_attaches_smoothly_without_detached_bottom_gap() {
+        let rgba = [30u8, 50, 120, 255].repeat(160 * 80);
+        let bg = BackdropRgba {
+            width: 160,
+            height: 80,
+            rgba,
+        };
+        let settings = GlassSettings::default();
+        let bgra = render_glass_bgra_pixels(&bg, 160, 80, 20.0, 14.0, true, &settings);
+        let cx = 80usize;
+        // Find last opaque row of the card (`alpha >= 200`), then check rows right below it.
+        let mut last_card_y = 0usize;
+        for y in 0..80 {
+            if bgra[(y * 160 + cx) * 4 + 3] >= 200 {
+                last_card_y = y;
+            }
+        }
+        assert!(last_card_y > 40 && last_card_y < 72);
+        // Directly underneath the card bottom edge there must be immediate non-zero drop shadow
+        // (zero detached transparent gap!) decaying smoothly toward the outer margin.
+        let a_below_1 = bgra[((last_card_y + 2) * 160 + cx) * 4 + 3];
+        let a_below_2 = bgra[((last_card_y + 4) * 160 + cx) * 4 + 3];
+        let a_outer = bgra[(79 * 160 + cx) * 4 + 3];
+        assert!(
+            a_below_1 > 20,
+            "shadow must attach immediately below glass edge (got alpha={a_below_1})"
+        );
+        assert!(
+            a_below_1 >= a_below_2 && a_below_2 > a_outer,
+            "shadow must decay monotonically downward without detached band ({a_below_1} -> {a_below_2} -> {a_outer})"
+        );
+    }
+
+    #[test]
+    fn shared_dock_glass_surface_clamps_out_of_bounds_edges_and_returns_luminance() {
+        let w = 120u32;
+        let h = 80u32;
+        let rgba = [240u8, 244, 250, 255].repeat((w * h) as usize);
+        let settings = GlassSettings::default();
+        // Region deliberately extends past bottom edge (y=50, h=48 on 80px image)
+        let (img, luma) = synthesize_dock_glass_surface(
+            &rgba,
+            w,
+            h,
+            Rect::new(10.0, 50.0, 100.0, 48.0),
+            100.0,
+            40.0,
+            20.0,
+            12.0,
+            false,
+            &settings,
+        )
+        .expect("dock glass surface");
+        assert!(
+            luma > 0.90,
+            "bright backdrop should measure high luma ({luma})"
+        );
+        let sz = img.size(0);
+        let bytes = img.as_bytes(0).expect("dock glass bytes");
+        let center_idx =
+            ((sz.height.0 as usize / 2) * sz.width.0 as usize + (sz.width.0 as usize / 2)) * 4;
+        assert_eq!(bytes[center_idx + 3], 255);
+
+        assert!(
+            synthesize_non_magnifying_glass_capsule(44.0, 30.0, true, None, &settings).is_some()
+        );
+        let solid = GlassSettings {
+            engine: GlassEngine::Solid,
+            ..settings
+        };
+        assert!(
+            synthesize_dock_glass_surface(
+                &rgba,
+                w,
+                h,
+                Rect::new(10.0, 10.0, 80.0, 40.0),
+                80.0,
+                40.0,
+                20.0,
+                12.0,
+                true,
+                &solid,
+            )
+            .is_none()
         );
     }
 }

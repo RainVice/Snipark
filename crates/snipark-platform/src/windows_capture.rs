@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT, W
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
@@ -99,6 +99,12 @@ impl ScreenCapturePort for PlatformScreenCapture {
                 {
                     restore_hwnds.push(hwnd);
                 }
+            }
+        }
+        if !restore_hwnds.is_empty() {
+            // SAFETY: Waits for one DWM composition cycle so newly excluded HWNDs are hidden from BitBlt.
+            unsafe {
+                let _ = DwmFlush();
             }
         }
 

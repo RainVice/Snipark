@@ -166,6 +166,172 @@ pub fn flatten_annotations(
     out
 }
 
+/// Optional visual presentation effects baked into exported / copied / pinned screenshots:
+/// anti-aliased rounded corners (transparent outside radius) and smooth elevation drop shadow.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CaptureExportStyle {
+    /// Corner radius in physical pixels (`0.0` = sharp rectangle).
+    pub corner_radius_px: f32,
+    /// When `true`, expands canvas with transparent padding and composites a soft drop shadow.
+    pub shadow_enabled: bool,
+    /// Elevation shadow blur spread in physical pixels (`4.0..=128.0`).
+    pub shadow_blur_px: f32,
+}
+
+impl CaptureExportStyle {
+    pub fn is_identity(self) -> bool {
+        self.corner_radius_px <= 0.01 && !self.shadow_enabled
+    }
+}
+
+#[inline]
+fn sd_round_box(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let qx = px.abs() - (half_w - radius);
+    let qy = py.abs() - (half_h - radius);
+    let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let in_dist = qx.max(qy).min(0.0);
+    out_dist + in_dist - radius
+}
+
+/// Applies anti-aliased SDF rounded corners and/or a transparent-margin elevation drop shadow
+/// to `src`. Both shadow layers clamp negative SDF distances to `0.0` so the shadow attaches
+/// seamlessly to the card perimeter with zero detached gap.
+pub fn apply_export_style(src: &PixelBuffer, style: CaptureExportStyle) -> PixelBuffer {
+    if src.width == 0 || src.height == 0 || style.is_identity() {
+        return src.clone();
+    }
+
+    let half_w = src.width as f32 * 0.5;
+    let half_h = src.height as f32 * 0.5;
+    let radius = style.corner_radius_px.clamp(0.0, half_w.min(half_h));
+
+    if !style.shadow_enabled {
+        let mut out = src.clone();
+        if radius <= 0.01 {
+            return out;
+        }
+        let corner_span = (radius.ceil() as u32).saturating_add(2).min(src.width);
+        let corner_h = (radius.ceil() as u32).saturating_add(2).min(src.height);
+        let w = out.width;
+        let h = out.height;
+        let ranges_y = [0..corner_h, h.saturating_sub(corner_h)..h];
+        let ranges_x = [0..corner_span, w.saturating_sub(corner_span)..w];
+        for ry in &ranges_y {
+            for y in ry.clone() {
+                let sy = y as f32 + 0.5 - half_h;
+                for rx in &ranges_x {
+                    for x in rx.clone() {
+                        let sx = x as f32 + 0.5 - half_w;
+                        let sd = sd_round_box(sx, sy, half_w, half_h, radius);
+                        let cov = (0.5 - sd).clamp(0.0, 1.0);
+                        if cov < 0.999 {
+                            let idx = (y as usize * w as usize + x as usize) * 4;
+                            if cov <= 0.001 {
+                                out.rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                            } else {
+                                out.rgba[idx + 3] =
+                                    ((out.rgba[idx + 3] as f32) * cov).round().clamp(0.0, 255.0)
+                                        as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    let blur = style.shadow_blur_px.clamp(4.0, 128.0);
+    let y_off = (blur * 0.30).round();
+    let pad_x = (blur * 1.40).ceil().max(12.0) as u32;
+    let pad_top = (blur * 1.15).ceil().max(10.0) as u32;
+    let pad_bottom = (blur * 1.60 + y_off).ceil().max(16.0) as u32;
+
+    let out_w = src.width.saturating_add(pad_x.saturating_mul(2));
+    let out_h = src
+        .height
+        .saturating_add(pad_top)
+        .saturating_add(pad_bottom);
+    let mut out = PixelBuffer::solid(out_w, out_h, 0, 0, 0, 0);
+
+    let center_x = pad_x as f32 + half_w;
+    let center_y = pad_top as f32 + half_h;
+    let amb_sigma_sq = (blur * 0.56).max(2.0).powi(2) * 2.0;
+    let contact_sigma_sq = (blur * 0.20).max(1.5).powi(2) * 2.0;
+    let contact_y_off = y_off * 0.25;
+    let sh_rgb = [8.0_f32, 12.0_f32, 22.0_f32];
+
+    let inner_x0 = pad_x.saturating_add(radius.ceil() as u32 + 1);
+    let inner_x1 = pad_x
+        .saturating_add(src.width)
+        .saturating_sub(radius.ceil() as u32 + 1);
+    let inner_y0 = pad_top.saturating_add(radius.ceil() as u32 + 1);
+    let inner_y1 = pad_top
+        .saturating_add(src.height)
+        .saturating_sub(radius.ceil() as u32 + 1);
+
+    for oy in 0..out_h {
+        let sy = oy as f32 + 0.5 - center_y;
+        let in_src_y = oy >= pad_top && oy < pad_top + src.height;
+        let full_row_fast = oy >= inner_y0 && oy < inner_y1 && inner_x0 < inner_x1;
+
+        for ox in 0..out_w {
+            if full_row_fast && ox >= inner_x0 && ox < inner_x1 {
+                let si = ((oy - pad_top) as usize * src.width as usize + (ox - pad_x) as usize) * 4;
+                let di = (oy as usize * out_w as usize + ox as usize) * 4;
+                if src.rgba[si + 3] == 255 {
+                    out.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+                    continue;
+                }
+            }
+
+            let sx = ox as f32 + 0.5 - center_x;
+            let sd_fg = sd_round_box(sx, sy, half_w, half_h, radius);
+            let fg_cov = (0.5 - sd_fg).clamp(0.0, 1.0);
+
+            let sd_amb = sd_round_box(sx, sy - y_off, half_w, half_h, radius).max(0.0);
+            let amb_a = (-(sd_amb * sd_amb) / amb_sigma_sq).exp() * 0.34;
+            let sd_con = sd_round_box(sx, sy - contact_y_off, half_w, half_h, radius).max(0.0);
+            let con_a = (-(sd_con * sd_con) / contact_sigma_sq).exp() * 0.18;
+            let sh_a = (amb_a + con_a).clamp(0.0, 0.50);
+
+            let di = (oy as usize * out_w as usize + ox as usize) * 4;
+            let (fg_r, fg_g, fg_b, src_a) =
+                if fg_cov > 0.001 && in_src_y && ox >= pad_x && ox < pad_x + src.width {
+                    let si =
+                        ((oy - pad_top) as usize * src.width as usize + (ox - pad_x) as usize) * 4;
+                    let a = (src.rgba[si + 3] as f32 / 255.0) * fg_cov;
+                    (
+                        src.rgba[si] as f32,
+                        src.rgba[si + 1] as f32,
+                        src.rgba[si + 2] as f32,
+                        a,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+
+            let out_a = src_a + sh_a * (1.0 - src_a);
+            if out_a <= 0.001 {
+                continue;
+            }
+            let bg_w = sh_a * (1.0 - src_a);
+            out.rgba[di] = ((fg_r * src_a + sh_rgb[0] * bg_w) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.rgba[di + 1] = ((fg_g * src_a + sh_rgb[1] * bg_w) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.rgba[di + 2] = ((fg_b * src_a + sh_rgb[2] * bg_w) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out.rgba[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    out
+}
+
 /// Extracts a `(2*radius + 1) x (2*radius + 1)` pixel patch centered on `(cx, cy)` for the magnifier loupe.
 pub fn extract_magnifier_patch(
     src: &PixelBuffer,
@@ -1919,5 +2085,68 @@ mod tests {
         // Just outside top-left corner of ellipse bounding box (inside bbox, outside ellipse!)
         assert_eq!(covers(&veil_mix, 102.0, 42.0), 1);
         assert_eq!(covers(&veil_mix, 5.0, 5.0), 1);
+    }
+
+    #[test]
+    fn export_style_rounded_corners_and_attached_drop_shadow() {
+        let src = PixelBuffer::solid(120, 80, 240, 120, 40, 255);
+
+        // 1. Identity style returns exact copy
+        let same = apply_export_style(&src, CaptureExportStyle::default());
+        assert_eq!(same.width, 120);
+        assert_eq!(same.height, 80);
+        assert_eq!(same.sample_rgba(0, 0), [240, 120, 40, 255]);
+
+        // 2. Corner radius trims extreme corners to transparent while keeping center opaque
+        let rounded = apply_export_style(
+            &src,
+            CaptureExportStyle {
+                corner_radius_px: 20.0,
+                shadow_enabled: false,
+                shadow_blur_px: 0.0,
+            },
+        );
+        assert_eq!(rounded.width, 120);
+        assert_eq!(rounded.height, 80);
+        assert_eq!(rounded.sample_rgba(0, 0)[3], 0);
+        assert_eq!(rounded.sample_rgba(119, 79)[3], 0);
+        assert_eq!(rounded.sample_rgba(60, 40), [240, 120, 40, 255]);
+
+        // 3. Rounded + drop shadow expands canvas, attaches smoothly right below card bottom (no detached gap),
+        //    and fades cleanly to transparent at outer corners.
+        let shadowed = apply_export_style(
+            &src,
+            CaptureExportStyle {
+                corner_radius_px: 16.0,
+                shadow_enabled: true,
+                shadow_blur_px: 24.0,
+            },
+        );
+        assert!(shadowed.width > src.width);
+        assert!(shadowed.height > src.height);
+        assert_eq!(shadowed.sample_rgba(0, 0)[3], 0);
+
+        let pad_x = (shadowed.width - src.width) / 2;
+        let center_x = (pad_x + src.width / 2) as i32;
+        let pad_top = (24.0_f32 * 1.15).ceil().max(10.0) as i32;
+        let card_bottom = pad_top + src.height as i32;
+
+        // Center pixel matches original color
+        assert_eq!(
+            shadowed.sample_rgba(center_x, pad_top + 40),
+            [240, 120, 40, 255]
+        );
+        // Immediately below card bottom edge: shadow is strongest right at the edge and decays monotonically!
+        let a_1 = shadowed.sample_rgba(center_x, card_bottom + 1)[3];
+        let a_4 = shadowed.sample_rgba(center_x, card_bottom + 4)[3];
+        let a_12 = shadowed.sample_rgba(center_x, card_bottom + 12)[3];
+        assert!(
+            a_1 > 50,
+            "expected attached shadow right below edge, got {a_1}"
+        );
+        assert!(
+            a_1 >= a_4 && a_4 > a_12,
+            "shadow should decay smoothly: {a_1} >= {a_4} > {a_12}"
+        );
     }
 }

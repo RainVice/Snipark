@@ -408,7 +408,8 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
     let RawWindowHandle::AppKit(handle) = raw else {
         return;
     };
-    // SAFETY: Configures our own AppKit overlay NSWindow to float above menus/fullscreen spaces.
+    // SAFETY: Configures our own AppKit overlay NSWindow to float above menus/fullscreen spaces
+    // and excludes it from CoreGraphics capture so Refresh Capture recaptures live pixels behind it.
     unsafe {
         let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
         if let Some(win) = view.window() {
@@ -417,6 +418,7 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary,
             );
+            win.setSharingType(NSWindowSharingType::None);
             win.orderFrontRegardless();
         }
     }
