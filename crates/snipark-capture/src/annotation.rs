@@ -344,10 +344,18 @@ impl AnnotationItem {
                 font_size,
                 y,
             } => {
-                let est_w = (text.chars().count() as f32 * font_size * 0.65).max(font_size * 1.5);
+                let est_w = text
+                    .lines()
+                    .map(|line| {
+                        line.chars()
+                            .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+                            .sum::<f32>()
+                            * *font_size
+                    })
+                    .fold(*font_size * 1.5, f32::max);
                 let lines = text.lines().count().max(1) as f32;
-                let est_h = font_size * 1.35 * lines;
-                (*x - 2.0, *y - 2.0, *x + est_w + 4.0, *y + est_h + 4.0)
+                let est_h = *font_size * 1.35 * lines;
+                (*x - 2.0, *y - 2.0, *x + est_w + 6.0, *y + est_h + 4.0)
             }
             AnnotationKind::Counter { x, y, radius, .. } => {
                 (*x - *radius, *y - *radius, *x + *radius, *y + *radius)
@@ -647,6 +655,180 @@ impl AnnotationDocument {
         false
     }
 
+    pub fn text_item_at(
+        &self,
+        px: f32,
+        py: f32,
+        tolerance: f32,
+    ) -> Option<(AnnotationId, f32, f32, String, RgbaColor, f32)> {
+        self.items.iter().rev().find_map(|item| {
+            if let AnnotationKind::Text {
+                x,
+                y,
+                text,
+                font_size,
+            } = &item.kind
+                && item.hit_test(px, py, tolerance)
+            {
+                Some((item.id, *x, *y, text.clone(), item.color, *font_size))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Updates an existing `AnnotationKind::Text` annotation in place with undo support.
+    /// If `text` trims to empty, removes the annotation cleanly (matching PixPin behavior).
+    pub fn update_text_item(
+        &mut self,
+        id: AnnotationId,
+        text: String,
+        color: RgbaColor,
+        font_size: f32,
+    ) -> bool {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.checkpoint();
+            self.items.remove(pos);
+            if self.selected_id == Some(id) {
+                self.selected_id = None;
+            }
+            return true;
+        }
+        let clamped_fs = font_size.clamp(12.0, 96.0);
+        let unchanged = matches!(
+            &self.items[pos].kind,
+            AnnotationKind::Text { text: cur, font_size: cur_fs, .. }
+                if cur == trimmed && (*cur_fs - clamped_fs).abs() < 0.01 && self.items[pos].color == color
+        );
+        if unchanged {
+            self.selected_id = Some(id);
+            return false;
+        }
+        self.checkpoint();
+        let item = &mut self.items[pos];
+        item.color = color;
+        if let AnnotationKind::Text {
+            text: dst,
+            font_size: dst_fs,
+            ..
+        } = &mut item.kind
+        {
+            *dst = trimmed.to_string();
+            *dst_fs = clamped_fs;
+        }
+        self.selected_id = Some(id);
+        true
+    }
+
+    /// Adjusts the active size/thickness/intensity/font-size/zoom of the currently selected
+    /// annotation via mouse wheel (`step` > 0 increases, `step` < 0 decreases).
+    pub fn adjust_selected_size(&mut self, step: i32) -> bool {
+        if step == 0 {
+            return false;
+        }
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        let s = step as f32;
+        match &mut item.kind {
+            AnnotationKind::Text { font_size, .. } => {
+                let next = (*font_size + s * 2.0).clamp(12.0, 96.0);
+                if (next - *font_size).abs() < 0.01 {
+                    return false;
+                }
+                *font_size = next;
+                true
+            }
+            AnnotationKind::Counter { radius, .. } => {
+                let next_r = (*radius + s * 2.0).clamp(10.0, 40.0);
+                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                if (next_r - *radius).abs() < 0.01 && (next_w - item.stroke_width).abs() < 0.01 {
+                    return false;
+                }
+                *radius = next_r;
+                item.stroke_width = next_w;
+                true
+            }
+            AnnotationKind::Blur { radius, .. } => {
+                let next_r = ((*radius as i32) + step * 2).clamp(4, 36) as u32;
+                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                if next_r == *radius && (next_w - item.stroke_width).abs() < 0.01 {
+                    return false;
+                }
+                *radius = next_r;
+                item.stroke_width = next_w;
+                true
+            }
+            AnnotationKind::Mosaic { block_size, .. } => {
+                let next_b = ((*block_size as i32) + step * 2).clamp(6, 38) as u32;
+                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                if next_b == *block_size && (next_w - item.stroke_width).abs() < 0.01 {
+                    return false;
+                }
+                *block_size = next_b;
+                item.stroke_width = next_w;
+                true
+            }
+            AnnotationKind::MosaicStroke {
+                brush_width,
+                block_size,
+                ..
+            } => {
+                let next_bw = (*brush_width + s * 4.0).clamp(12.0, 120.0);
+                let next_b = ((*block_size as i32) + step * 2).clamp(6, 38) as u32;
+                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                if (next_bw - *brush_width).abs() < 0.01
+                    && next_b == *block_size
+                    && (next_w - item.stroke_width).abs() < 0.01
+                {
+                    return false;
+                }
+                *brush_width = next_bw;
+                *block_size = next_b;
+                item.stroke_width = next_w;
+                true
+            }
+            AnnotationKind::Magnifier { zoom, .. } => {
+                let next_z = (*zoom + s).clamp(2.0, 4.0);
+                if (next_z - *zoom).abs() < 0.01 {
+                    return false;
+                }
+                *zoom = next_z;
+                true
+            }
+            _ => {
+                let next_w = (item.stroke_width + s).clamp(1.0, 24.0);
+                if (next_w - item.stroke_width).abs() < 0.01 {
+                    return false;
+                }
+                item.stroke_width = next_w;
+                true
+            }
+        }
+    }
+
+    pub fn set_selected_color(&mut self, color: RgbaColor) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        if self.items[pos].color == color {
+            return false;
+        }
+        self.checkpoint();
+        self.items[pos].color = color;
+        true
+    }
+
     pub fn delete_selected(&mut self) -> bool {
         let Some(id) = self.selected_id else {
             return false;
@@ -765,6 +947,94 @@ mod tests {
         // Single undo restores both erased items cleanly!
         assert!(doc.undo());
         assert_eq!(doc.items.len(), 2);
+    }
+
+    #[test]
+    fn text_in_place_reedit_and_wheel_size_adjustments() {
+        let mut doc = AnnotationDocument::new();
+        let tid = doc.add_item(
+            DEFAULT_PALETTE[0],
+            3.0,
+            AnnotationKind::Text {
+                x: 40.0,
+                y: 50.0,
+                text: "你好世界".to_string(),
+                font_size: 22.0,
+            },
+        );
+
+        // CJK bounding box covers rightmost character (~4 * 22 * 1.05 = 92px wide)
+        let hit = doc.text_item_at(120.0, 62.0, 4.0);
+        assert_eq!(hit.as_ref().map(|h| h.0), Some(tid));
+
+        // Update text, color, and font size in place with undo support
+        assert!(doc.update_text_item(tid, "更新文字".to_string(), DEFAULT_PALETTE[4], 28.0));
+        match &doc.items[0].kind {
+            AnnotationKind::Text {
+                text, font_size, ..
+            } => {
+                assert_eq!(text, "更新文字");
+                assert_eq!(*font_size, 28.0);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+        assert_eq!(doc.items[0].color, DEFAULT_PALETTE[4]);
+
+        // Wheel size adjustment works on selected Text, Blur, Mosaic, Counter, and Magnifier
+        assert!(doc.adjust_selected_size(2));
+        assert!(matches!(
+            doc.items[0].kind,
+            AnnotationKind::Text { font_size, .. } if (font_size - 32.0).abs() < 0.01
+        ));
+
+        // Undo restores original text cleanly
+        assert!(doc.undo());
+        assert!(matches!(
+            &doc.items[0].kind,
+            AnnotationKind::Text { text, font_size, .. }
+                if text == "你好世界" && (*font_size - 22.0).abs() < 0.01
+        ));
+
+        // Clearing text deletes the item cleanly
+        assert!(doc.update_text_item(tid, "   ".to_string(), DEFAULT_PALETTE[0], 22.0));
+        assert!(doc.items.is_empty());
+
+        // Test wheel adjust on Blur & Magnifier
+        let bid = doc.add_item(
+            DEFAULT_PALETTE[0],
+            4.0,
+            AnnotationKind::Blur {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 50.0,
+                y1: 50.0,
+                radius: 10,
+            },
+        );
+        assert_eq!(doc.selected_id, Some(bid));
+        assert!(doc.adjust_selected_size(1));
+        assert!(matches!(
+            doc.items[0].kind,
+            AnnotationKind::Blur { radius: 12, .. }
+        ));
+
+        let mid = doc.add_item(
+            DEFAULT_PALETTE[4],
+            3.0,
+            AnnotationKind::Magnifier {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 90.0,
+                y1: 90.0,
+                zoom: 2.0,
+            },
+        );
+        assert_eq!(doc.selected_id, Some(mid));
+        assert!(doc.adjust_selected_size(1));
+        assert!(matches!(
+            doc.items[1].kind,
+            AnnotationKind::Magnifier { zoom, .. } if (zoom - 3.0).abs() < 0.01
+        ));
     }
 
     #[test]

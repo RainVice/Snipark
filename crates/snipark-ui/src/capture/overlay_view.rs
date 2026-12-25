@@ -7,12 +7,12 @@ use gpui::{
     Subscription, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
-    AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, AnnotationToolGroup,
-    DEFAULT_PALETTE, DisplaySnapshot, OcrResult, PixelBuffer, PixelRect, RgbaColor, SelectionState,
-    SpotlightHole, WindowSnapRect, composite_virtual_pixel_rect, compute_blur_preview_blocks,
-    compute_mosaic_blocks, compute_mosaic_stroke_blocks, compute_spotlight_veil_rects,
-    extract_magnifier_callout_patch, extract_virtual_magnifier_patch, flatten_annotations,
-    hit_test_window_stack,
+    AnnotationDocument, AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool,
+    AnnotationToolGroup, DEFAULT_PALETTE, DisplaySnapshot, OcrResult, PixelBuffer, PixelRect,
+    RgbaColor, SelectionState, SpotlightHole, WindowSnapRect, composite_virtual_pixel_rect,
+    compute_blur_preview_blocks, compute_mosaic_blocks, compute_mosaic_stroke_blocks,
+    compute_spotlight_veil_rects, extract_magnifier_callout_patch, extract_virtual_magnifier_patch,
+    flatten_annotations, hit_test_window_stack,
 };
 use snipark_domain::{CaptureSettings, EntryId, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
@@ -30,26 +30,15 @@ use crate::shared::translation::{
 const HANDLE_HIT_RADIUS_LOGICAL: f32 = 9.0;
 const HANDLE_VISUAL_SIZE: f32 = 8.0;
 const STROKE_WIDTH_PRESETS: [f32; 3] = [2.0, 4.0, 7.0];
+const FONT_SIZE_PRESETS: [f32; 3] = [16.0, 22.0, 32.0];
 
 pub fn mosaic_block_size_for_stroke(stroke: f32, scale_x: f32) -> u32 {
-    let logical_block = if stroke <= 2.5 {
-        10.0
-    } else if stroke <= 5.0 {
-        16.0
-    } else {
-        24.0
-    };
-    (logical_block * scale_x.max(1.0)).round().clamp(8.0, 64.0) as u32
+    let logical_block = (6.0 + stroke.clamp(1.0, 24.0) * 1.6).clamp(6.0, 44.0);
+    (logical_block * scale_x.max(1.0)).round().clamp(6.0, 64.0) as u32
 }
 
 pub fn blur_radius_for_stroke(stroke: f32, scale_x: f32) -> u32 {
-    let logical_r = if stroke <= 2.5 {
-        6.0
-    } else if stroke <= 5.0 {
-        11.0
-    } else {
-        18.0
-    };
+    let logical_r = (3.0 + stroke.clamp(1.0, 24.0) * 1.25).clamp(4.0, 32.0);
     (logical_r * scale_x.max(1.0)).round().clamp(4.0, 36.0) as u32
 }
 
@@ -118,6 +107,7 @@ pub struct CaptureSessionState {
     pub active_tool: AnnotationTool,
     pub active_color: RgbaColor,
     pub active_stroke: f32,
+    pub active_font_size: f32,
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
     pub mosaic_brush_mode: bool,
@@ -132,6 +122,8 @@ pub struct CaptureSessionState {
 
     pub pending_text_pos: Option<(f32, f32)>,
     pub pending_text_display_idx: Option<usize>,
+    /// When `Some(id)`, the inline on-canvas editor is modifying an existing `Text` annotation in place.
+    pub editing_text_id: Option<AnnotationId>,
 
     pub ocr_result: Option<OcrResult>,
     pub ocr_loading: bool,
@@ -210,6 +202,7 @@ impl CaptureSessionState {
             active_tool: initial_tool,
             active_color: initial_color,
             active_stroke: initial_stroke,
+            active_font_size: 22.0,
             shape_filled: false,
             spotlight_ellipse: false,
             mosaic_brush_mode: false,
@@ -222,6 +215,7 @@ impl CaptureSessionState {
             polyline_points: Vec::new(),
             pending_text_pos: None,
             pending_text_display_idx: None,
+            editing_text_id: None,
             ocr_result: None,
             ocr_loading: false,
             translation_state: InlineTranslationState::Idle,
@@ -1029,7 +1023,7 @@ impl CaptureOverlayView {
                 theme_mode,
                 cx,
             );
-            ti.set_frameless(false);
+            ti.set_frameless(true);
             ti
         });
         let self_weak_submit = cx.entity().downgrade();
@@ -1045,6 +1039,7 @@ impl CaptureOverlayView {
                     v.session.update(cx, |s, cx| {
                         s.pending_text_pos = None;
                         s.pending_text_display_idx = None;
+                        s.editing_text_id = None;
                         cx.notify();
                     });
                     v.focus_handle.focus(win, cx);
@@ -1054,6 +1049,7 @@ impl CaptureOverlayView {
         });
 
         let sub = cx.observe(&session, |_, _, cx| cx.notify());
+        let text_sub = cx.observe(&text_input, |_, _, cx| cx.notify());
 
         Self {
             coordinator,
@@ -1068,7 +1064,7 @@ impl CaptureOverlayView {
             bg_image,
             focus_handle: cx.focus_handle(),
             text_input,
-            _subs: vec![sub],
+            _subs: vec![sub, text_sub],
         }
     }
 
@@ -1103,6 +1099,23 @@ impl CaptureOverlayView {
         let sx = self.display_image.width as f32 / img_rect.size.width.max(1.0);
         let sy = self.display_image.height as f32 / img_rect.size.height.max(1.0);
         (sx, sy)
+    }
+
+    fn sync_inline_text_style(&self, window: &Window, cx: &mut App) {
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
+        let inv_sx = 1.0 / sx.max(0.01);
+        let (fs, col) = {
+            let s = self.session.read(cx);
+            (
+                (s.active_font_size * inv_sx).clamp(12.0, 84.0),
+                s.active_color,
+            )
+        };
+        let color_hsla: Hsla = rgb(col.to_u32_rgb()).into();
+        self.text_input.update(cx, |ti, cx| {
+            ti.set_custom_style(Some(fs), Some(color_hsla), false, cx);
+        });
     }
 
     /// Converts a window-local GPUI mouse position into unified OS **virtual physical pixel**
@@ -1142,21 +1155,26 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.session.update(cx, |s, cx| {
-            if let Some((px_x, px_y)) = s.pending_text_pos.take()
-                && !text.trim().is_empty()
-            {
-                s.annotations.add_item(
-                    s.active_color,
-                    s.active_stroke,
-                    AnnotationKind::Text {
-                        x: px_x,
-                        y: px_y,
-                        text: text.trim().to_string(),
-                        font_size: (s.active_stroke * 5.0 + 14.0).clamp(16.0, 40.0),
-                    },
-                );
+            if let Some(edit_id) = s.editing_text_id.take() {
+                s.pending_text_pos = None;
+                s.pending_text_display_idx = None;
+                s.annotations
+                    .update_text_item(edit_id, text, s.active_color, s.active_font_size);
+            } else if let Some((px_x, px_y)) = s.pending_text_pos.take() {
+                if !text.trim().is_empty() {
+                    s.annotations.add_item(
+                        s.active_color,
+                        s.active_stroke,
+                        AnnotationKind::Text {
+                            x: px_x,
+                            y: px_y,
+                            text: text.trim().to_string(),
+                            font_size: s.active_font_size.clamp(12.0, 96.0),
+                        },
+                    );
+                }
+                s.pending_text_display_idx = None;
             }
-            s.pending_text_display_idx = None;
             cx.notify();
         });
         let ti = self.text_input.clone();
@@ -1167,10 +1185,7 @@ impl CaptureOverlayView {
         cx.notify();
     }
 
-    fn handle_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_only {
-            return;
-        }
+    fn handle_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let dy = match ev.delta {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => p.y.as_f32() / 24.0,
@@ -1179,11 +1194,74 @@ impl CaptureOverlayView {
             return;
         }
         let step = if dy > 0.0 { 1 } else { -1 };
-        self.session.update(cx, |s, cx| {
-            if s.cycle_hover_snap_level(step) {
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
+
+        let (sync_text_style, persist_stroke) = self.session.update(cx, |s, cx| {
+            // 1. Live font-size resize while typing or editing text directly on canvas
+            if s.pending_text_pos.is_some() {
+                let next = (s.active_font_size + step as f32 * 2.0).clamp(12.0, 96.0);
+                if (next - s.active_font_size).abs() >= 0.01 {
+                    s.active_font_size = next;
+                    cx.notify();
+                    return (true, None);
+                }
+                return (false, None);
+            }
+
+            // 2. In annotation mode: scroll adjusts selected element OR active tool thickness/size/zoom
+            if s.annot_mode {
+                if s.active_tool == AnnotationTool::Select && s.annotations.selected_id.is_some() {
+                    if s.annotations.adjust_selected_size(step) {
+                        cx.notify();
+                    }
+                    return (false, None);
+                }
+                match s.active_tool {
+                    AnnotationTool::Text => {
+                        let next = (s.active_font_size + step as f32 * 2.0).clamp(12.0, 96.0);
+                        if (next - s.active_font_size).abs() >= 0.01 {
+                            s.active_font_size = next;
+                            cx.notify();
+                        }
+                        return (false, None);
+                    }
+                    AnnotationTool::Magnifier => {
+                        let next = (s.magnifier_zoom + step as f32).clamp(2.0, 4.0);
+                        if (next - s.magnifier_zoom).abs() >= 0.01 {
+                            s.magnifier_zoom = next;
+                            cx.notify();
+                        }
+                        return (false, None);
+                    }
+                    _ => {
+                        let next = (s.active_stroke + step as f32).clamp(1.0, 24.0);
+                        if (next - s.active_stroke).abs() >= 0.01 {
+                            s.active_stroke = next;
+                            if let Some(draft) = s.draft_item.as_mut() {
+                                draft.stroke_width = next * sx.max(1.0);
+                            }
+                            cx.notify();
+                            return (false, Some(next));
+                        }
+                        return (false, None);
+                    }
+                }
+            }
+
+            // 3. Before selection is created: cycle hovered window-snap hierarchy depth
+            if !s.editor_only && s.cycle_hover_snap_level(step as isize) {
                 cx.notify();
             }
+            (false, None)
         });
+
+        if sync_text_style {
+            self.sync_inline_text_style(window, cx);
+        }
+        if let Some(w) = persist_stroke {
+            self.coordinator.update(cx, |c, _| c.last_stroke_width = w);
+        }
     }
 
     fn handle_mouse_down(
@@ -1198,16 +1276,58 @@ impl CaptureOverlayView {
         let (sx, _) = self.scale_xy_for(img_rect);
 
         if ev.button == MouseButton::Right {
-            let had_poly = self.session.update(cx, |s, cx| {
+            // Layered PixPin-style right-click step-back (NEVER nukes annotations on accidental click!):
+            // 1) Close open tool dropdown
+            // 2) Commit active inline text editor
+            // 3) Finish active polyline
+            // 4) Close OCR/translation card
+            // 5) Deselect selected annotation
+            // 6) Exit annotation mode back to selection adjustment (keeping all annotations)
+            // 7) Clear empty selection (only when no annotations exist yet!)
+            // 8) Close overlay ONLY when no selection exists and not in standalone editor mode
+            if self.session.read(cx).pending_text_pos.is_some() {
+                let existing = self.text_input.read(cx).text().to_string();
+                self.commit_text_annotation(existing, window, cx);
+                return;
+            }
+            let should_close_overlay = self.session.update(cx, |s, cx| {
+                if s.open_tool_dropdown.take().is_some() {
+                    cx.notify();
+                    return false;
+                }
                 if !s.polyline_points.is_empty() {
                     s.commit_polyline(sx);
                     cx.notify();
-                    true
-                } else {
-                    false
+                    return false;
                 }
+                if s.ocr_result.is_some() {
+                    s.ocr_result = None;
+                    s.translation_state = InlineTranslationState::Idle;
+                    cx.notify();
+                    return false;
+                }
+                if s.annotations.selected_id.is_some() {
+                    s.annotations.selected_id = None;
+                    cx.notify();
+                    return false;
+                }
+                if s.annot_mode && !s.editor_only {
+                    s.annot_mode = false;
+                    cx.notify();
+                    return false;
+                }
+                if s.selection.rect.is_some() && !s.editor_only {
+                    if s.annotations.is_empty() {
+                        s.selection.rect = None;
+                        s.selection.hover_snap =
+                            s.hover_snap_stack.get(s.hover_snap_level).copied();
+                        cx.notify();
+                    }
+                    return false;
+                }
+                !s.editor_only && s.selection.rect.is_none()
             });
-            if !had_poly {
+            if should_close_overlay {
                 let coord = self.coordinator.clone();
                 coord.update(cx, |c, cx| c.close_all_overlays(cx));
             }
@@ -1218,7 +1338,8 @@ impl CaptureOverlayView {
             return;
         }
 
-        // Double-click finishes active polyline OR copies selection immediately like PixPin.
+        // Double-click finishes active polyline, opens existing Text annotation for inline editing,
+        // OR copies selection immediately like PixPin.
         if ev.click_count >= 2 {
             let handled_poly = self.session.update(cx, |s, cx| {
                 if s.annot_mode
@@ -1235,6 +1356,39 @@ impl CaptureOverlayView {
             if handled_poly {
                 return;
             }
+
+            // Double-click any existing Text annotation while in Select (or non-drawing) mode to re-edit in place!
+            let disp_idx = self.display_index;
+            let reedit_text: Option<String> = self.session.update(cx, |s, cx| {
+                if s.annot_mode
+                    && matches!(s.active_tool, AnnotationTool::Select | AnnotationTool::Text)
+                    && let Some((id, tx, ty, existing, col, fs)) =
+                        s.annotations
+                            .text_item_at(virt.0 as f32, virt.1 as f32, 8.0 * sx)
+                {
+                    s.editing_text_id = Some(id);
+                    s.pending_text_pos = Some((tx, ty));
+                    s.pending_text_display_idx = Some(disp_idx);
+                    s.active_color = col;
+                    s.active_font_size = fs;
+                    s.annotations.selected_id = Some(id);
+                    s.drag = OverlayDrag::None;
+                    cx.notify();
+                    Some(existing)
+                } else {
+                    None
+                }
+            });
+            if let Some(existing) = reedit_text {
+                self.sync_inline_text_style(window, cx);
+                self.text_input.update(cx, |ti, cx| {
+                    ti.set_text(existing, cx);
+                    ti.focus_handle(cx).focus(window, cx);
+                });
+                cx.notify();
+                return;
+            }
+
             let copy_img = {
                 let s = self.session.read(cx);
                 if !s.annot_mode
@@ -1277,7 +1431,8 @@ impl CaptureOverlayView {
         }
 
         let display_idx = self.display_index;
-        let open_text_input = self.session.update(cx, |s, cx| {
+        // Returns `Some(initial_text)` if we should open & focus the inline text editor
+        let open_text_initial: Option<String> = self.session.update(cx, |s, cx| {
             s.cursor_phys = virt;
             s.active_display_idx = display_idx;
 
@@ -1293,16 +1448,17 @@ impl CaptureOverlayView {
                             };
                         }
                         cx.notify();
-                        false
+                        None
                     }
                     AnnotationTool::Eraser => {
                         let mut need_cp = true;
-                        s.annotations.erase_at(px_x, px_y, 10.0 * sx, &mut need_cp);
+                        let tol = ((6.0 + s.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
+                        s.annotations.erase_at(px_x, px_y, tol, &mut need_cp);
                         s.drag = OverlayDrag::Erasing {
                             checkpoint_needed: need_cp,
                         };
                         cx.notify();
-                        false
+                        None
                     }
                     AnnotationTool::Polyline => {
                         s.polyline_points.push((px_x, px_y));
@@ -1317,7 +1473,7 @@ impl CaptureOverlayView {
                             },
                         });
                         cx.notify();
-                        false
+                        None
                     }
                     AnnotationTool::Counter => {
                         let num = s.annotations.next_counter_value();
@@ -1328,17 +1484,32 @@ impl CaptureOverlayView {
                                 x: px_x,
                                 y: px_y,
                                 number: num,
-                                radius: (13.0 * sx).max(12.0),
+                                radius: ((9.0 + s.active_stroke * 1.2) * sx).clamp(10.0, 44.0),
                             },
                         );
                         cx.notify();
-                        false
+                        None
                     }
                     AnnotationTool::Text => {
-                        s.pending_text_pos = Some((px_x, px_y));
-                        s.pending_text_display_idx = Some(display_idx);
-                        cx.notify();
-                        true
+                        // Clicking an existing Text annotation opens it for in-place re-editing!
+                        if let Some((id, tx, ty, existing, col, fs)) =
+                            s.annotations.text_item_at(px_x, px_y, 8.0 * sx)
+                        {
+                            s.editing_text_id = Some(id);
+                            s.pending_text_pos = Some((tx, ty));
+                            s.pending_text_display_idx = Some(display_idx);
+                            s.active_color = col;
+                            s.active_font_size = fs;
+                            s.annotations.selected_id = Some(id);
+                            cx.notify();
+                            Some(existing)
+                        } else {
+                            s.editing_text_id = None;
+                            s.pending_text_pos = Some((px_x, px_y));
+                            s.pending_text_display_idx = Some(display_idx);
+                            cx.notify();
+                            Some(String::new())
+                        }
                     }
                     _ => {
                         s.drag = OverlayDrag::Drawing {
@@ -1347,7 +1518,7 @@ impl CaptureOverlayView {
                         };
                         s.update_draft_item((px_x, px_y), (px_x, px_y), &[(px_x, px_y)], sx);
                         cx.notify();
-                        false
+                        None
                     }
                 }
             } else {
@@ -1355,13 +1526,18 @@ impl CaptureOverlayView {
                 s.selection.begin_new_or_adjust(virt, rad_px);
                 s.drag = OverlayDrag::Selection;
                 cx.notify();
-                false
+                None
             }
         });
 
-        if open_text_input {
+        if let Some(initial_text) = open_text_initial {
+            self.sync_inline_text_style(window, cx);
             self.text_input.update(cx, |ti, cx| {
-                ti.clear(window, cx);
+                if initial_text.is_empty() {
+                    ti.clear(window, cx);
+                } else {
+                    ti.set_text(initial_text, cx);
+                }
                 ti.focus_handle(cx).focus(window, cx);
             });
             cx.notify();
@@ -1448,12 +1624,10 @@ impl CaptureOverlayView {
                     cx.notify();
                 }
                 OverlayDrag::Erasing { checkpoint_needed } => {
-                    if s.annotations.erase_at(
-                        virt.0 as f32,
-                        virt.1 as f32,
-                        10.0 * sx,
-                        checkpoint_needed,
-                    ) {
+                    let tol = ((6.0 + s.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
+                    if s.annotations
+                        .erase_at(virt.0 as f32, virt.1 as f32, tol, checkpoint_needed)
+                    {
                         cx.notify();
                     }
                 }
@@ -1511,6 +1685,7 @@ impl CaptureOverlayView {
             } else if s.pending_text_pos.is_some() {
                 s.pending_text_pos = None;
                 s.pending_text_display_idx = None;
+                s.editing_text_id = None;
                 cx.notify();
                 false
             } else if s.ocr_result.is_some() {
@@ -1896,6 +2071,7 @@ impl Render for CaptureOverlayView {
         let active_tool = s.active_tool;
         let active_color = s.active_color;
         let active_stroke = s.active_stroke;
+        let active_font_size = s.active_font_size;
         let shape_filled = s.shape_filled;
         let spotlight_ellipse = s.spotlight_ellipse;
         let mosaic_brush_mode = s.mosaic_brush_mode;
@@ -1922,6 +2098,7 @@ impl Render for CaptureOverlayView {
         let ann_items = s.annotations.items.clone();
         let draft_clone = s.draft_item.clone();
         let selected_ann_id = s.annotations.selected_id;
+        let editing_text_id = s.editing_text_id;
         let pending_text_pos = if s.pending_text_display_idx == Some(disp_idx) {
             s.pending_text_pos
         } else {
@@ -1982,150 +2159,67 @@ impl Render for CaptureOverlayView {
             }
         }
 
-        // 2. Dark dim scrim outside the active cross-monitor selection (4 crisp non-overlapping strips!)
+        // 2. Dark dim scrim outside the active cross-monitor selection (4 crisp non-overlapping strips).
+        //    Rendered strictly BELOW annotations so out-of-bounds annotations remain visible and
+        //    grab-able when dragged partially outside the selection box!
         let scrim = rgba(0x0000007A);
         let active_phys = sel_phys_opt.or(hover_phys_opt);
-        if let Some(full_phys) = active_phys {
-            if let Some(vis_phys) = full_phys.intersection(disp_phys) {
+        let visible_sel_ui = active_phys.and_then(|full_phys| {
+            full_phys.intersection(disp_phys).map(|vis_phys| {
                 let l = phys_to_ui_x(vis_phys.x as f32).clamp(0.0, win_w);
                 let t_y = phys_to_ui_y(vis_phys.y as f32).clamp(0.0, win_h);
                 let ri = phys_to_ui_x(vis_phys.right() as f32).clamp(l, win_w);
                 let b = phys_to_ui_y(vis_phys.bottom() as f32).clamp(t_y, win_h);
-
-                if !self.editor_only {
-                    root = root
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(0.0))
-                                .w(px(win_w))
-                                .h(px(t_y))
-                                .bg(scrim),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(b))
-                                .w(px(win_w))
-                                .h(px((win_h - b).max(0.0)))
-                                .bg(scrim),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(t_y))
-                                .w(px(l))
-                                .h(px((b - t_y).max(0.0)))
-                                .bg(scrim),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(ri))
-                                .top(px(t_y))
-                                .w(px((win_w - ri).max(0.0)))
-                                .h(px((b - t_y).max(0.0)))
-                                .bg(scrim),
-                        );
-                }
-
-                // Draw border ONLY on true outer edges of `full_phys` so cross-monitor seams stay clean!
-                let border_color = if sel_phys_opt.is_some() {
-                    rgb(0x3B82F6)
-                } else {
-                    rgb(0x60A5FA)
-                };
-                let mut border_div = div()
-                    .absolute()
-                    .left(px(l))
-                    .top(px(t_y))
-                    .w(px((ri - l).max(1.0)))
-                    .h(px((b - t_y).max(1.0)))
-                    .border_color(border_color);
-                if vis_phys.x == full_phys.x {
-                    border_div = border_div.border_l_2();
-                }
-                if vis_phys.right() == full_phys.right() {
-                    border_div = border_div.border_r_2();
-                }
-                if vis_phys.y == full_phys.y {
-                    border_div = border_div.border_t_2();
-                }
-                if vis_phys.bottom() == full_phys.bottom() {
-                    border_div = border_div.border_b_2();
-                }
-                root = root.child(border_div);
-
-                // Draw resize handles ONLY for handles residing on this monitor
-                if sel_phys_opt.is_some() && !annot_mode && !self.editor_only {
-                    let fl = full_phys.x;
-                    let ft = full_phys.y;
-                    let fr = full_phys.right();
-                    let fb = full_phys.bottom();
-                    let fmx = fl + (full_phys.width as i32) / 2;
-                    let fmy = ft + (full_phys.height as i32) / 2;
-                    for (hx_p, hy_p) in [
-                        (fl, ft),
-                        (fmx, ft),
-                        (fr, ft),
-                        (fl, fmy),
-                        (fr, fmy),
-                        (fl, fb),
-                        (fmx, fb),
-                        (fr, fb),
-                    ] {
-                        let on_this_disp = hx_p >= disp_phys.x
-                            && hx_p <= disp_phys.right()
-                            && hy_p >= disp_phys.y
-                            && hy_p <= disp_phys.bottom();
-                        if on_this_disp {
-                            let hx = phys_to_ui_x(hx_p as f32).clamp(0.0, win_w);
-                            let hy = phys_to_ui_y(hy_p as f32).clamp(0.0, win_h);
-                            root = root.child(
-                                div()
-                                    .absolute()
-                                    .left(px(hx - HANDLE_VISUAL_SIZE * 0.5))
-                                    .top(px(hy - HANDLE_VISUAL_SIZE * 0.5))
-                                    .w(px(HANDLE_VISUAL_SIZE))
-                                    .h(px(HANDLE_VISUAL_SIZE))
-                                    .rounded(px(2.0))
-                                    .bg(rgb(0xFFFFFF))
-                                    .border_1()
-                                    .border_color(rgb(0x1D4ED8)),
-                            );
-                        }
-                    }
-                }
-
-                // Dimensions HUD pill (`W x H px`) rendered ONCE on the top-left owner monitor
-                if sel_phys_opt.is_some() && hud_owner == Some(disp_idx) {
-                    let hud_y = if t_y >= 28.0 { t_y - 26.0 } else { t_y + 6.0 };
-                    root = root.child(
+                (full_phys, vis_phys, l, t_y, ri, b)
+            })
+        });
+        if !self.editor_only {
+            if let Some((_, _, l, t_y, ri, b)) = visible_sel_ui {
+                root = root
+                    .child(
                         div()
                             .absolute()
-                            .left(px(l.min((win_w - 116.0).max(0.0))))
-                            .top(px(hud_y))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(rgba(0x111827D9))
-                            .text_size(px(11.5))
-                            .text_color(rgb(0xF9FAFB))
-                            .child(format!("{} × {} px", full_phys.width, full_phys.height)),
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w(px(win_w))
+                            .h(px(t_y))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(b))
+                            .w(px(win_w))
+                            .h(px((win_h - b).max(0.0)))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(t_y))
+                            .w(px(l))
+                            .h(px((b - t_y).max(0.0)))
+                            .bg(scrim),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(ri))
+                            .top(px(t_y))
+                            .w(px((win_w - ri).max(0.0)))
+                            .h(px((b - t_y).max(0.0)))
+                            .bg(scrim),
                     );
-                }
-            } else if !self.editor_only {
+            } else {
                 root = root.child(div().absolute().inset_0().size_full().bg(scrim));
             }
-        } else if !self.editor_only {
-            root = root.child(div().absolute().inset_0().size_full().bg(scrim));
         }
 
         // 3. Vector annotation canvas layer + global capture-phase drag forwarding
-        //    so fast mouse sweeps over any HUD/UI element or across monitors never stall!
+        //    Placed STRICTLY BELOW our own UI (selection border, handles, W×H HUD, loupe, toolbar)
+        //    so Blur/Mosaic/Shapes can extend outside the selection box without ever covering UI!
         let canvas_ox = img_rect.left() - disp_phys.x as f32 * inv_sx;
         let canvas_oy = img_rect.top() - disp_phys.y as f32 * inv_sy;
         let src_ox = disp_phys.x as f32;
@@ -2146,6 +2240,7 @@ impl Render for CaptureOverlayView {
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
+        let text_items = ann_items.clone();
         root = root.child(
             canvas(
                 |_, _, _| (),
@@ -2209,9 +2304,12 @@ impl Render for CaptureOverlayView {
             .size_full(),
         );
 
-        // 3b. Render text & counter labels crisply via GPUI text elements (full CJK!)
-        let text_items = self.session.read(cx).annotations.items.clone();
+        // 3b. Render committed text & counter labels crisply via GPUI text elements (full CJK!).
+        //     Skips whichever text annotation is currently being edited inline to avoid ghosting.
         for item in &text_items {
+            if editing_text_id == Some(item.id) {
+                continue;
+            }
             match &item.kind {
                 AnnotationKind::Text {
                     x,
@@ -2277,21 +2375,130 @@ impl Render for CaptureOverlayView {
             }
         }
 
-        // 3c. Inline CJK-capable TextInput when adding text annotation on this monitor
+        // 4. Selection border, 8 resize handles, and Dimensions HUD (`W × H px`) — strictly ABOVE
+        //    annotations so out-of-bounds blur/mosaic/shapes never obscure our own UI chrome!
+        if let Some((full_phys, vis_phys, l, t_y, ri, b)) = visible_sel_ui {
+            let border_color = if sel_phys_opt.is_some() {
+                rgb(0x3B82F6)
+            } else {
+                rgb(0x60A5FA)
+            };
+            let mut border_div = div()
+                .absolute()
+                .left(px(l))
+                .top(px(t_y))
+                .w(px((ri - l).max(1.0)))
+                .h(px((b - t_y).max(1.0)))
+                .border_color(border_color);
+            if vis_phys.x == full_phys.x {
+                border_div = border_div.border_l_2();
+            }
+            if vis_phys.right() == full_phys.right() {
+                border_div = border_div.border_r_2();
+            }
+            if vis_phys.y == full_phys.y {
+                border_div = border_div.border_t_2();
+            }
+            if vis_phys.bottom() == full_phys.bottom() {
+                border_div = border_div.border_b_2();
+            }
+            root = root.child(border_div);
+
+            if sel_phys_opt.is_some() && !annot_mode && !self.editor_only {
+                let fl = full_phys.x;
+                let ft = full_phys.y;
+                let fr = full_phys.right();
+                let fb = full_phys.bottom();
+                let fmx = fl + (full_phys.width as i32) / 2;
+                let fmy = ft + (full_phys.height as i32) / 2;
+                for (hx_p, hy_p) in [
+                    (fl, ft),
+                    (fmx, ft),
+                    (fr, ft),
+                    (fl, fmy),
+                    (fr, fmy),
+                    (fl, fb),
+                    (fmx, fb),
+                    (fr, fb),
+                ] {
+                    let on_this_disp = hx_p >= disp_phys.x
+                        && hx_p <= disp_phys.right()
+                        && hy_p >= disp_phys.y
+                        && hy_p <= disp_phys.bottom();
+                    if on_this_disp {
+                        let hx = phys_to_ui_x(hx_p as f32).clamp(0.0, win_w);
+                        let hy = phys_to_ui_y(hy_p as f32).clamp(0.0, win_h);
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px(hx - HANDLE_VISUAL_SIZE * 0.5))
+                                .top(px(hy - HANDLE_VISUAL_SIZE * 0.5))
+                                .w(px(HANDLE_VISUAL_SIZE))
+                                .h(px(HANDLE_VISUAL_SIZE))
+                                .rounded(px(2.0))
+                                .bg(rgb(0xFFFFFF))
+                                .border_1()
+                                .border_color(rgb(0x1D4ED8)),
+                        );
+                    }
+                }
+            }
+
+            if sel_phys_opt.is_some() && hud_owner == Some(disp_idx) {
+                let hud_y = if t_y >= 28.0 { t_y - 26.0 } else { t_y + 6.0 };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(l.min((win_w - 116.0).max(0.0))))
+                        .top(px(hud_y))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(rgba(0x111827E6))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF22))
+                        .text_size(px(11.5))
+                        .text_color(rgb(0xF9FAFB))
+                        .child(format!("{} × {} px", full_phys.width, full_phys.height)),
+                );
+            }
+        }
+
+        // 4b. PixPin-style direct-on-canvas transparent inline text editor (actual color & font size!)
         if let Some((tx, ty)) = pending_text_pos {
+            let live_font_sz = (active_font_size * inv_sx).clamp(12.0, 84.0);
+            let live_text = self.text_input.read(cx).text().to_string();
+            let est_chars_w: f32 = live_text
+                .chars()
+                .map(|c| if c.is_ascii() { 0.65 } else { 1.08 })
+                .sum::<f32>()
+                * live_font_sz;
+            let raw_left = (phys_to_ui_x(tx) - 6.0).clamp(4.0, (win_w - 140.0).max(4.0));
+            let max_box_w = (win_w - raw_left - 8.0).max(120.0);
+            let box_w = (est_chars_w + 48.0).clamp(140.0, max_box_w);
+            let box_h = (live_font_sz * 1.4 + 8.0).max(28.0);
+            let raw_top = (phys_to_ui_y(ty) - 4.0).clamp(4.0, (win_h - box_h - 4.0).max(4.0));
+
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(phys_to_ui_x(tx).clamp(8.0, (win_w - 240.0).max(8.0))))
-                    .top(px(phys_to_ui_y(ty).clamp(8.0, (win_h - 48.0).max(8.0))))
-                    .w(px(230.0))
-                    .p(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(theme.solid_card_bg)
+                    .left(px(raw_left))
+                    .top(px(raw_top))
+                    .w(px(box_w))
+                    .h(px(box_h))
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x0B0F1733))
                     .border_1()
-                    .border_color(theme.accent)
+                    .border_dashed()
+                    .border_color(rgba(0x38BDF8DD))
+                    .flex()
+                    .items_center()
                     .occlude()
+                    .on_scroll(cx.listener(Self::handle_scroll))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(self.text_input.clone()),
             );
         }
@@ -2452,7 +2659,8 @@ impl Render for CaptureOverlayView {
                 .flex_col()
                 .gap(px(5.0))
                 .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
             let mut top_row = div().flex().items_center().justify_between().gap(px(4.0));
             let mut tool_group_row = div().flex().items_center().gap(px(3.0));
@@ -2926,7 +3134,9 @@ impl Render for CaptureOverlayView {
                     left_controls = left_controls.child(zoom_bar);
                 }
 
-                if active_tool.uses_color() {
+                if active_tool.uses_color()
+                    || (active_tool == AnnotationTool::Select && has_selected_ann)
+                {
                     let mut swatches = div().flex().items_center().gap(px(5.0));
                     for &col in &DEFAULT_PALETTE {
                         let is_sel = col == active_color;
@@ -2944,19 +3154,82 @@ impl Render for CaptureOverlayView {
                                     rgba(0xFFFFFF40)
                                 })
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.session.update(cx, |s, cx| {
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    let typing = v.session.update(cx, |s, cx| {
                                         s.active_color = col;
+                                        if s.active_tool == AnnotationTool::Select
+                                            && s.pending_text_pos.is_none()
+                                        {
+                                            s.annotations.set_selected_color(col);
+                                        }
                                         cx.notify();
+                                        s.pending_text_pos.is_some()
                                     });
                                     v.coordinator.update(cx, |c, _| c.last_color = col);
+                                    if typing {
+                                        v.sync_inline_text_style(window, cx);
+                                        v.text_input.update(cx, |ti, cx| {
+                                            ti.focus_handle(cx).focus(window, cx);
+                                        });
+                                    }
                                 })),
                         );
                     }
                     left_controls = left_controls.child(swatches);
                 }
 
-                if active_tool.uses_stroke() {
+                if active_tool == AnnotationTool::Text || pending_text_pos.is_some() {
+                    let mut fs_bar = div().flex().items_center().gap(px(4.0));
+                    for &fs in &FONT_SIZE_PRESETS {
+                        let is_sel = (active_font_size - fs).abs() < 0.5;
+                        fs_bar = fs_bar.child(
+                            div()
+                                .id(("cap-fs", fs as usize))
+                                .px(px(6.0))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .bg(if is_sel {
+                                    rgba(0xFFFFFF2E).into()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xE5E7EB))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    let typing = v.session.update(cx, |s, cx| {
+                                        s.active_font_size = fs;
+                                        cx.notify();
+                                        s.pending_text_pos.is_some()
+                                    });
+                                    if typing {
+                                        v.sync_inline_text_style(window, cx);
+                                        v.text_input.update(cx, |ti, cx| {
+                                            ti.focus_handle(cx).focus(window, cx);
+                                        });
+                                    }
+                                }))
+                                .child(format!("{}", fs as u32)),
+                        );
+                    }
+                    fs_bar = fs_bar.child(
+                        div()
+                            .px(px(6.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0xFFFFFF14))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .text_color(rgb(0x93C5FD))
+                            .child(format!("{} px", active_font_size.round() as u32)),
+                    );
+                    left_controls = left_controls.child(fs_bar);
+                } else if active_tool.uses_stroke() {
                     let mut strokes = div().flex().items_center().gap(px(4.0));
                     for &w in &STROKE_WIDTH_PRESETS {
                         let is_sel = (active_stroke - w).abs() < 0.1;
@@ -2993,6 +3266,18 @@ impl Render for CaptureOverlayView {
                                 ),
                         );
                     }
+                    strokes = strokes.child(
+                        div()
+                            .px(px(6.0))
+                            .h(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(rgba(0xFFFFFF14))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .text_color(rgb(0x93C5FD))
+                            .child(format!("{} px", active_stroke.round() as u32)),
+                    );
                     left_controls = left_controls.child(strokes);
                 }
 
@@ -3080,7 +3365,8 @@ impl Render for CaptureOverlayView {
                     .flex_col()
                     .gap(px(2.0))
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
                 for &sub_tool in sub_tools {
                     let is_selected = annot_mode && active_tool == sub_tool;
@@ -3178,6 +3464,7 @@ impl Render for CaptureOverlayView {
                 .gap(px(8.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()

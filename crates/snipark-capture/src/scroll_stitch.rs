@@ -26,10 +26,10 @@ impl Default for StitchConfig {
             direction: ScrollDirection::Vertical,
             max_extent: 24_000,
             max_bytes: 256 * 1024 * 1024,
-            min_shift: 4,
-            max_shift_ratio: 0.72,
-            max_diff_per_pixel: 11.0,
-            max_extend_diff: 8.5,
+            min_shift: 3,
+            max_shift_ratio: 0.85,
+            max_diff_per_pixel: 15.0,
+            max_extend_diff: 13.5,
             fixed_band_threshold: 1.8,
             stop_duplicate_limit: 4,
         }
@@ -79,8 +79,8 @@ pub struct ScrollPreviewFrame {
 /// Bidirectional Vertical & Horizontal scrolling screenshot stitcher (`doc/12-capture.md`).
 ///
 /// - Locates incoming frames **directly against the ground-truth stitched canvas** around
-///   `viewport_offset` and cross-verifies against `last_frame`, eliminating cumulative drift and
-///   reverse-scroll jumping/oscillation in both Vertical and Horizontal modes.
+///   `viewport_offset` with trimmed-slice 2D SAD (immune to moving scrollbars & hover highlights),
+///   eliminating cumulative drift, post-scroll stalls, and reverse-scroll jumping.
 /// - Supports forward scrolling (Down / Right), zero-duplication backtracking inside already
 ///   stitched content (`ViewportMoved`), and reverse extension (Up / Left) prepending before the
 ///   start while preserving true sticky headers/footers/sidebars without misclassifying blank
@@ -102,6 +102,8 @@ pub struct ScrollStitcher {
     viewport_offset: u32,
     /// Last accepted signed shift (used by anti-jump direction-reversal sanity check).
     last_delta: i32,
+    /// Consecutive failed matches (triggers wider canvas re-localization so fast scrolling never stalls).
+    consecutive_misses: u32,
     /// Smoothly damped start offset along the scroll axis for cropped preview rendering.
     preview_pan_offset: u32,
     last_frame: PixelBuffer,
@@ -125,6 +127,7 @@ impl ScrollStitcher {
             canvas_rgba,
             viewport_offset: 0,
             last_delta: 0,
+            consecutive_misses: 0,
             preview_pan_offset: 0,
             last_frame: initial,
             frame_count: 1,
@@ -204,33 +207,25 @@ impl ScrollStitcher {
             return StitchStepOutcome::MatchFailed;
         }
 
-        // Fast whole-frame stationary check
+        // Fast whole-frame stationary check (tight 0.35 threshold so sparse light-mode webpages
+        // with only 1-2% ink pixels scrolling never get misclassified as stationary).
         let whole_diff = frame_motion_diff(&self.last_frame, next);
-        if whole_diff < self.config.fixed_band_threshold {
+        if whole_diff < 0.35 {
             self.stopped_streak = self.stopped_streak.saturating_add(1);
             return StitchStepOutcome::DuplicateOrStopped;
         }
 
         // Detect true sticky leading/trailing bars (trimming blank page margins so solid white
         // top/left document backgrounds are never misclassified as sticky chrome).
-        let (det_lead, det_trail) = detect_static_bands(
-            &self.last_frame,
-            next,
-            dir,
-            self.config.fixed_band_threshold,
-        );
+        // Note: when `leading_band` shrinks from `old_lead` to `new_lead`, both `content_len` and
+        // `view_len` grow by the same `(old_lead - new_lead)` so `viewport_offset` stays invariant!
+        let static_thresh = self.config.fixed_band_threshold.min(0.85);
+        let (det_lead, det_trail) = detect_static_bands(&self.last_frame, next, dir, static_thresh);
         if self.frame_count == 1 {
             self.leading_band = det_lead;
             self.trailing_band = det_trail;
         } else {
-            // Only shrink if content genuinely breaks into an earlier-detected sticky band,
-            // keeping `viewport_offset` aligned to the exact same physical canvas row/column.
-            let old_lead = self.leading_band;
-            let new_lead = old_lead.min(det_lead);
-            if new_lead < old_lead {
-                self.viewport_offset = self.viewport_offset.saturating_add(old_lead - new_lead);
-                self.leading_band = new_lead;
-            }
+            self.leading_band = self.leading_band.min(det_lead);
             self.trailing_band = self.trailing_band.min(det_trail);
         }
 
@@ -245,14 +240,23 @@ impl ScrollStitcher {
         if content_len < view_len {
             return StitchStepOutcome::MatchFailed;
         }
+        self.viewport_offset = self
+            .viewport_offset
+            .min(content_len.saturating_sub(view_len));
 
-        let min_overlap = (view_len / 4)
-            .max(20)
+        let min_overlap = ((view_len as f32 * 0.14).round() as u32)
+            .max(16)
             .min(view_len.saturating_sub(self.config.min_shift));
-        let max_step = ((view_len as f32) * self.config.max_shift_ratio)
+        let base_max_step = ((view_len as f32) * self.config.max_shift_ratio)
             .floor()
             .max(self.config.min_shift as f32) as u32;
-        let max_step = max_step.min(view_len.saturating_sub(min_overlap));
+        let max_step = if self.consecutive_misses >= 1 {
+            // Widen canvas search after a missed frame so fast scroll bursts recover immediately.
+            base_max_step.saturating_mul(2)
+        } else {
+            base_max_step
+        };
+        let max_step = max_step.min(content_len.saturating_add(view_len));
         if max_step < self.config.min_shift {
             return StitchStepOutcome::MatchFailed;
         }
@@ -276,14 +280,17 @@ impl ScrollStitcher {
         );
 
         let Some(matched) = match_res else {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             return StitchStepOutcome::MatchFailed;
         };
 
         let anchor = self.viewport_offset as i32;
         let delta = matched.pos - anchor;
 
-        // Anti-jitter stationary guard: if zero-movement anchor fits almost as well, stay put!
-        if delta.unsigned_abs() < self.config.min_shift || matched.anchor_sad <= matched.sad + 1.4 {
+        // Relative anti-jitter stationary guard: stays put when zero-movement anchor fits almost
+        // as well, while still accepting exact sparse-page shifts (e.g. anchor_sad=0.8 -> sad=0.05).
+        let stationary_limit = (matched.sad * 1.25 + 0.25).min(matched.sad + 0.9);
+        if delta.unsigned_abs() < self.config.min_shift || matched.anchor_sad <= stationary_limit {
             self.stopped_streak = self.stopped_streak.saturating_add(1);
             return StitchStepOutcome::DuplicateOrStopped;
         }
@@ -298,6 +305,7 @@ impl ScrollStitcher {
             self.config.max_diff_per_pixel
         };
         if matched.sad > max_allowed_sad {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             return StitchStepOutcome::MatchFailed;
         }
 
@@ -308,20 +316,22 @@ impl ScrollStitcher {
             && delta.signum() != self.last_delta.signum()
             && delta.unsigned_abs() > view_len / 3;
         if (next_pos < 0 || sudden_large_reversal)
-            && matched.sad > 3.5
-            && matched.second_best_sad < matched.sad + 2.2
+            && matched.sad > 4.0
+            && matched.second_best_sad < matched.sad + 2.0
         {
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             return StitchStepOutcome::MatchFailed;
         }
 
-        // Frame-to-frame agreement check: verify `last_frame` and `next` also agree at `delta`
-        // when `|delta| <= max_step` so transient popups/animations cannot hijack canvas matching.
+        // Frame-to-frame agreement check ONLY when the direct-canvas match isn't already crisp
+        // AND `delta` fits inside a single frame overlap (so fast scroll recovery against `canvas`
+        // is never blocked by a stale `last_frame`).
         let cross_len = match dir {
             ScrollDirection::Vertical => self.frame_w,
             ScrollDirection::Horizontal => self.frame_h,
         };
         let verify_step = (cross_len / 96).max(1) as usize;
-        if delta.unsigned_abs() <= max_step {
+        if matched.sad > 5.5 && delta.unsigned_abs() + min_overlap <= view_len {
             let ff_sad = overlap_2d_score(
                 &self.last_frame,
                 next,
@@ -331,10 +341,12 @@ impl ScrollStitcher {
                 delta,
                 verify_step,
             );
-            if ff_sad > (matched.sad + 6.0).max(max_allowed_sad + 3.0) {
+            if ff_sad > (matched.sad + 7.5).max(max_allowed_sad + 4.0) {
+                self.consecutive_misses = self.consecutive_misses.saturating_add(1);
                 return StitchStepOutcome::MatchFailed;
             }
         }
+        self.consecutive_misses = 0;
 
         // Case 1: Inside already-stitched bounds -> zero duplication, zero-drift green box lock!
         if next_pos >= 0 && next_pos + view_len_i64 <= content_len_i64 {
@@ -1052,6 +1064,23 @@ fn overlap_texture_energy(sigs: &[[f32; 4]], start: usize, len: usize) -> f32 {
     if cnt == 0 { 0.0 } else { sum / cnt as f32 }
 }
 
+fn trimmed_slice_mean(diffs: &mut [f32]) -> f32 {
+    if diffs.is_empty() {
+        return f32::MAX;
+    }
+    if diffs.len() >= 8 {
+        diffs.sort_by(|a, b| a.total_cmp(b));
+        // Drop the worst 15% of slices so a moving scrollbar thumb, blinking cursor, hover bar,
+        // or sticky-header shadow inside the capture box never breaks frame matching.
+        let keep = ((diffs.len() * 85) / 100).max(1);
+        let sum: f32 = diffs[..keep].iter().sum();
+        sum / keep as f32
+    } else {
+        let sum: f32 = diffs.iter().sum();
+        sum / diffs.len() as f32
+    }
+}
+
 fn overlap_2d_score(
     prev: &PixelBuffer,
     next: &PixelBuffer,
@@ -1072,19 +1101,20 @@ fn overlap_2d_score(
         (interior_start, interior_start + d)
     };
     let step_axis = (overlap / 64).max(1);
-    let mut sum = 0.0f32;
-    let mut slices = 0u32;
+    let mut diffs = Vec::with_capacity(68);
     let mut i = 0u32;
     while i < overlap {
-        sum += slice_mean_abs_diff(prev, next, dir, p_start + i, n_start + i, cross_step);
-        slices += 1;
+        diffs.push(slice_mean_abs_diff(
+            prev,
+            next,
+            dir,
+            p_start + i,
+            n_start + i,
+            cross_step,
+        ));
         i += step_axis;
     }
-    if slices == 0 {
-        f32::MAX
-    } else {
-        sum / slices as f32
-    }
+    trimmed_slice_mean(&mut diffs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1112,25 +1142,23 @@ fn canvas_overlap_2d_score(
         rgba: &next.rgba,
     };
     let step_axis = (overlap / 64).max(1);
-    let mut sum = 0.0f32;
-    let mut slices = 0u32;
+    let mut diffs = Vec::with_capacity(68);
     let mut i = 0u32;
     while i < overlap {
-        sum += slice_mean_abs_diff_view(
+        diffs.push(slice_mean_abs_diff_view(
             canvas,
             next_view,
             dir,
             content_start + c_start + i,
             interior_start + n_start + i,
             cross_step,
-        );
-        slices += 1;
+        ));
         i += step_axis;
     }
-    if slices == 0 {
+    if diffs.is_empty() {
         None
     } else {
-        Some((sum / slices as f32, overlap))
+        Some((trimmed_slice_mean(&mut diffs), overlap))
     }
 }
 
@@ -1209,8 +1237,9 @@ fn locate_frame_on_canvas(
             return None;
         }
         let overlap_ratio = overlap as f32 / view_len as f32;
-        // Reject partial-overlap matches whose overlapping slices are pure uniform blank fill.
-        if overlap_ratio < 0.78 && overlap_texture_energy(&next_sig, n_off, overlap) < 1.15 {
+        // Reject ONLY truly uniform zero-texture blank fills (0.06) so normal light-mode webpages
+        // with 85%+ white background and sparse thin text lines are never rejected.
+        if overlap_ratio < 0.78 && overlap_texture_energy(&next_sig, n_off, overlap) < 0.06 {
             return None;
         }
         let step = (overlap / 72).max(1);
@@ -1231,9 +1260,10 @@ fn locate_frame_on_canvas(
             return None;
         }
         let raw = sum / (cnt as f32 * 4.5);
-        // Gentle full-overlap preference + tiny proximity tiebreaker to defeat periodic jitter.
+        // Gentle full-overlap preference + tiny proximity tiebreaker that breaks periodic ties
+        // without overshadowing exact matches on sparse light-mode pages.
         let adj =
-            raw + 0.9 * (1.0 - overlap_ratio) + 0.0015 * ((pos - anchor).unsigned_abs() as f32);
+            raw + 0.25 * (1.0 - overlap_ratio) + 0.0012 * ((pos - anchor).unsigned_abs() as f32);
         Some(adj)
     };
 
@@ -1279,7 +1309,7 @@ fn locate_frame_on_canvas(
 
     let effective_cost = |pos: i32, sad: f32, overlap: u32| -> f32 {
         let ratio = (overlap as f32 / view_len as f32).clamp(0.0, 1.0);
-        sad + 1.2 * (1.0 - ratio) + 0.002 * ((pos - anchor).unsigned_abs() as f32)
+        sad + 0.30 * (1.0 - ratio) + 0.0015 * ((pos - anchor).unsigned_abs() as f32)
     };
 
     // Stage 2: Exact 2D verification on top forward and reverse candidates.
@@ -1334,7 +1364,7 @@ fn locate_frame_on_canvas(
             let n_off = (c_start as i32 - cand) as usize;
             if ratio < 0.78
                 && n_off + overlap as usize <= next_sig.len()
-                && overlap_texture_energy(&next_sig, n_off, overlap as usize) < 1.15
+                && overlap_texture_energy(&next_sig, n_off, overlap as usize) < 0.06
             {
                 continue;
             }
@@ -1742,5 +1772,95 @@ mod tests {
         assert_eq!(adaptive_scroll_notches(360, 1.0), 2);
         assert_eq!(adaptive_scroll_notches(600, 1.0), 3);
         assert_eq!(adaptive_scroll_notches(900, 1.0), 4);
+    }
+
+    #[test]
+    fn light_mode_sparse_webpage_with_moving_scrollbar_stitches_10_scrolls_and_reverses() {
+        // Simulates a realistic light-mode webpage: 88% uniform white background, thin sparse dark
+        // text lines of varying lengths/patterns, AND a moving vertical scrollbar thumb on the
+        // right edge (14px wide) that moves monotonically as the page scrolls!
+        let w = 360u32;
+        let doc_h = 1600u32;
+        let view_h = 240u32;
+        let mut doc = PixelBuffer::solid(w, doc_h, 255, 255, 255, 255);
+        for line_idx in 0..(doc_h / 26) {
+            let base_y = line_idx * 26 + 6;
+            let text_w = 50 + ((line_idx * 73 + 29) % 210);
+            for dy in 0..8u32 {
+                let y = base_y + dy;
+                if y >= doc_h {
+                    continue;
+                }
+                for x in 28..(28 + text_w).min(w - 24) {
+                    // Sparse glyph strokes (~25% of bounding box -> ~2-3% of entire row!)
+                    let glyph =
+                        (x.wrapping_mul(17) ^ line_idx.wrapping_mul(31) ^ dy.wrapping_mul(13)) % 11;
+                    if glyph < 3 {
+                        let i = (y as usize * w as usize + x as usize) * 4;
+                        let shade = (36 + ((line_idx * 19 + x * 3) % 70)) as u8;
+                        doc.rgba[i..i + 4].copy_from_slice(&[shade, shade, shade + 8, 255]);
+                    }
+                }
+            }
+        }
+
+        let make_frame = |scroll_y: u32| -> PixelBuffer {
+            let mut f = slice_vertical_sticky(&doc, scroll_y, view_h, 0, 0);
+            // Draw right-edge scrollbar track + moving thumb inside the capture region!
+            let max_scroll = (doc_h - view_h).max(1);
+            let thumb_h = 36u32;
+            let thumb_y =
+                ((scroll_y as f32 / max_scroll as f32) * (view_h - thumb_h) as f32).round() as u32;
+            for y in 0..view_h {
+                for x in (w - 14)..w {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    let in_thumb =
+                        y >= thumb_y && y < thumb_y + thumb_h && x >= w - 11 && x < w - 3;
+                    let col = if in_thumb {
+                        [130, 136, 148, 255]
+                    } else {
+                        [240, 242, 246, 255]
+                    };
+                    f.rgba[i..i + 4].copy_from_slice(&col);
+                }
+            }
+            f
+        };
+
+        // 10 consecutive forward scrolls (mix of small 45px ticks and fast 135px = 56% viewport jumps!)
+        let forward_positions = [120u32, 175, 240, 320, 455, 530, 660, 740, 865, 960, 1080];
+        let mut st = ScrollStitcher::new(make_frame(forward_positions[0]), StitchConfig::default());
+        for &sy in &forward_positions[1..] {
+            let out = st.push_frame(&make_frame(sy));
+            assert!(
+                matches!(out, StitchStepOutcome::ExtendedForward { .. }),
+                "expected ExtendedForward at scroll_y={sy}, got {out:?}"
+            );
+            let expected_h = view_h + (sy - forward_positions[0]);
+            assert!(
+                st.current_height().abs_diff(expected_h) <= 2,
+                "height drift at scroll_y={sy}: got {}, expected ~{expected_h}",
+                st.current_height()
+            );
+        }
+
+        // Reverse smoothly across 5 backtrack steps + 2 reverse-prepend steps above original start!
+        let saved_h = st.current_height();
+        for &sy in &[980u32, 850, 690, 510, 340, 180] {
+            let out = st.push_frame(&make_frame(sy));
+            assert!(
+                matches!(out, StitchStepOutcome::ViewportMoved { .. }),
+                "expected ViewportMoved at reverse scroll_y={sy}, got {out:?}"
+            );
+            assert_eq!(st.current_height(), saved_h);
+        }
+        for &sy in &[70u32, 15] {
+            let out = st.push_frame(&make_frame(sy));
+            assert!(
+                matches!(out, StitchStepOutcome::ExtendedReverse { .. }),
+                "expected ExtendedReverse at scroll_y={sy}, got {out:?}"
+            );
+            assert_eq!(st.viewport_offset(), 0);
+        }
     }
 }

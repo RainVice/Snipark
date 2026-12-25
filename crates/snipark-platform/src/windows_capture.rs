@@ -824,6 +824,27 @@ pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
     }
 }
 
+/// Raises a floating HUD window (e.g. `ScrollToolbarView`) to the top of the topmost Z-order
+/// without activating it or stealing keyboard/wheel focus from the scrolling target app.
+pub fn raise_floating_window(raw: RawWindowHandle) {
+    let RawWindowHandle::Win32(handle) = raw else {
+        return;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    // SAFETY: Valid HWND from GPUI's live `RawWindowHandle`; `SWP_NOACTIVATE` preserves focus.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
     let RawWindowHandle::Win32(handle) = raw else {
         return;

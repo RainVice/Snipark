@@ -1,12 +1,13 @@
 use gpui::{
-    App, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    App, Context, DispatchPhase, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Window, WindowControlArea, canvas, div, img, prelude::*, px, rgb, rgba,
+    ScrollEvent, Subscription, Window, WindowControlArea, canvas, div, img, prelude::*, px, rgb,
+    rgba,
 };
 use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
-    AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE, PinContent, PinItemState,
-    PixelBuffer, RgbaColor, flatten_annotations,
+    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE, PinContent,
+    PinItemState, PixelBuffer, RgbaColor, flatten_annotations,
 };
 use snipark_domain::{ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t, t_args};
@@ -15,7 +16,8 @@ use std::sync::Arc;
 
 use crate::capture::controller::CaptureCoordinator;
 use crate::capture::overlay_view::{
-    AnnotationViewport, mosaic_block_size_for_stroke, paint_annotation_items,
+    AnnotationViewport, blur_radius_for_stroke, mosaic_block_size_for_stroke,
+    paint_annotation_items,
 };
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image};
@@ -40,7 +42,7 @@ enum PinDrag {
 
 /// PixPin-style borderless always-on-top pin window supporting Image, Text, and Color swatch pins,
 /// wheel zoom, Shift+wheel opacity, click-through (restorable from tray), inline annotation editing,
-/// and local OCR text extraction (`G05`, `G06`, `G07`).
+/// editable text pins, and local OCR text extraction (`G05`, `G06`, `G07`).
 pub struct PinWindowView {
     coordinator: Entity<CaptureCoordinator>,
     item: PinItemState,
@@ -57,14 +59,18 @@ pub struct PinWindowView {
     active_tool: AnnotationTool,
     active_color: RgbaColor,
     active_stroke: f32,
+    active_font_size: f32,
     drag: PinDrag,
     draft_item: Option<AnnotationItem>,
     text_input: Entity<TextInput>,
     pending_text_pos: Option<(f32, f32)>,
+    editing_text_id: Option<AnnotationId>,
+    editing_pin_text: bool,
 
     ocr_loading: bool,
     show_ocr_panel: bool,
     translation_state: InlineTranslationState,
+    _subs: Vec<Subscription>,
 }
 
 impl PinWindowView {
@@ -81,12 +87,14 @@ impl PinWindowView {
             _ => None,
         };
         let text_input = cx.new(|cx| {
-            TextInput::new(
+            let mut ti = TextInput::new(
                 t(locale, TextKey::CaptureTextPlaceholder),
                 false,
                 theme_mode,
                 cx,
-            )
+            );
+            ti.set_frameless(true);
+            ti
         });
         let self_weak_submit = cx.entity().downgrade();
         let self_weak_esc = cx.entity().downgrade();
@@ -99,11 +107,14 @@ impl PinWindowView {
             ti.set_on_escape(move |win, cx| {
                 let _ = self_weak_esc.update(cx, |v, cx| {
                     v.pending_text_pos = None;
+                    v.editing_text_id = None;
+                    v.editing_pin_text = false;
                     v.focus_handle.focus(win, cx);
                     cx.notify();
                 });
             });
         });
+        let text_sub = cx.observe(&text_input, |_, _, cx| cx.notify());
 
         Self {
             coordinator,
@@ -119,13 +130,17 @@ impl PinWindowView {
             active_tool: AnnotationTool::Rect,
             active_color: DEFAULT_PALETTE[0],
             active_stroke: 3.0,
+            active_font_size: 20.0,
             drag: PinDrag::None,
             draft_item: None,
             text_input,
             pending_text_pos: None,
+            editing_text_id: None,
+            editing_pin_text: false,
             ocr_loading: false,
             show_ocr_panel: false,
             translation_state: InlineTranslationState::Idle,
+            _subs: vec![text_sub],
         }
     }
 
@@ -190,13 +205,60 @@ impl PinWindowView {
         }
     }
 
+    fn sync_inline_text_style(&self, cx: &mut App) {
+        if self.editing_pin_text {
+            self.text_input.update(cx, |ti, cx| {
+                ti.set_custom_style(Some(13.5), None, false, cx);
+            });
+            return;
+        }
+        let (sx, _) = self.scale_xy();
+        let inv_sx = 1.0 / sx.max(0.01);
+        let fs = (self.active_font_size * inv_sx).clamp(11.0, 72.0);
+        let col: Hsla = rgb(self.active_color.to_u32_rgb()).into();
+        self.text_input.update(cx, |ti, cx| {
+            ti.set_custom_style(Some(fs), Some(col), false, cx);
+        });
+    }
+
+    fn begin_edit_pin_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let PinContent::Text(existing) = &self.item.content else {
+            return;
+        };
+        let initial = existing.clone();
+        self.show_menu = false;
+        self.editing_pin_text = true;
+        self.sync_inline_text_style(cx);
+        self.text_input.update(cx, |ti, cx| {
+            ti.set_text(initial, cx);
+            ti.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn commit_text_annotation(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((px_x, px_y)) = self.pending_text_pos.take()
+        if self.editing_pin_text {
+            self.editing_pin_text = false;
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && let PinContent::Text(dst) = &mut self.item.content
+            {
+                *dst = trimmed.to_string();
+            }
+        } else if let Some(edit_id) = self.editing_text_id.take() {
+            self.pending_text_pos = None;
+            self.item.annotations.update_text_item(
+                edit_id,
+                text,
+                self.active_color,
+                self.active_font_size,
+            );
+        } else if let Some((px_x, px_y)) = self.pending_text_pos.take()
             && !text.trim().is_empty()
         {
             self.item.annotations.add_item(
@@ -206,7 +268,7 @@ impl PinWindowView {
                     x: px_x,
                     y: px_y,
                     text: text.trim().to_string(),
-                    font_size: (self.active_stroke * 4.5 + 14.0).clamp(16.0, 36.0),
+                    font_size: self.active_font_size.clamp(12.0, 96.0),
                 },
             );
         }
@@ -232,11 +294,22 @@ impl PinWindowView {
         if dy.abs() < 0.01 {
             return;
         }
+        let step = if dy > 0.0 { 1 } else { -1 };
         if ev.modifiers.shift {
             self.item
                 .adjust_opacity(if dy > 0.0 { 0.08 } else { -0.08 });
             self.apply_pin_window_state(window);
-        } else {
+        } else if self.pending_text_pos.is_some() {
+            self.active_font_size = (self.active_font_size + step as f32 * 2.0).clamp(12.0, 96.0);
+            self.sync_inline_text_style(cx);
+        } else if self.annot_mode && matches!(self.item.content, PinContent::Image(_)) {
+            if self.active_tool == AnnotationTool::Text {
+                self.active_font_size =
+                    (self.active_font_size + step as f32 * 2.0).clamp(12.0, 96.0);
+            } else {
+                self.active_stroke = (self.active_stroke + step as f32).clamp(1.0, 24.0);
+            }
+        } else if !self.editing_pin_text {
             let factor = if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
             self.item.zoom_by(factor);
             window.resize(gpui::size(
@@ -258,6 +331,11 @@ impl PinWindowView {
         if ev.button == MouseButton::Right {
             // Stop propagation so Win32 `WM_NCRBUTTONDOWN` on `HTCAPTION` never opens the system menu.
             cx.stop_propagation();
+            if self.pending_text_pos.is_some() || self.editing_pin_text {
+                let existing = self.text_input.read(cx).text().to_string();
+                self.commit_text_annotation(existing, window, cx);
+                return;
+            }
             self.show_menu = !self.show_menu;
             cx.notify();
             return;
@@ -269,6 +347,12 @@ impl PinWindowView {
             cx.stop_propagation();
             self.show_menu = false;
             cx.notify();
+            return;
+        }
+        if self.editing_pin_text {
+            cx.stop_propagation();
+            let existing = self.text_input.read(cx).text().to_string();
+            self.commit_text_annotation(existing, window, cx);
             return;
         }
 
@@ -284,6 +368,25 @@ impl PinWindowView {
             let (sx, sy) = self.scale_xy();
             let px_x = ev.position.x.as_f32() * sx;
             let px_y = ev.position.y.as_f32() * sy;
+
+            // Double-click any existing Text annotation while annotating to re-edit in place!
+            if ev.click_count >= 2
+                && let Some((id, tx, ty, existing, col, fs)) =
+                    self.item.annotations.text_item_at(px_x, px_y, 8.0 * sx)
+            {
+                self.editing_text_id = Some(id);
+                self.pending_text_pos = Some((tx, ty));
+                self.active_color = col;
+                self.active_font_size = fs;
+                self.sync_inline_text_style(cx);
+                self.text_input.update(cx, |ti, cx| {
+                    ti.set_text(existing, cx);
+                    ti.focus_handle(cx).focus(window, cx);
+                });
+                cx.notify();
+                return;
+            }
+
             match self.active_tool {
                 AnnotationTool::Counter => {
                     let num = self.item.annotations.next_counter_value();
@@ -294,21 +397,37 @@ impl PinWindowView {
                             x: px_x,
                             y: px_y,
                             number: num,
-                            radius: (13.0 * sx).max(12.0),
+                            radius: ((9.0 + self.active_stroke * 1.2) * sx).clamp(10.0, 44.0),
                         },
                     );
                     cx.notify();
                 }
                 AnnotationTool::Text => {
-                    self.pending_text_pos = Some((px_x, px_y));
-                    self.text_input.update(cx, |ti, cx| {
-                        ti.clear(window, cx);
-                        ti.focus_handle(cx).focus(window, cx);
-                    });
+                    if let Some((id, tx, ty, existing, col, fs)) =
+                        self.item.annotations.text_item_at(px_x, px_y, 8.0 * sx)
+                    {
+                        self.editing_text_id = Some(id);
+                        self.pending_text_pos = Some((tx, ty));
+                        self.active_color = col;
+                        self.active_font_size = fs;
+                        self.sync_inline_text_style(cx);
+                        self.text_input.update(cx, |ti, cx| {
+                            ti.set_text(existing, cx);
+                            ti.focus_handle(cx).focus(window, cx);
+                        });
+                    } else {
+                        self.editing_text_id = None;
+                        self.pending_text_pos = Some((px_x, px_y));
+                        self.sync_inline_text_style(cx);
+                        self.text_input.update(cx, |ti, cx| {
+                            ti.clear(window, cx);
+                            ti.focus_handle(cx).focus(window, cx);
+                        });
+                    }
                     cx.notify();
                 }
                 AnnotationTool::Eraser => {
-                    let hit_radius = (self.active_stroke * 2.5 * sx.max(1.0)).max(12.0);
+                    let hit_radius = ((6.0 + self.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
                     let mut checkpoint_needed = true;
                     let erased = self.item.annotations.erase_at(
                         px_x,
@@ -356,7 +475,7 @@ impl PinWindowView {
         let cx_px = ev.position.x.as_f32() * sx;
         let cy_px = ev.position.y.as_f32() * sy;
         if let PinDrag::Erasing { checkpoint_needed } = &mut self.drag {
-            let hit_radius = (self.active_stroke * 2.5 * sx.max(1.0)).max(12.0);
+            let hit_radius = ((6.0 + self.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
             if self
                 .item
                 .annotations
@@ -441,9 +560,7 @@ impl PinWindowView {
                 y0: start.1,
                 x1: cur.0,
                 y1: cur.1,
-                radius: (self.active_stroke * 3.0 * sx.max(1.0))
-                    .round()
-                    .clamp(4.0, 24.0) as u32,
+                radius: blur_radius_for_stroke(self.active_stroke, sx),
             },
             AnnotationTool::Mosaic => AnnotationKind::Mosaic {
                 x0: start.0,
@@ -469,8 +586,12 @@ impl PinWindowView {
     }
 
     fn dismiss_step(&mut self, cx: &mut Context<Self>) {
-        if self.pending_text_pos.is_some() {
+        if self.editing_pin_text {
+            self.editing_pin_text = false;
+            cx.notify();
+        } else if self.pending_text_pos.is_some() {
             self.pending_text_pos = None;
+            self.editing_text_id = None;
             cx.notify();
         } else if self.show_menu {
             self.show_menu = false;
@@ -498,7 +619,7 @@ impl PinWindowView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_text_pos.is_some() {
+        if self.pending_text_pos.is_some() || self.editing_pin_text {
             return;
         }
         let key = ev.keystroke.key.to_ascii_lowercase();
@@ -617,15 +738,23 @@ impl Render for PinWindowView {
         let inv_sx = 1.0 / sx.max(0.01);
         let inv_sy = 1.0 / sy.max(0.01);
         let is_image = matches!(self.item.content, PinContent::Image(_));
+        let is_text_pin = matches!(self.item.content, PinContent::Text(_));
         let is_drawing = !matches!(self.drag, PinDrag::None);
-        let needs_mosaic_pixels = self
+        let needs_source_pixels = self
             .item
             .annotations
             .items
             .iter()
             .chain(self.draft_item.as_ref())
-            .any(|it| matches!(it.kind, AnnotationKind::Mosaic { .. }));
-        let pin_pixels = if is_image && needs_mosaic_pixels {
+            .any(|it| {
+                matches!(
+                    it.kind,
+                    AnnotationKind::Mosaic { .. }
+                        | AnnotationKind::MosaicStroke { .. }
+                        | AnnotationKind::Blur { .. }
+                )
+            });
+        let pin_pixels = if is_image && needs_source_pixels {
             self.ensure_image_pixels()
         } else {
             None
@@ -633,7 +762,8 @@ impl Render for PinWindowView {
         let can_drag = !self.annot_mode
             && !self.show_menu
             && !self.show_ocr_panel
-            && self.pending_text_pos.is_none();
+            && self.pending_text_pos.is_none()
+            && !self.editing_pin_text;
 
         let mut root = div()
             .id(("pin-root", self.item.id.0 as usize))
@@ -643,7 +773,7 @@ impl Render for PinWindowView {
             .rounded(px(8.0))
             .overflow_hidden()
             .border_1()
-            .border_color(if self.annot_mode {
+            .border_color(if self.annot_mode || self.editing_pin_text {
                 theme.accent
             } else {
                 rgba(0xFFFFFF44).into()
@@ -738,6 +868,9 @@ impl Render for PinWindowView {
                     .size_full(),
                 );
                 for item in &self.item.annotations.items {
+                    if self.editing_text_id == Some(item.id) {
+                        continue;
+                    }
                     if let AnnotationKind::Text {
                         x,
                         y,
@@ -782,22 +915,90 @@ impl Render for PinWindowView {
                 }
             }
             PinContent::Text(txt) => {
-                root = root.child(
-                    div()
-                        .id(("pin-text-scroll", self.item.id.0 as usize))
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .min_h_0()
-                        .size_full()
-                        .bg(theme.solid_card_bg)
-                        .p(px(14.0))
-                        .overflow_y_scroll()
-                        .text_size(px(13.5))
-                        .line_height(px(20.0))
-                        .text_color(theme.text_primary)
-                        .child(div().w_full().child(txt.clone())),
-                );
+                if self.editing_pin_text {
+                    root = root.child(
+                        div()
+                            .size_full()
+                            .bg(theme.solid_card_bg)
+                            .p(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(theme.accent)
+                                    .flex()
+                                    .items_start()
+                                    .child(self.text_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("pin-edit-cancel")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.chip_bg)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|v, _, window, cx| {
+                                                v.editing_pin_text = false;
+                                                v.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(t(self.locale, TextKey::CaptureActionCancel)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pin-edit-save")
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.accent)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|v, _, window, cx| {
+                                                let txt = v.text_input.read(cx).text().to_string();
+                                                v.commit_text_annotation(txt, window, cx);
+                                            }))
+                                            .child(t(self.locale, TextKey::CaptureActionSave)),
+                                    ),
+                            ),
+                    );
+                } else {
+                    root = root.child(
+                        div()
+                            .id(("pin-text-scroll", self.item.id.0 as usize))
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .min_h_0()
+                            .size_full()
+                            .bg(theme.solid_card_bg)
+                            .p(px(14.0))
+                            .overflow_y_scroll()
+                            .text_size(px(13.5))
+                            .line_height(px(20.0))
+                            .text_color(theme.text_primary)
+                            .child(div().w_full().child(txt.clone())),
+                    );
+                }
             }
             PinContent::Color { hex, r, g, b } => {
                 let rgb_u32 = ((*r as u32) << 16) | ((*g as u32) << 8) | (*b as u32);
@@ -857,21 +1058,43 @@ impl Render for PinWindowView {
             }
         }
 
-        // Inline IME TextInput for pin annotation
+        // Direct-on-canvas transparent IME TextInput for pin image annotation
         if let Some((tx, ty)) = self.pending_text_pos {
+            let win_w = self.item.bounds.size.width.max(120.0);
+            let win_h = self.item.bounds.size.height.max(60.0);
+            let live_font_sz = (self.active_font_size * inv_sx).clamp(11.0, 72.0);
+            let live_text = self.text_input.read(cx).text().to_string();
+            let est_chars_w: f32 = live_text
+                .chars()
+                .map(|c| if c.is_ascii() { 0.65 } else { 1.08 })
+                .sum::<f32>()
+                * live_font_sz;
+            let raw_left = (tx * inv_sx - 5.0).clamp(4.0, (win_w - 110.0).max(4.0));
+            let max_box_w = (win_w - raw_left - 6.0).max(100.0);
+            let box_w = (est_chars_w + 42.0).clamp(110.0, max_box_w);
+            let box_h = (live_font_sz * 1.4 + 6.0).max(26.0);
+            let raw_top = (ty * inv_sy - 3.0).clamp(4.0, (win_h - box_h - 4.0).max(4.0));
+
             root = root.child(
                 div()
                     .absolute()
-                    .left(px(tx * inv_sx))
-                    .top(px(ty * inv_sy))
-                    .w(px(210.0))
-                    .p(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(theme.solid_card_bg)
+                    .left(px(raw_left))
+                    .top(px(raw_top))
+                    .w(px(box_w))
+                    .h(px(box_h))
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgba(0x0B0F1733))
                     .border_1()
-                    .border_color(theme.accent)
+                    .border_dashed()
+                    .border_color(rgba(0x38BDF8DD))
+                    .flex()
+                    .items_center()
                     .occlude()
+                    .on_scroll(cx.listener(Self::handle_scroll))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(self.text_input.clone()),
             );
         }
@@ -879,6 +1102,12 @@ impl Render for PinWindowView {
         // Compact floating mini toolbar while annotating a pinned image (hidden during active stroke)
         if self.annot_mode && is_image && !is_drawing {
             let dark_tokens = ThemeTokens::dark();
+            let size_badge =
+                if self.active_tool == AnnotationTool::Text || self.pending_text_pos.is_some() {
+                    format!("{} px", self.active_font_size.round() as u32)
+                } else {
+                    format!("{} px", self.active_stroke.round() as u32)
+                };
             let mut bar = div()
                 .absolute()
                 .left(px(6.0))
@@ -894,7 +1123,8 @@ impl Render for PinWindowView {
                 .items_center()
                 .gap(px(3.0))
                 .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
             for &(tool, ic) in &[
                 (AnnotationTool::Rect, Icon::Square),
                 (AnnotationTool::Arrow, Icon::ArrowUpRight),
@@ -937,6 +1167,18 @@ impl Render for PinWindowView {
                 );
             }
             bar = bar
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .h(px(20.0))
+                        .rounded(px(5.0))
+                        .bg(rgba(0xFFFFFF14))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0x93C5FD))
+                        .child(size_badge),
+                )
                 .child(
                     div()
                         .w(px(1.0))
@@ -1168,6 +1410,19 @@ impl Render for PinWindowView {
                     cx.notify();
                 })),
             );
+
+            if is_text_pin {
+                menu = menu.child(
+                    row(
+                        "pm-edit-text",
+                        t(self.locale, TextKey::PinMenuEditText).into(),
+                        false,
+                    )
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.begin_edit_pin_text(window, cx);
+                    })),
+                );
+            }
 
             if is_image {
                 menu = menu

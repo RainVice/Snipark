@@ -42,6 +42,9 @@ pub struct TextInput {
     on_submit: Option<SubmitCallback>,
     on_escape: Option<EscapeCallback>,
     theme_mode: snipark_domain::ThemeMode,
+    custom_font_size: Option<f32>,
+    custom_text_color: Option<Hsla>,
+    custom_bold: bool,
 }
 
 impl TextInput {
@@ -67,11 +70,32 @@ impl TextInput {
             on_submit: None,
             on_escape: None,
             theme_mode,
+            custom_font_size: None,
+            custom_text_color: None,
+            custom_bold: false,
         }
     }
 
     pub fn set_frameless(&mut self, frameless: bool) {
         self.frameless = frameless;
+    }
+
+    pub fn set_custom_style(
+        &mut self,
+        font_size: Option<f32>,
+        text_color: Option<Hsla>,
+        bold: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.custom_font_size != font_size
+            || self.custom_text_color != text_color
+            || self.custom_bold != bold;
+        self.custom_font_size = font_size;
+        self.custom_text_color = text_color;
+        self.custom_bold = bold;
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn set_on_change(&mut self, cb: impl Fn(&str, &mut Window, &mut App) + 'static) {
@@ -762,16 +786,26 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
         let focused = self.focus_handle.is_focused(window);
+        let font_sz = self.custom_font_size.unwrap_or(13.0);
+        let line_h = (font_sz * 1.32).max(18.0);
+        let text_col = self.custom_text_color.unwrap_or(theme.text_primary);
+        let caret_col = self.custom_text_color.unwrap_or(theme.accent);
+        let placeholder_col = if let Some(mut c) = self.custom_text_color {
+            c.a = (c.a * 0.55).clamp(0.35, 0.75);
+            c
+        } else {
+            theme.text_muted
+        };
 
-        let base = div()
+        let mut base = div()
             .id("snipark-text-input")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .flex()
             .items_center()
             .w_full()
-            .text_size(px(13.0))
-            .line_height(px(18.0))
+            .text_size(px(font_sz))
+            .line_height(px(line_h))
             .overflow_hidden()
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -779,11 +813,14 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(InputTextElement {
                 input: cx.entity(),
-                accent: theme.accent,
+                accent: caret_col,
                 selection_bg: theme.row_selected_bg,
-                placeholder_color: theme.text_muted,
-                text_color: theme.text_primary,
+                placeholder_color: placeholder_col,
+                text_color: text_col,
             });
+        if self.custom_bold {
+            base = base.font_weight(gpui::FontWeight::BOLD);
+        }
 
         if self.frameless {
             base.h_full()

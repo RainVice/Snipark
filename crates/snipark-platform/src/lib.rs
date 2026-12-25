@@ -387,6 +387,23 @@ pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
     }
 }
 
+/// Raises a topmost floating window to the front of the topmost z-order without stealing focus
+/// (used to keep `ScrollToolbarView` strictly above `ScrollPreviewView` whenever preview resizes).
+pub fn raise_floating_window(raw: RawWindowHandle) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_capture::raise_floating_window(raw);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_capture::raise_floating_window(raw);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = raw;
+    }
+}
+
 /// Configures the Settings window OS backdrop, rounded corners, and optional Windows
 /// `WDA_EXCLUDEFROMCAPTURE` display affinity (so real-time desktop penetration capture never
 /// captures Snipark itself). Returns `true` when capture exclusion is active on this window.

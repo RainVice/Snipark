@@ -465,6 +465,21 @@ pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
     }
 }
 
+pub fn raise_floating_window(raw: RawWindowHandle) {
+    let RawWindowHandle::AppKit(handle) = raw else {
+        return;
+    };
+    // SAFETY: Raises our own floating AppKit toolbar above sibling HUD windows without stealing focus.
+    unsafe {
+        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
+        if let Some(win) = view.window() {
+            let win: &NSWindow = &win;
+            win.setLevel(1001);
+            win.orderFrontRegardless();
+        }
+    }
+}
+
 pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
     let RawWindowHandle::AppKit(handle) = raw else {
         return;

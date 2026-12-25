@@ -28,7 +28,8 @@ use snipark_platform::{
     configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
     configure_scroll_hud_window, display_id_from_work_area, force_activate_floating_window,
     position_capture_overlay_window_physical, position_floating_window,
-    prepare_cloaked_floating_window, reveal_floating_window, write_png_to_os_clipboard,
+    prepare_cloaked_floating_window, raise_floating_window, reveal_floating_window,
+    write_png_to_os_clipboard,
 };
 
 use crate::capture::overlay_view::{CaptureOverlayView, CaptureSessionState};
@@ -1139,7 +1140,7 @@ impl CaptureCoordinator {
         let tb_rect = Rect::new(tb_x, tb_y, tb_w, tb_h);
 
         let layout_preview_rect = move |dir: ScrollDirection, total_w: u32, total_h: u32| -> Rect {
-            let (pw, ph) = compute_scroll_preview_window_size(
+            let (pw, mut ph) = compute_scroll_preview_window_size(
                 dir,
                 total_w,
                 total_h,
@@ -1148,32 +1149,72 @@ impl CaptureCoordinator {
                 max_preview_win_w,
                 max_preview_win_h,
             );
+            let min_x = display_logical.left() + 8.0;
+            let min_y = display_logical.top() + 8.0;
+            let max_x = display_logical.right() - 8.0;
+            let max_y = display_logical.bottom() - 8.0;
             match dir {
                 ScrollDirection::Vertical => {
-                    let px_x = if logical_rect.right() + 14.0 + pw <= display_logical.right() {
-                        logical_rect.right() + 14.0
-                    } else if logical_rect.left() - 14.0 - pw >= display_logical.left() {
-                        logical_rect.left() - 14.0 - pw
+                    // Prefer placing preview outside BOTH `logical_rect` AND `tb_rect` horizontally
+                    // so growing taller can never collide with the toolbar!
+                    let right_clear_x = logical_rect.right().max(tb_rect.right()) + 12.0;
+                    let left_clear_x = logical_rect.left().min(tb_rect.left()) - 12.0 - pw;
+                    let (px_x, horiz_hits_tb) = if right_clear_x + pw <= max_x {
+                        (right_clear_x, false)
+                    } else if left_clear_x >= min_x {
+                        (left_clear_x, false)
+                    } else if logical_rect.right() + 12.0 + pw <= max_x {
+                        let x = logical_rect.right() + 12.0;
+                        let hits = x < tb_rect.right() + 8.0 && x + pw > tb_rect.left() - 8.0;
+                        (x, hits)
+                    } else if logical_rect.left() - 12.0 - pw >= min_x {
+                        let x = logical_rect.left() - 12.0 - pw;
+                        let hits = x < tb_rect.right() + 8.0 && x + pw > tb_rect.left() - 8.0;
+                        (x, hits)
                     } else {
-                        (display_logical.right() - pw - 16.0).max(display_logical.left() + 8.0)
+                        let x = (max_x - pw).max(min_x);
+                        let hits = x < tb_rect.right() + 8.0 && x + pw > tb_rect.left() - 8.0;
+                        (x, hits)
                     };
-                    let px_y = logical_rect.top().clamp(
-                        display_logical.top() + 12.0,
-                        (display_logical.bottom() - ph - 16.0).max(display_logical.top() + 12.0),
-                    );
+
+                    let px_y = if horiz_hits_tb {
+                        let room_above = (tb_rect.top() - 10.0 - min_y).max(0.0);
+                        let room_below = (max_y - (tb_rect.bottom() + 10.0)).max(0.0);
+                        if room_above >= room_below {
+                            ph = ph.min(room_above.max(96.0));
+                            logical_rect
+                                .top()
+                                .clamp(min_y, (tb_rect.top() - 10.0 - ph).max(min_y))
+                        } else {
+                            let top_b = tb_rect.bottom() + 10.0;
+                            ph = ph.min(room_below.max(96.0));
+                            top_b.min((max_y - ph).max(min_y))
+                        }
+                    } else {
+                        logical_rect.top().clamp(min_y, (max_y - ph).max(min_y))
+                    };
                     Rect::new(px_x, px_y, pw, ph)
                 }
                 ScrollDirection::Horizontal => {
-                    let px_x = logical_rect.left().clamp(
-                        display_logical.left() + 12.0,
-                        (display_logical.right() - pw - 16.0).max(display_logical.left() + 12.0),
-                    );
-                    let px_y = if tb_rect.bottom() + 10.0 + ph <= display_logical.bottom() - 8.0 {
-                        tb_rect.bottom() + 10.0
-                    } else if logical_rect.top() - 12.0 - ph >= display_logical.top() + 8.0 {
-                        logical_rect.top() - 12.0 - ph
+                    let px_x = logical_rect.left().clamp(min_x, (max_x - pw).max(min_x));
+                    let below_top = tb_rect.bottom() + 10.0;
+                    let room_below = (max_y - below_top).max(0.0);
+                    let above_bottom = logical_rect.top().min(tb_rect.top()) - 10.0;
+                    let room_above = (above_bottom - min_y).max(0.0);
+                    let px_y = if room_below >= ph {
+                        below_top
+                    } else if room_above >= ph {
+                        above_bottom - ph
+                    } else if room_below >= room_above && room_below >= 64.0 {
+                        ph = room_below;
+                        below_top
+                    } else if room_above >= 64.0 {
+                        ph = room_above;
+                        above_bottom - ph
                     } else {
-                        (display_logical.bottom() - ph - 12.0).max(display_logical.top() + 8.0)
+                        // Last resort when display is ultra-short: clamp above toolbar.
+                        ph = ph.min((tb_rect.top() - 8.0 - min_y).max(64.0));
+                        min_y
                     };
                     Rect::new(px_x, px_y, pw, ph)
                 }
@@ -1257,6 +1298,14 @@ impl CaptureCoordinator {
         )
         .detach();
 
+        // Shared slots created before opening Preview & Toolbar so Preview reveal can also raise
+        // Toolbar strictly above it in Z-order.
+        type PreviewSlot =
+            Arc<Mutex<Option<(AnyWindowHandle, WeakEntity<ScrollPreviewView>, Rect)>>>;
+        type ToolbarSlot = Arc<Mutex<Option<(AnyWindowHandle, WeakEntity<ScrollToolbarView>)>>>;
+        let preview_slot: PreviewSlot = Arc::new(Mutex::new(None));
+        let toolbar_slot: ToolbarSlot = Arc::new(Mutex::new(None));
+
         // 2. Open pure dynamic capture-excluded preview strip with green current-viewport overlay.
         let prev_bounds = Bounds {
             origin: GpuiPoint {
@@ -1268,10 +1317,8 @@ impl CaptureCoordinator {
                 height: px(init_prev_rect.size.height),
             },
         };
-        type PreviewSlot =
-            Arc<Mutex<Option<(AnyWindowHandle, WeakEntity<ScrollPreviewView>, Rect)>>>;
-        let preview_slot: PreviewSlot = Arc::new(Mutex::new(None));
         let preview_slot_open = preview_slot.clone();
+        let toolbar_slot_prev_reveal = toolbar_slot.clone();
         let coord_prev = coord.clone();
         cx.open_window(
             WindowOptions {
@@ -1321,6 +1368,19 @@ impl CaptureCoordinator {
                                 && let Ok(raw) = HasWindowHandle::window_handle(window)
                             {
                                 reveal_floating_window(raw.as_raw(), false);
+                                if let Some((tb_h, _)) =
+                                    toolbar_slot_prev_reveal.lock().ok().and_then(|g| g.clone())
+                                {
+                                    cx.defer(move |cx| {
+                                        let _ = tb_h.update(cx, |_, tb_win, _| {
+                                            if let Ok(tb_raw) =
+                                                HasWindowHandle::window_handle(tb_win)
+                                            {
+                                                raise_floating_window(tb_raw.as_raw());
+                                            }
+                                        });
+                                    });
+                                }
                             }
                         });
                     }
@@ -1344,8 +1404,6 @@ impl CaptureCoordinator {
                 height: px(tb_rect.size.height),
             },
         };
-        let toolbar_slot: Arc<Mutex<Option<WeakEntity<ScrollToolbarView>>>> =
-            Arc::new(Mutex::new(None));
         let toolbar_slot_open = toolbar_slot.clone();
         let coord_tb = coord.clone();
         let init_w = phys_rect.width;
@@ -1399,7 +1457,7 @@ impl CaptureCoordinator {
                 });
                 if still_active {
                     if let Ok(mut guard) = toolbar_slot_open.lock() {
-                        *guard = Some(view.downgrade());
+                        *guard = Some((handle, view.downgrade()));
                     }
                     if defer_show {
                         let coord_rev = coord_tb.clone();
@@ -1409,6 +1467,7 @@ impl CaptureCoordinator {
                                 && let Ok(raw) = HasWindowHandle::window_handle(window)
                             {
                                 reveal_floating_window(raw.as_raw(), false);
+                                raise_floating_window(raw.as_raw());
                             }
                         });
                     }
@@ -1441,14 +1500,14 @@ impl CaptureCoordinator {
                 ScrollDirection::Vertical => (
                     ((rect.size.width - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
                         as u32,
-                    ((max_preview_win_h - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale)
-                        .round() as u32,
+                    ((rect.size.height - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
+                        as u32,
                 ),
                 ScrollDirection::Horizontal => (
                     ((rect.size.height - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
                         as u32,
-                    ((max_preview_win_w - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale)
-                        .round() as u32,
+                    ((rect.size.width - SCROLL_PREVIEW_CHROME_PX).max(64.0) * render_scale).round()
+                        as u32,
                 ),
             };
             stitcher.preview_frame(cross_px, max_axis_px)
@@ -1503,6 +1562,7 @@ impl CaptureCoordinator {
                                   budget_hit: bool,
                                   auto_on: bool,
                                   cx: &mut gpui::AsyncApp| {
+                let mut preview_resized = false;
                 if let Some(prev_frame) = preview {
                     let next_rect = layout_preview_rect(dir, total_w, total_h);
                     let slot_snapshot = preview_slot.lock().ok().and_then(|mut guard| {
@@ -1520,6 +1580,7 @@ impl CaptureCoordinator {
                         Some((*handle, weak.clone(), next_rect, prev_expected, resized))
                     });
                     if let Some((handle, weak, next_rect, prev_expected, resized)) = slot_snapshot {
+                        preview_resized = resized;
                         let _ = handle.update(cx, |_, window, cx| {
                             if resized {
                                 // Respect manual window drag by keeping live origin when user moved preview!
@@ -1567,13 +1628,24 @@ impl CaptureCoordinator {
                             let _ = weak.update(cx, |pv, cx| {
                                 pv.update_preview(prev_frame, window, cx);
                             });
+                            window.refresh();
                         });
                     }
                 }
                 let tb_opt = toolbar_slot.lock().ok().and_then(|g| g.clone());
-                if let Some(tb_weak) = tb_opt {
-                    let _ = tb_weak.update(cx, |tb, cx| {
-                        tb.sync_status(total_w, total_h, dir, auto_on, cx);
+                if let Some((tb_handle, tb_weak)) = tb_opt {
+                    let _ = tb_handle.update(cx, |_, tb_win, cx| {
+                        let _ = tb_weak.update(cx, |tb, cx| {
+                            tb.sync_status(total_w, total_h, dir, auto_on, cx);
+                        });
+                        // Keep `ScrollToolbarView` strictly above `ScrollPreviewView` in Z-order
+                        // after every preview resize/reposition so preview can NEVER cover UI!
+                        if preview_resized
+                            && let Ok(tb_raw) = HasWindowHandle::window_handle(tb_win)
+                        {
+                            raise_floating_window(tb_raw.as_raw());
+                        }
+                        tb_win.refresh();
                     });
                 }
                 if budget_hit {
