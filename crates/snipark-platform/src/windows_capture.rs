@@ -1133,52 +1133,49 @@ fn probe_uia_elements_at_point(phys_pt: (i32, i32), hwnd_raw: usize) -> Vec<Pixe
                          cur_area: u64,
                          cond: &windows::Win32::UI::Accessibility::IUIAutomationCondition|
          -> Option<(IUIAutomationElement, PixelRect, u64)> {
-            // SAFETY: Valid COM interfaces created in this thread's MTA apartment above.
-            unsafe {
-                let children = elem
-                    .FindAllBuildCache(TreeScope_Children, cond, &cache_req)
-                    .ok()?;
-                let len = children.Length().unwrap_or(0).min(160);
-                let mut best_smaller: Option<(IUIAutomationElement, PixelRect, u64)> = None;
-                let mut best_wrapper: Option<(IUIAutomationElement, PixelRect, u64)> = None;
-                for i in 0..len {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let Ok(child) = children.GetElement(i) else {
-                        continue;
-                    };
-                    if child
-                        .CachedIsOffscreen()
-                        .map(|b| b.as_bool())
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let Ok(crc) = child.CachedBoundingRectangle() else {
-                        continue;
-                    };
-                    let Some(clamped) = clamp_child_rect_raw(crc, parent_phys) else {
-                        continue;
-                    };
-                    if !clamped.contains_point(phys_pt.0, phys_pt.1) {
-                        continue;
-                    }
-                    let area = u64::from(clamped.width) * u64::from(clamped.height);
-                    if area < cur_area {
-                        // Prefer smallest containing element; ties favor later-painted sibling.
-                        let replace = best_smaller
-                            .as_ref()
-                            .is_none_or(|(_, _, prev_a)| area <= *prev_a);
-                        if replace {
-                            best_smaller = Some((child, clamped, area));
-                        }
-                    } else if best_wrapper.is_none() {
-                        best_wrapper = Some((child, clamped, area));
-                    }
+            let children = elem
+                .FindAllBuildCache(TreeScope_Children, cond, &cache_req)
+                .ok()?;
+            let len = children.Length().unwrap_or(0).min(160);
+            let mut best_smaller: Option<(IUIAutomationElement, PixelRect, u64)> = None;
+            let mut best_wrapper: Option<(IUIAutomationElement, PixelRect, u64)> = None;
+            for i in 0..len {
+                if Instant::now() >= deadline {
+                    break;
                 }
-                best_smaller.or(best_wrapper)
+                let Ok(child) = children.GetElement(i) else {
+                    continue;
+                };
+                if child
+                    .CachedIsOffscreen()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Ok(crc) = child.CachedBoundingRectangle() else {
+                    continue;
+                };
+                let Some(clamped) = clamp_child_rect_raw(crc, parent_phys) else {
+                    continue;
+                };
+                if !clamped.contains_point(phys_pt.0, phys_pt.1) {
+                    continue;
+                }
+                let area = u64::from(clamped.width) * u64::from(clamped.height);
+                if area < cur_area {
+                    // Prefer smallest containing element; ties favor later-painted sibling.
+                    let replace = best_smaller
+                        .as_ref()
+                        .is_none_or(|(_, _, prev_a)| area <= *prev_a);
+                    if replace {
+                        best_smaller = Some((child, clamped, area));
+                    }
+                } else if best_wrapper.is_none() {
+                    best_wrapper = Some((child, clamped, area));
+                }
             }
+            best_smaller.or(best_wrapper)
         };
 
         for _depth in 0..24 {
