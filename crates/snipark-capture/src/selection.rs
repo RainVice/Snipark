@@ -16,6 +16,12 @@ pub enum ResizeHandle {
     NorthWest,
 }
 
+impl ResizeHandle {
+    pub fn is_resize_edge_or_corner(self) -> bool {
+        !matches!(self, Self::None | Self::Move)
+    }
+}
+
 /// Multi-monitor selection geometry operating directly in unified OS **virtual physical pixel**
 /// coordinates across all connected displays (supporting negative monitor coordinates, mixed DPIs,
 /// and seamless cross-bezel drag, move, resize, and nudge).
@@ -114,6 +120,29 @@ impl SelectionState {
         }
         if handle == ResizeHandle::None {
             self.rect = Some(PixelRect::new(clamped.0, clamped.1, 0, 0));
+        }
+        handle
+    }
+
+    /// Starts a selection resize drag ONLY when `pt` hits one of the 8 corners or 4 borders
+    /// (`ResizeHandle::is_resize_edge_or_corner`). Never resets or moves the selection otherwise,
+    /// allowing PixPin-style capture-box resizing at any time during annotation editing.
+    pub fn begin_resize_handle_only(&mut self, pt: (i32, i32), handle_radius: i32) -> ResizeHandle {
+        let clamped = self.clamp_point(pt);
+        let handle = self.hit_test_handle(clamped, handle_radius);
+        if !handle.is_resize_edge_or_corner() {
+            return ResizeHandle::None;
+        }
+        self.active_handle = handle;
+        self.drag_origin = Some(clamped);
+        self.drag_initial_rect = self.rect;
+        if self.aspect_locked
+            && self.locked_ratio.is_none()
+            && let Some(r) = self.rect
+            && r.width > 0
+            && r.height > 0
+        {
+            self.locked_ratio = Some(r.width as f32 / r.height as f32);
         }
         handle
     }
@@ -291,13 +320,13 @@ impl SelectionState {
         if r.width < 4 || r.height < 4 {
             return ResizeHandle::None;
         }
-        let rad = radius.max(4);
+        let rad = radius.max(5);
+        // Slightly smaller inner edge band for tiny selections so Move stays reachable inside
+        let edge_rad = rad.min(((r.width.min(r.height) as i32) / 3).max(4));
         let l = r.x;
         let t = r.y;
         let ri = r.right();
         let b = r.bottom();
-        let mx = l + (r.width as i32) / 2;
-        let my = t + (r.height as i32) / 2;
 
         let near = |ax: i32, ay: i32| (pt.0 - ax).abs() <= rad && (pt.1 - ay).abs() <= rad;
 
@@ -309,13 +338,13 @@ impl SelectionState {
             ResizeHandle::SouthWest
         } else if near(ri, b) {
             ResizeHandle::SouthEast
-        } else if near(mx, t) {
+        } else if (pt.1 - t).abs() <= edge_rad && pt.0 >= l - rad && pt.0 <= ri + rad {
             ResizeHandle::North
-        } else if near(mx, b) {
+        } else if (pt.1 - b).abs() <= edge_rad && pt.0 >= l - rad && pt.0 <= ri + rad {
             ResizeHandle::South
-        } else if near(l, my) {
+        } else if (pt.0 - l).abs() <= edge_rad && pt.1 >= t - rad && pt.1 <= b + rad {
             ResizeHandle::West
-        } else if near(ri, my) {
+        } else if (pt.0 - ri).abs() <= edge_rad && pt.1 >= t - rad && pt.1 <= b + rad {
             ResizeHandle::East
         } else if r.contains_point(pt.0, pt.1) {
             ResizeHandle::Move
@@ -330,6 +359,57 @@ impl SelectionState {
             pt.1.clamp(self.virtual_bounds.y, self.virtual_bounds.bottom()),
         )
     }
+}
+
+/// Identifies the frontmost top-level external OS window (`depth == 0`) covering `virt_phys`,
+/// returning `(window_id, z_order, physical_bounds)` for on-demand deep UI element probing.
+pub fn frontmost_window_at(
+    virt_phys: (i32, i32),
+    display_logical_bounds: Rect,
+    display_physical_bounds: PixelRect,
+    windows: &[WindowSnapRect],
+) -> Option<(u64, i32, PixelRect)> {
+    let disp_w = display_logical_bounds.size.width.max(1.0);
+    let disp_h = display_logical_bounds.size.height.max(1.0);
+    let sx = display_physical_bounds.width.max(1) as f32 / disp_w;
+    let sy = display_physical_bounds.height.max(1) as f32 / disp_h;
+    let virtual_logical_pt = Point {
+        x: display_logical_bounds.origin.x + (virt_phys.0 - display_physical_bounds.x) as f32 / sx,
+        y: display_logical_bounds.origin.y + (virt_phys.1 - display_physical_bounds.y) as f32 / sy,
+    };
+
+    let mut best: Option<(u64, i32, PixelRect)> = None;
+    for win in windows {
+        if win.depth != 0 {
+            continue;
+        }
+        let pb = if let Some(pb) = win.physical_bounds {
+            if pb.width < 12 || pb.height < 12 || !pb.contains_point(virt_phys.0, virt_phys.1) {
+                continue;
+            }
+            pb
+        } else {
+            if win.logical_bounds.size.width < 12.0
+                || win.logical_bounds.size.height < 12.0
+                || !win.logical_bounds.contains_point(virtual_logical_pt)
+            {
+                continue;
+            }
+            let lx = display_physical_bounds.x
+                + ((win.logical_bounds.origin.x - display_logical_bounds.origin.x) * sx).round()
+                    as i32;
+            let ty = display_physical_bounds.y
+                + ((win.logical_bounds.origin.y - display_logical_bounds.origin.y) * sy).round()
+                    as i32;
+            let w = (win.logical_bounds.size.width * sx).round().max(1.0) as u32;
+            let h = (win.logical_bounds.size.height * sy).round().max(1.0) as u32;
+            PixelRect::new(lx, ty, w, h)
+        };
+        if best.is_none_or(|(_, prev_z, _)| win.z_order < prev_z) {
+            best = Some((win.window_id, win.z_order, pb));
+        }
+    }
+    best
 }
 
 fn aspect_corner_rect(
@@ -630,5 +710,37 @@ mod tests {
             "expected ~2.0 ratio, got {ratio3} ({r3:?})"
         );
         assert!(r3.right() <= 1600 && r3.bottom() <= 900);
+    }
+
+    #[test]
+    fn full_border_edge_resizing_and_resize_only_guard() {
+        let mut sel = SelectionState::new(vec![PixelRect::new(0, 0, 1600, 900)]);
+        sel.rect = Some(PixelRect::new(200, 200, 400, 300)); // [200..600] x [200..500]
+        // Grab top edge AWAY from midpoint (x=260, y=200) -> still hits North!
+        assert_eq!(sel.hit_test_handle((260, 200), 10), ResizeHandle::North);
+        // Grab right edge AWAY from midpoint (x=600, y=260) -> still hits East!
+        assert_eq!(sel.hit_test_handle((600, 260), 10), ResizeHandle::East);
+        // Corner still takes priority over edges
+        assert_eq!(sel.hit_test_handle((203, 202), 10), ResizeHandle::NorthWest);
+        // Interior click is Move, so begin_resize_handle_only returns None and preserves rect!
+        assert_eq!(
+            sel.begin_resize_handle_only((400, 350), 10),
+            ResizeHandle::None
+        );
+        assert_eq!(sel.rect, Some(PixelRect::new(200, 200, 400, 300)));
+        // Exterior click also preserves rect under begin_resize_handle_only!
+        assert_eq!(
+            sel.begin_resize_handle_only((50, 50), 10),
+            ResizeHandle::None
+        );
+        assert_eq!(sel.rect, Some(PixelRect::new(200, 200, 400, 300)));
+        // Dragging bottom edge away from midpoint resizes cleanly!
+        assert_eq!(
+            sel.begin_resize_handle_only((250, 500), 10),
+            ResizeHandle::South
+        );
+        sel.update_drag((250, 620));
+        sel.end_drag();
+        assert_eq!(sel.rect, Some(PixelRect::new(200, 200, 400, 420)));
     }
 }

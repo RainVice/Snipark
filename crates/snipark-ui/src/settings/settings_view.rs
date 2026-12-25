@@ -34,6 +34,9 @@ use crate::shared::config_store::{
 use crate::shared::event_wake::{
     drop_render_image, format_bytes, keystroke_to_chord, replace_render_image,
 };
+use crate::shared::glass_controls::{
+    GlassControlPalette, glass_drag_capsule_layer, glass_resting_pill,
+};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, LENS_SHADOW_PAD, LiveGlassPreviewFrame, PREVIEW_BUBBLE_H,
@@ -4199,37 +4202,9 @@ fn segmented_control(
         });
 
     let has_slider = measured_active.is_some();
-    let spring_cfg = if is_glass {
-        SPRING_SLIDE_CAPSULE
-    } else {
-        SPRING_SOLID_SNAP
-    };
-    let press_spring = if is_glass {
-        SPRING_GLASS_PRESS
-    } else {
-        SPRING_SOLID_SNAP
-    };
-    let rest_pill_bg = if !is_glass {
-        theme.solid_card_bg
-    } else if theme.is_dark {
-        rgba(0xFFFFFF26).into()
-    } else {
-        rgba(0xFFFFFFEE).into()
-    };
-    let rest_pill_rim = if !is_glass {
-        theme.divider
-    } else if theme.is_dark {
-        rgba(0xFFFFFF2C).into()
-    } else {
-        rgba(0x0F172A12).into()
-    };
-    let track_bg = if !is_glass {
-        theme.input_bg
-    } else if theme.is_dark {
-        rgba(0x00000057).into()
-    } else {
-        rgba(0x0F172A12).into()
-    };
+    let glass_pal = GlassControlPalette::resolve(theme.is_dark, is_glass);
+    let rest_pill_bg = glass_pal.rest_pill_bg;
+    let track_bg = glass_pal.track_bg;
 
     let rects_store = style.segment_rects.clone();
     let drag_store_prepaint = style.drag.clone();
@@ -4426,11 +4401,6 @@ fn segmented_control(
                 .child(choice.label)
         }));
 
-    let playback = if is_dragging {
-        SpringPlayback::Completed
-    } else {
-        SpringPlayback::Running
-    };
     let lens_overlay = active_seg_drag.and_then(|s| {
         s.lens.map(|lens_arc| {
             (
@@ -4458,110 +4428,30 @@ fn segmented_control(
                 .h(px(SEG_ITEM_H))
                 .flex()
                 .items_center()
-                // Resting pearl capsule (hidden immediately during Windows strip capture & Snell drag)
+                // Resting pearl capsule (shared single implementation reused by Settings & Capture)
                 .when_some(measured_active, |el, (target_x, target_w)| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .h(px(SEG_ITEM_H))
-                            .opacity(if hide_rest_pill { 0.0 } else { 1.0 })
-                            .child(
-                                div()
-                                    .h(px(SEG_ITEM_H))
-                                    .child({
-                                        let base_pill = div()
-                                            .size_full()
-                                            .when(is_glass, |p| p.rounded_full())
-                                            .when(!is_glass, |p| p.rounded(px(6.0)))
-                                            .bg(rest_pill_bg)
-                                            .border_1()
-                                            .border_color(if is_dragging && !is_glass {
-                                                theme.accent.opacity(0.45)
-                                            } else {
-                                                rest_pill_rim
-                                            })
-                                            .shadow(theme.control_lift_shadow());
-                                        if hide_rest_pill {
-                                            base_pill.into_any_element()
-                                        } else {
-                                            base_pill
-                                                .with_spring(
-                                                    gpui::SharedString::from(format!(
-                                                        "seg-swell-{control_id}"
-                                                    )),
-                                                    SpringAnimation::new(press_spring).to(
-                                                        if is_dragging && is_glass {
-                                                            1.0
-                                                        } else {
-                                                            0.0
-                                                        },
-                                                    ),
-                                                    |el, p| {
-                                                        let dx = p * 3.0;
-                                                        let dy = p * 2.0;
-                                                        let op = (1.0 - p * 1.35).clamp(0.0, 1.0);
-                                                        el.mt(px(-dy))
-                                                            .mb(px(-dy))
-                                                            .ml(px(-dx))
-                                                            .mr(px(-dx))
-                                                            .opacity(op)
-                                                    },
-                                                )
-                                                .into_any_element()
-                                        }
-                                    })
-                                    .with_spring(
-                                        gpui::SharedString::from(format!("seg-w-{control_id}")),
-                                        SpringAnimation::new(spring_cfg)
-                                            .to(target_w.max(24.0))
-                                            .playback(playback),
-                                        |el, w| el.w(px(w.max(20.0))),
-                                    ),
-                            )
-                            .with_spring(
-                                gpui::SharedString::from(format!("seg-x-{control_id}")),
-                                SpringAnimation::new(spring_cfg)
-                                    .to(target_x)
-                                    .playback(playback),
-                                |el, x| el.left(px(x.max(0.0))),
-                            ),
-                    )
+                    el.child(glass_resting_pill(
+                        &format!("seg-{control_id}"),
+                        target_x,
+                        target_w,
+                        SEG_ITEM_H,
+                        0.0,
+                        is_dragging,
+                        hide_rest_pill,
+                        &glass_pal,
+                    ))
                 })
                 // Fallback behind-text capsule (macOS/Linux without own-window capture)
                 .when_some(fallback_capsule, |el, (cx_pos, lens_w, lens_arc, _)| {
-                    let left_px = cx_pos - lens_w * 0.5;
                     let top_px = (SEG_ITEM_H - SEG_LENS_H) * 0.5;
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(left_px))
-                            .top(px(top_px))
-                            .w(px(lens_w))
-                            .h(px(SEG_LENS_H))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(-LENS_SHADOW_PAD))
-                                    .right(px(-LENS_SHADOW_PAD))
-                                    .top(px(-LENS_SHADOW_PAD))
-                                    .bottom(px(-LENS_SHADOW_PAD))
-                                    .child(img(lens_arc).size_full().object_fit(ObjectFit::Fill)),
-                            )
-                            .with_spring(
-                                gpui::SharedString::from(format!("seg-capsule-pop-{control_id}")),
-                                SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
-                                move |el, p| {
-                                    let swell_x = (1.0 - p) * -4.0;
-                                    let swell_y = (1.0 - p) * -3.0;
-                                    el.left(px(left_px - swell_x))
-                                        .top(px(top_px - swell_y))
-                                        .w(px((lens_w + swell_x * 2.0).max(20.0)))
-                                        .h(px((SEG_LENS_H + swell_y * 2.0).max(20.0)))
-                                        .opacity((p * 1.9).clamp(0.0, 1.0))
-                                },
-                            ),
-                    )
+                    el.child(glass_drag_capsule_layer(
+                        format!("seg-capsule-pop-{control_id}"),
+                        cx_pos,
+                        top_px,
+                        lens_w,
+                        SEG_LENS_H,
+                        lens_arc,
+                    ))
                 })
                 // Single-layer razor-sharp 1.0x text labels
                 .child(items_row)

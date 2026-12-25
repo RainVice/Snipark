@@ -520,7 +520,7 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
 
     let deadline = Instant::now() + Duration::from_millis(55);
     const MAX_TOTAL: usize = 160;
-    const MAX_DEPTH: u16 = 3;
+    const MAX_DEPTH: u16 = 5;
     let mut next_id = 0x8000_0000_0000_0000u64;
 
     for &(pid, parent_wid, parent_z, parent_rect) in seeds {
@@ -601,23 +601,25 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
                         && (y0 - parent_rect.top()).abs() <= 3.0
                         && (x1 - parent_rect.right()).abs() <= 3.0
                         && (y1 - parent_rect.bottom()).abs() <= 3.0;
-                    if w >= 14.0 && h >= 14.0 && !same_as_parent {
-                        let id = next_id;
-                        next_id = next_id.wrapping_add(1);
-                        out.push(WindowSnapRect {
-                            window_id: id,
-                            parent_window_id: Some(parent_wid),
-                            depth: depth + 1,
-                            logical_bounds: Rect::new(x0, y0, w, h),
-                            physical_bounds: None,
-                            z_order: parent_z,
-                            title: None,
-                        });
-                        if depth + 1 < MAX_DEPTH && queue.len() < 80 {
+                    if w >= 12.0 && h >= 12.0 {
+                        if depth + 1 < MAX_DEPTH && queue.len() < 100 {
                             let retained = unsafe { CFRetain(kid) };
                             if !retained.is_null() {
                                 queue.push_back((CfOwned(retained), depth + 1));
                             }
+                        }
+                        if !same_as_parent {
+                            let id = next_id;
+                            next_id = next_id.wrapping_add(1);
+                            out.push(WindowSnapRect {
+                                window_id: id,
+                                parent_window_id: Some(parent_wid),
+                                depth: depth + 1,
+                                logical_bounds: Rect::new(x0, y0, w, h),
+                                physical_bounds: None,
+                                z_order: parent_z,
+                                title: None,
+                            });
                         }
                     }
                 }

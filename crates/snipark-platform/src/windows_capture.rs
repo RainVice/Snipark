@@ -35,7 +35,10 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2, IUIAutomationElement};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Children,
+    UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -467,6 +470,18 @@ impl ScreenCapturePort for PlatformScreenCapture {
         }
     }
 
+    fn probe_ui_elements_at(&self, phys_pt: (i32, i32), top_window_id: u64) -> Vec<PixelRect> {
+        if top_window_id == 0 {
+            return Vec::new();
+        }
+        let hwnd_raw = top_window_id as usize;
+        // Run inside an isolated MTA thread so UIA calls never conflict with any STA apartment
+        // and never block the GPUI UI thread (caller invokes this via background_executor).
+        std::thread::spawn(move || probe_uia_elements_at_point(phys_pt, hwnd_raw))
+            .join()
+            .unwrap_or_default()
+    }
+
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError> {
         // SAFETY: Acquires clipboard briefly with immediate release via RAII guard.
         unsafe {
@@ -879,24 +894,32 @@ pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
     }
 }
 
-fn clamp_child_rect(rc: RECT, parent: PixelRect) -> Option<PixelRect> {
+fn clamp_child_rect_raw(rc: RECT, parent: PixelRect) -> Option<PixelRect> {
     let x0 = rc.left.max(parent.x);
     let y0 = rc.top.max(parent.y);
     let x1 = rc.right.min(parent.right());
     let y1 = rc.bottom.min(parent.bottom());
     let w = x1 - x0;
     let h = y1 - y0;
-    if w < 14 || h < 14 {
-        return None;
-    }
-    let same_as_parent = (x0 - parent.x).abs() <= 3
-        && (y0 - parent.y).abs() <= 3
-        && (x1 - parent.right()).abs() <= 3
-        && (y1 - parent.bottom()).abs() <= 3;
-    if same_as_parent {
+    if w < 10 || h < 10 {
         return None;
     }
     Some(PixelRect::new(x0, y0, w as u32, h as u32))
+}
+
+fn is_same_as_parent(r: PixelRect, parent: PixelRect) -> bool {
+    (r.x - parent.x).abs() <= 3
+        && (r.y - parent.y).abs() <= 3
+        && (r.right() - parent.right()).abs() <= 3
+        && (r.bottom() - parent.bottom()).abs() <= 3
+}
+
+fn clamp_child_rect(rc: RECT, parent: PixelRect) -> Option<PixelRect> {
+    let clamped = clamp_child_rect_raw(rc, parent)?;
+    if clamped.width < 12 || clamped.height < 12 || is_same_as_parent(clamped, parent) {
+        return None;
+    }
+    Some(clamped)
 }
 
 fn collect_uia_snap_elements(
@@ -905,8 +928,8 @@ fn collect_uia_snap_elements(
 ) -> Vec<WindowSnapRect> {
     let mut out = Vec::new();
     // SAFETY: Initializes an isolated MTA COM apartment on this short-lived worker thread,
-    // queries UI Automation with tight 20ms COM timeouts and a 65ms wall-clock budget, and
-    // unconditionally uninitializes COM on exit.
+    // queries UI Automation with batched `FindAllBuildCache` within an 80ms wall-clock budget,
+    // and unconditionally uninitializes COM on exit.
     unsafe {
         let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let should_uninit = init_hr.is_ok();
@@ -926,16 +949,26 @@ fn collect_uia_snap_elements(
         else {
             return out;
         };
-        let _ = automation.SetConnectionTimeout(20);
-        let _ = automation.SetTransactionTimeout(20);
-        let Ok(walker) = automation.ControlViewWalker() else {
+        let _ = automation.SetConnectionTimeout(40);
+        let _ = automation.SetTransactionTimeout(40);
+        let Ok(cache_req) = automation.CreateCacheRequest() else {
+            return out;
+        };
+        if cache_req
+            .AddProperty(UIA_BoundingRectanglePropertyId)
+            .is_err()
+            || cache_req.AddProperty(UIA_IsOffscreenPropertyId).is_err()
+        {
+            return out;
+        }
+        let Ok(control_cond) = automation.ControlViewCondition() else {
             return out;
         };
 
-        let deadline = Instant::now() + Duration::from_millis(65);
-        const MAX_TOTAL_ELEMS: usize = 220;
-        const MAX_DEPTH: u16 = 4;
-        const MAX_CHILDREN_PER_NODE: usize = 36;
+        let deadline = Instant::now() + Duration::from_millis(80);
+        const MAX_TOTAL_ELEMS: usize = 320;
+        const MAX_DEPTH: u16 = 6;
+        const MAX_CHILDREN_PER_NODE: i32 = 48;
 
         for &(hwnd_raw, parent_id, parent_z, parent_phys, scale) in seeds {
             if Instant::now() >= deadline || out.len() >= MAX_TOTAL_ELEMS {
@@ -955,26 +988,41 @@ fn collect_uia_snap_elements(
                 if depth >= MAX_DEPTH {
                     continue;
                 }
-                let Ok(mut child) = walker.GetFirstChildElement(&elem) else {
+                let Ok(children) =
+                    elem.FindAllBuildCache(TreeScope_Children, &control_cond, &cache_req)
+                else {
                     continue;
                 };
-                let mut count = 0usize;
-                loop {
-                    if Instant::now() >= deadline
-                        || out.len() >= MAX_TOTAL_ELEMS
-                        || count >= MAX_CHILDREN_PER_NODE
-                    {
+                let len = children.Length().unwrap_or(0).min(MAX_CHILDREN_PER_NODE);
+                for idx in 0..len {
+                    if Instant::now() >= deadline || out.len() >= MAX_TOTAL_ELEMS {
                         break;
                     }
-                    count += 1;
-
+                    let Ok(child) = children.GetElement(idx) else {
+                        continue;
+                    };
                     let offscreen = child
-                        .CurrentIsOffscreen()
+                        .CachedIsOffscreen()
                         .map(|b| b.as_bool())
                         .unwrap_or(false);
-                    if !offscreen
-                        && let Ok(rc) = child.CurrentBoundingRectangle()
-                        && let Some(clamped) = clamp_child_rect(rc, parent_phys)
+                    if offscreen {
+                        continue;
+                    }
+                    let Ok(rc) = child.CachedBoundingRectangle() else {
+                        continue;
+                    };
+                    let Some(clamped_raw) = clamp_child_rect_raw(rc, parent_phys) else {
+                        continue;
+                    };
+                    // IMPORTANT: Even when a depth-1 wrapper pane matches `parent_phys`
+                    // (e.g. Chrome `RootView`/`BrowserView`, UWP `CoreWindow`, WinUI `XamlSource`),
+                    // we MUST still descend into its children so real buttons/panes are discovered!
+                    if depth + 1 < MAX_DEPTH && queue.len() < 160 {
+                        queue.push_back((child, depth + 1));
+                    }
+                    if clamped_raw.width >= 12
+                        && clamped_raw.height >= 12
+                        && !is_same_as_parent(clamped_raw, parent_phys)
                     {
                         let id = next_id;
                         next_id = next_id.wrapping_add(1);
@@ -983,29 +1031,190 @@ fn collect_uia_snap_elements(
                             parent_window_id: Some(parent_id),
                             depth: depth + 1,
                             logical_bounds: Rect::new(
-                                clamped.x as f32 / scale,
-                                clamped.y as f32 / scale,
-                                clamped.width as f32 / scale,
-                                clamped.height as f32 / scale,
+                                clamped_raw.x as f32 / scale,
+                                clamped_raw.y as f32 / scale,
+                                clamped_raw.width as f32 / scale,
+                                clamped_raw.height as f32 / scale,
                             ),
-                            physical_bounds: Some(clamped),
+                            physical_bounds: Some(clamped_raw),
                             z_order: parent_z,
                             title: None,
                         });
-                        if depth + 1 < MAX_DEPTH && queue.len() < 120 {
-                            queue.push_back((child.clone(), depth + 1));
-                        }
-                    }
-
-                    match walker.GetNextSiblingElement(&child) {
-                        Ok(next) => child = next,
-                        Err(_) => break,
                     }
                 }
             }
         }
     }
     out
+}
+
+/// Point-guided top-down UIA drill-down beneath `phys_pt` inside `hwnd_raw`.
+/// Uses batched `FindAllBuildCache(TreeScope_Children)` to prune every subtree not containing
+/// `phys_pt`, descending up to depth 24 through full-window wrapper panes (Chrome/Edge/Electron/
+/// VS Code/Explorer/WinUI3/WPF) in ~10-30ms without ever blocking the GPUI UI thread.
+fn probe_uia_elements_at_point(phys_pt: (i32, i32), hwnd_raw: usize) -> Vec<PixelRect> {
+    let mut found: Vec<PixelRect> = Vec::new();
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if hwnd.is_invalid() {
+        return found;
+    }
+
+    // SAFETY: Isolated MTA worker thread initializing COM, running bounded batched UIA queries,
+    // and unconditionally calling `CoUninitialize` via RAII guard.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return found;
+        }
+        let mut rc = RECT::default();
+        let ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rc as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(hwnd, &mut rc).is_ok();
+        if !ok || rc.right - rc.left < 16 || rc.bottom - rc.top < 16 {
+            return found;
+        }
+        let parent_phys = PixelRect::new(
+            rc.left,
+            rc.top,
+            (rc.right - rc.left) as u32,
+            (rc.bottom - rc.top) as u32,
+        );
+        if !parent_phys.contains_point(phys_pt.0, phys_pt.1) {
+            return found;
+        }
+
+        let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = init_hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Paired with successful `CoInitializeEx` above.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _guard = ComGuard(should_uninit);
+
+        let Ok(automation) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        else {
+            return found;
+        };
+        let _ = automation.SetConnectionTimeout(40);
+        let _ = automation.SetTransactionTimeout(40);
+        let Ok(cache_req) = automation.CreateCacheRequest() else {
+            return found;
+        };
+        if cache_req
+            .AddProperty(UIA_BoundingRectanglePropertyId)
+            .is_err()
+            || cache_req.AddProperty(UIA_IsOffscreenPropertyId).is_err()
+        {
+            return found;
+        }
+        let Ok(control_cond) = automation.ControlViewCondition() else {
+            return found;
+        };
+        let raw_cond = automation.RawViewCondition().ok();
+        let Ok(mut cur) = automation.ElementFromHandle(hwnd) else {
+            return found;
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(90);
+        let mut cur_area = u64::from(parent_phys.width) * u64::from(parent_phys.height);
+        let mut same_size_hops = 0u32;
+
+        let pick_best = |elem: &IUIAutomationElement,
+                         cur_area: u64,
+                         cond: &windows::Win32::UI::Accessibility::IUIAutomationCondition|
+         -> Option<(IUIAutomationElement, PixelRect, u64)> {
+            // SAFETY: Valid COM interfaces created in this thread's MTA apartment above.
+            unsafe {
+                let children = elem
+                    .FindAllBuildCache(TreeScope_Children, cond, &cache_req)
+                    .ok()?;
+                let len = children.Length().unwrap_or(0).min(160);
+                let mut best_smaller: Option<(IUIAutomationElement, PixelRect, u64)> = None;
+                let mut best_wrapper: Option<(IUIAutomationElement, PixelRect, u64)> = None;
+                for i in 0..len {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let Ok(child) = children.GetElement(i) else {
+                        continue;
+                    };
+                    if child
+                        .CachedIsOffscreen()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Ok(crc) = child.CachedBoundingRectangle() else {
+                        continue;
+                    };
+                    let Some(clamped) = clamp_child_rect_raw(crc, parent_phys) else {
+                        continue;
+                    };
+                    if !clamped.contains_point(phys_pt.0, phys_pt.1) {
+                        continue;
+                    }
+                    let area = u64::from(clamped.width) * u64::from(clamped.height);
+                    if area < cur_area {
+                        // Prefer smallest containing element; ties favor later-painted sibling.
+                        let replace = best_smaller
+                            .as_ref()
+                            .is_none_or(|(_, _, prev_a)| area <= *prev_a);
+                        if replace {
+                            best_smaller = Some((child, clamped, area));
+                        }
+                    } else if best_wrapper.is_none() {
+                        best_wrapper = Some((child, clamped, area));
+                    }
+                }
+                best_smaller.or(best_wrapper)
+            }
+        };
+
+        for _depth in 0..24 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let picked = pick_best(&cur, cur_area, &control_cond).or_else(|| {
+                raw_cond
+                    .as_ref()
+                    .and_then(|rc_cond| pick_best(&cur, cur_area, rc_cond))
+            });
+            let Some((next_elem, next_rect, next_area)) = picked else {
+                break;
+            };
+            if next_area >= cur_area {
+                same_size_hops += 1;
+                if same_size_hops > 8 {
+                    break;
+                }
+            } else {
+                same_size_hops = 0;
+                cur_area = next_area;
+            }
+            if next_rect.width >= 10
+                && next_rect.height >= 10
+                && !is_same_as_parent(next_rect, parent_phys)
+                && found.last() != Some(&next_rect)
+            {
+                found.push(next_rect);
+            }
+            cur = next_elem;
+        }
+    }
+
+    found.reverse();
+    found
 }
 
 pub fn write_png_to_os_clipboard(png: &[u8]) -> Result<(), String> {

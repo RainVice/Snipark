@@ -1,24 +1,43 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, ObjectFit,
-    Render, RenderImage, Window, WindowControlArea, canvas, div, img, point, prelude::*, px, rgb,
-    rgba,
+    AnimationExt, App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, ObjectFit, Render, RenderImage, SharedString, SpringAnimation, Window,
+    WindowControlArea, canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::HasWindowHandle;
-use snipark_capture::{ScrollDirection, ScrollPreviewFrame};
-use snipark_domain::{Rect, ResolvedLocale};
+use snipark_capture::{PixelBuffer, ScrollDirection, ScrollPreviewFrame};
+use snipark_domain::{GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
 use snipark_platform::position_floating_window;
 
 use crate::capture::controller::{CaptureCoordinator, ScrollFinishAction};
-use crate::shared::config_store::DismissPanel;
+use crate::shared::config_store::{DismissPanel, resolve_adaptive_panel_dark};
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image, replace_render_image};
+use crate::shared::glass_controls::GlassControlPalette;
 use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{SPRING_POPOVER_ENTER, synthesize_dock_glass_surface};
 use crate::shared::theme::ThemeTokens;
 
+/// Soft floating drop-shadow padding around the Liquid Glass scroll toolbar & dropdown.
+pub const SCROLL_TOOLBAR_GLASS_PAD: f32 = 12.0;
+
+/// Inner pill height matching the main capture Liquid Glass dock (`44px`).
+pub const SCROLL_TOOLBAR_PILL_H: f32 = 44.0;
+
 /// Extra logical window height reserved temporarily while the real Direction Dropdown list is open.
-const SCROLL_DIR_MENU_EXTRA_H: f32 = 90.0;
+const SCROLL_DIR_MENU_EXTRA_H: f32 = 104.0;
+
+/// Computes a guaranteed-unclipped logical pill `(width, height)` for `ScrollToolbarView`
+/// tailored to `locale` (accounting for 5-digit `9999 × 99999` dimensions, direction pill,
+/// Auto-Scroll pill, 6 action icons, circular Copy button, and generous breathing margin).
+pub fn compute_scroll_toolbar_pill_size(locale: ResolvedLocale) -> (f32, f32) {
+    let w = match locale {
+        ResolvedLocale::ZhCn => 616.0,
+        ResolvedLocale::EnUs => 658.0,
+    };
+    (w, SCROLL_TOOLBAR_PILL_H)
+}
 
 struct ScrollTooltip(&'static str);
 
@@ -27,7 +46,7 @@ impl Render for ScrollTooltip {
         div()
             .px(px(8.0))
             .py(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .bg(rgba(0x111827F2))
             .border_1()
             .border_color(rgba(0xFFFFFF26))
@@ -222,14 +241,16 @@ impl Render for ScrollPreviewView {
     }
 }
 
-/// PixPin-style separate horizontal floating toolbar anchored directly below the scrolling capture
-/// frame, featuring a **real interactive floating Dropdown List** for `纵向长截图 / 横向长截图`
-/// (dynamically expanding/collapsing its transparent host window with zero clipping and zero
-/// residual hitbox when closed), live `W × H` dimensions, Auto-Scroll, Reset, Edit, OCR, Pin,
-/// Save, Cancel, and Copy.
+/// Unified Liquid Glass horizontal floating toolbar anchored directly below the scrolling capture
+/// frame. Reuses the exact same Settings-grade frosted Liquid Glass surface engine and
+/// `GlassControlPalette` as the main screenshot dock (ZERO hard vertical dividers, pure-icon
+/// circular monochrome Copy button, generous unclipped width budget, and Liquid Glass Direction
+/// Dropdown list).
 pub struct ScrollToolbarView {
     coordinator: Entity<CaptureCoordinator>,
     locale: ResolvedLocale,
+    theme_mode: ThemeMode,
+    glass: GlassSettings,
     focus_handle: FocusHandle,
     scroll_auto: bool,
     direction: ScrollDirection,
@@ -237,9 +258,16 @@ pub struct ScrollToolbarView {
     total_height: u32,
     dir_menu_open: bool,
     expand_upward: bool,
-    anchor_pill_rect: Rect,
+    /// Outer transparent window rect (includes `SCROLL_TOOLBAR_GLASS_PAD` on all 4 sides).
+    anchor_win_rect: Rect,
     display_logical: Rect,
     scale_factor: f32,
+    backdrop: Option<Arc<PixelBuffer>>,
+    pill_glass_img: Option<Arc<RenderImage>>,
+    pill_glass_key: Option<(i32, i32, bool, GlassSettings)>,
+    pill_is_dark: bool,
+    dropdown_glass_img: Option<Arc<RenderImage>>,
+    dropdown_glass_key: Option<(i32, i32, bool, GlassSettings)>,
 }
 
 impl ScrollToolbarView {
@@ -247,16 +275,21 @@ impl ScrollToolbarView {
     pub fn new(
         coordinator: Entity<CaptureCoordinator>,
         locale: ResolvedLocale,
+        theme_mode: ThemeMode,
+        glass: GlassSettings,
         init_w: u32,
         init_h: u32,
-        pill_rect: Rect,
+        win_rect: Rect,
         display_logical: Rect,
         scale_factor: f32,
+        backdrop: Option<Arc<PixelBuffer>>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             coordinator,
             locale,
+            theme_mode,
+            glass,
             focus_handle: cx.focus_handle(),
             scroll_auto: false,
             direction: ScrollDirection::Vertical,
@@ -264,10 +297,24 @@ impl ScrollToolbarView {
             total_height: init_h,
             dir_menu_open: false,
             expand_upward: false,
-            anchor_pill_rect: pill_rect,
+            anchor_win_rect: win_rect,
             display_logical,
             scale_factor,
+            backdrop,
+            pill_glass_img: None,
+            pill_glass_key: None,
+            pill_is_dark: true,
+            dropdown_glass_img: None,
+            dropdown_glass_key: None,
         }
+    }
+
+    pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop_render_image(&mut self.pill_glass_img, Some(window), cx);
+        drop_render_image(&mut self.dropdown_glass_img, Some(window), cx);
+        self.pill_glass_key = None;
+        self.dropdown_glass_key = None;
+        self.backdrop = None;
     }
 
     pub fn sync_status(
@@ -291,45 +338,146 @@ impl ScrollToolbarView {
         }
     }
 
+    fn resolve_pill_glass(
+        &mut self,
+        pill_w: f32,
+        pill_h: f32,
+        os_dark: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Option<Arc<RenderImage>>, bool) {
+        let fallback_luma = self.backdrop.as_ref().map(|b| sample_avg_luma(b));
+        let is_dark = resolve_adaptive_panel_dark(self.theme_mode, fallback_luma, os_dark, None);
+        self.pill_is_dark = is_dark;
+
+        if self.glass.engine == GlassEngine::Solid {
+            if self.pill_glass_img.is_some() {
+                drop_render_image(&mut self.pill_glass_img, Some(window), cx);
+                self.pill_glass_key = None;
+            }
+            return (None, is_dark);
+        }
+
+        let key = (
+            pill_w.round() as i32,
+            pill_h.round() as i32,
+            is_dark,
+            self.glass.clamped(),
+        );
+        if self.pill_glass_key == Some(key) && self.pill_glass_img.is_some() {
+            return (self.pill_glass_img.clone(), is_dark);
+        }
+
+        let src_buf = self
+            .backdrop
+            .clone()
+            .unwrap_or_else(|| Arc::new(synthetic_fallback_backdrop(is_dark)));
+        let region = Rect::new(0.0, 0.0, src_buf.width as f32, src_buf.height as f32);
+        let next = synthesize_dock_glass_surface(
+            &src_buf.rgba,
+            src_buf.width,
+            src_buf.height,
+            region,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            SCROLL_TOOLBAR_GLASS_PAD,
+            is_dark,
+            &self.glass,
+        )
+        .map(|(img, _)| img);
+
+        replace_render_image(&mut self.pill_glass_img, next.clone(), Some(window), cx);
+        self.pill_glass_key = next.is_some().then_some(key);
+        (next, is_dark)
+    }
+
+    fn resolve_dropdown_glass(
+        &mut self,
+        dd_w: f32,
+        dd_h: f32,
+        is_dark: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        if self.glass.engine == GlassEngine::Solid {
+            if self.dropdown_glass_img.is_some() {
+                drop_render_image(&mut self.dropdown_glass_img, Some(window), cx);
+                self.dropdown_glass_key = None;
+            }
+            return None;
+        }
+        let key = (
+            dd_w.round() as i32,
+            dd_h.round() as i32,
+            is_dark,
+            self.glass.clamped(),
+        );
+        if self.dropdown_glass_key == Some(key) && self.dropdown_glass_img.is_some() {
+            return self.dropdown_glass_img.clone();
+        }
+        let src_buf = self
+            .backdrop
+            .clone()
+            .unwrap_or_else(|| Arc::new(synthetic_fallback_backdrop(is_dark)));
+        let region = Rect::new(0.0, 0.0, src_buf.width as f32, src_buf.height as f32);
+        let next = synthesize_dock_glass_surface(
+            &src_buf.rgba,
+            src_buf.width,
+            src_buf.height,
+            region,
+            dd_w,
+            dd_h,
+            14.0,
+            SCROLL_TOOLBAR_GLASS_PAD,
+            is_dark,
+            &self.glass,
+        )
+        .map(|(img, _)| img);
+        replace_render_image(&mut self.dropdown_glass_img, next.clone(), Some(window), cx);
+        self.dropdown_glass_key = next.is_some().then_some(key);
+        next
+    }
+
     fn set_dir_menu_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.dir_menu_open == open {
             return;
         }
-        let pill_w = self.anchor_pill_rect.size.width;
-        let pill_h = self.anchor_pill_rect.size.height;
+        let win_w = self.anchor_win_rect.size.width;
+        let win_h = self.anchor_win_rect.size.height;
 
         if open {
             let wb = window.bounds();
             let cur_x = wb.origin.x.as_f32();
             let cur_y = wb.origin.y.as_f32();
-            let cur_pill = Rect::new(cur_x, cur_y, pill_w, pill_h);
-            self.anchor_pill_rect = cur_pill;
+            let cur_rect = Rect::new(cur_x, cur_y, win_w, win_h);
+            self.anchor_win_rect = cur_rect;
             let expand_up = cfg!(target_os = "windows")
-                && cur_pill.bottom() + SCROLL_DIR_MENU_EXTRA_H
+                && cur_rect.bottom() + SCROLL_DIR_MENU_EXTRA_H
                     > self.display_logical.bottom() - 8.0
-                && cur_pill.top() - SCROLL_DIR_MENU_EXTRA_H >= self.display_logical.top() + 4.0;
+                && cur_rect.top() - SCROLL_DIR_MENU_EXTRA_H >= self.display_logical.top() + 4.0;
             self.expand_upward = expand_up;
             self.dir_menu_open = true;
 
             let expanded = if expand_up {
                 Rect::new(
-                    cur_pill.origin.x,
-                    cur_pill.origin.y - SCROLL_DIR_MENU_EXTRA_H,
-                    pill_w,
-                    pill_h + SCROLL_DIR_MENU_EXTRA_H,
+                    cur_rect.origin.x,
+                    cur_rect.origin.y - SCROLL_DIR_MENU_EXTRA_H,
+                    win_w,
+                    win_h + SCROLL_DIR_MENU_EXTRA_H,
                 )
             } else {
                 Rect::new(
-                    cur_pill.origin.x,
-                    cur_pill.origin.y,
-                    pill_w,
-                    pill_h + SCROLL_DIR_MENU_EXTRA_H,
+                    cur_rect.origin.x,
+                    cur_rect.origin.y,
+                    win_w,
+                    win_h + SCROLL_DIR_MENU_EXTRA_H,
                 )
             };
             self.apply_window_rect(window, expanded, cx);
         } else {
             self.dir_menu_open = false;
-            let restore = self.anchor_pill_rect;
+            let restore = self.anchor_win_rect;
             self.apply_window_rect(window, restore, cx);
         }
         cx.notify();
@@ -400,6 +548,14 @@ impl ScrollToolbarView {
     }
 }
 
+impl Drop for ScrollToolbarView {
+    fn drop(&mut self) {
+        self.pill_glass_img = None;
+        self.dropdown_glass_img = None;
+        self.backdrop = None;
+    }
+}
+
 impl Focusable for ScrollToolbarView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -407,22 +563,60 @@ impl Focusable for ScrollToolbarView {
 }
 
 impl Render for ScrollToolbarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let auto_running = self.scroll_auto;
         let dir = self.direction;
         let locale = self.locale;
         let menu_open = self.dir_menu_open;
         let expand_up = self.expand_upward;
-        let pill_h = self.anchor_pill_rect.size.height;
-        let dark_tokens = ThemeTokens::dark();
+        let pad = SCROLL_TOOLBAR_GLASS_PAD;
+        let pill_w = (self.anchor_win_rect.size.width - pad * 2.0).max(320.0);
+        let pill_h = (self.anchor_win_rect.size.height - pad * 2.0).max(SCROLL_TOOLBAR_PILL_H);
+        let os_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let is_glass = self.glass.engine != GlassEngine::Solid;
+        let (pill_glass, is_dark) = self.resolve_pill_glass(pill_w, pill_h, os_dark, window, cx);
+        let pal = GlassControlPalette::resolve(is_dark, is_glass);
+        let theme = if is_dark {
+            ThemeTokens::dark()
+        } else {
+            ThemeTokens::light()
+        };
 
-        let icon_btn = |id: &'static str, ic: Icon, tint: u32, tip_key: TextKey| {
+        let hover_bg = pal.hover_bg;
+        let ink_primary = pal.ink_primary;
+        let ink_muted = pal.ink_muted;
+        let cancel_tint: Hsla = if is_dark {
+            rgb(0xFCA5A5).into()
+        } else {
+            rgb(0xDC2626).into()
+        };
+        let copy_circle_bg: Hsla = if is_dark {
+            rgb(0xF8FAFC).into()
+        } else {
+            rgb(0x0F172A).into()
+        };
+        let copy_circle_hover: Hsla = if is_dark {
+            rgb(0xE2E8F0).into()
+        } else {
+            rgb(0x1E293B).into()
+        };
+        let copy_icon_ink: Hsla = if is_dark {
+            rgb(0x0F172A).into()
+        } else {
+            rgb(0xF8FAFC).into()
+        };
+
+        let icon_btn = |id: &'static str, ic: Icon, tint: Hsla, tip_key: TextKey| {
             div()
                 .id(id)
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(px(6.0))
-                .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                .flex_shrink_0()
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .hover(move |s| s.bg(hover_bg))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -431,41 +625,44 @@ impl Render for ScrollToolbarView {
                     let lbl = t(locale, tip_key);
                     cx.new(|_| ScrollTooltip(lbl)).into()
                 })
-                .child(icon(ic, 14.5, rgb(tint).into()))
+                .child(icon(ic, 14.5, tint))
         };
 
-        // Left: Drag grip + live tabular dimensions (`W × H`) + real Direction Dropdown trigger
+        // Left: Drag grip + live tabular dimensions (`W × H`) + Liquid Glass Direction Dropdown pill
         let left_group = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(icon(Icon::GripDots, 13.0, rgba(0xFFFFFF66).into()))
+            .child(icon(Icon::GripDots, 13.0, ink_muted))
             .child(
                 div()
+                    .flex_shrink_0()
                     .min_w(px(74.0))
+                    .whitespace_nowrap()
                     .text_size(px(12.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(0xE5E7EB))
+                    .text_color(ink_primary)
                     .child(format!("{} × {}", self.total_width, self.total_height)),
             )
             .child(
                 div()
                     .id("scroll-tb-dir")
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded_full()
                     .bg(if menu_open {
-                        rgba(0x2563EB38)
+                        pal.active_btn_bg
                     } else {
-                        rgba(0xFFFFFF16)
+                        pal.track_bg
                     })
-                    .border_1()
-                    .border_color(if menu_open {
-                        rgb(0x3B82F6)
-                    } else {
-                        rgba(0xFFFFFF1A)
+                    .when(menu_open, |el| {
+                        el.border_1()
+                            .border_color(pal.active_btn_rim)
+                            .shadow(pal.control_shadow.clone())
                     })
-                    .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -481,13 +678,14 @@ impl Render for ScrollToolbarView {
                             ScrollDirection::Horizontal => Icon::ScrollHorizontal,
                         },
                         13.0,
-                        rgb(0x60A5FA).into(),
+                        pal.slider_fill_bg,
                     ))
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(0xF9FAFB))
+                            .text_color(ink_primary)
                             .child(match dir {
                                 ScrollDirection::Vertical => {
                                     t(locale, TextKey::CaptureScrollVertical)
@@ -503,13 +701,15 @@ impl Render for ScrollToolbarView {
                         } else {
                             Icon::ChevronDown
                         },
-                        11.0,
-                        rgb(0x9CA3AF).into(),
+                        10.0,
+                        ink_muted,
                     )),
             );
 
-        // Middle + Right: Auto-Scroll, Reset, Edit, OCR, Pin, Save, Cancel, Copy (PixPin layout)
+        // Middle + Right: Auto-Scroll pill, Reset, Edit, OCR, Pin, Save, Cancel, Circular Copy
+        // ZERO hard vertical dividers — clean spatial rhythm matching the main Liquid Glass dock!
         let actions = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap(px(3.0))
@@ -517,9 +717,10 @@ impl Render for ScrollToolbarView {
             .child(
                 div()
                     .id("scroll-tb-auto")
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded_full()
                     .bg(if auto_running {
                         rgb(0xDC2626)
                     } else {
@@ -532,6 +733,7 @@ impl Render for ScrollToolbarView {
                             rgb(0x1D4ED8)
                         })
                     })
+                    .shadow(pal.control_shadow.clone())
                     .flex()
                     .items_center()
                     .gap(px(5.0))
@@ -553,10 +755,11 @@ impl Render for ScrollToolbarView {
                         v.coordinator.update(cx, |c, _| c.set_scroll_auto(enabled));
                         cx.notify();
                     }))
-                    .child(icon(Icon::MouseScroll, 14.0, rgb(0xFFFFFF).into()))
+                    .child(icon(Icon::MouseScroll, 13.5, rgb(0xFFFFFF).into()))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(0xFFFFFF))
                             .child(if auto_running {
@@ -570,7 +773,7 @@ impl Render for ScrollToolbarView {
                 icon_btn(
                     "scroll-tb-reset",
                     Icon::Refresh,
-                    0xE5E7EB,
+                    ink_primary,
                     TextKey::CaptureScrollReset,
                 )
                 .on_click(cx.listener(|v, _, window, cx| {
@@ -582,18 +785,12 @@ impl Render for ScrollToolbarView {
                     cx.notify();
                 })),
             )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(1.0))
-                    .bg(rgba(0xFFFFFF22)),
-            )
+            .child(div().w(px(4.0)).flex_shrink_0())
             .child(
                 icon_btn(
                     "scroll-tb-edit",
                     Icon::Pencil,
-                    0xE5E7EB,
+                    ink_primary,
                     TextKey::CaptureScrollEdit,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -605,7 +802,7 @@ impl Render for ScrollToolbarView {
                 icon_btn(
                     "scroll-tb-ocr",
                     Icon::ScanText,
-                    0xE5E7EB,
+                    ink_primary,
                     TextKey::CaptureActionOcr,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -617,7 +814,7 @@ impl Render for ScrollToolbarView {
                 icon_btn(
                     "scroll-tb-pin",
                     Icon::Pin,
-                    0xE5E7EB,
+                    ink_primary,
                     TextKey::CaptureActionPin,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -629,7 +826,7 @@ impl Render for ScrollToolbarView {
                 icon_btn(
                     "scroll-tb-save",
                     Icon::Save,
-                    0xE5E7EB,
+                    ink_primary,
                     TextKey::CaptureActionSave,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -637,18 +834,12 @@ impl Render for ScrollToolbarView {
                         .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Save));
                 })),
             )
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .mx(px(1.0))
-                    .bg(rgba(0xFFFFFF22)),
-            )
+            .child(div().w(px(4.0)).flex_shrink_0())
             .child(
                 icon_btn(
                     "scroll-tb-cancel",
                     Icon::Close,
-                    0xF87171,
+                    cancel_tint,
                     TextKey::CaptureActionCancel,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -658,14 +849,17 @@ impl Render for ScrollToolbarView {
             .child(
                 div()
                     .id("scroll-tb-copy")
-                    .h(px(28.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x16A34A))
-                    .hover(|s| s.bg(rgb(0x15803D)))
+                    .flex_shrink_0()
+                    .ml(px(3.0))
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded_full()
+                    .bg(copy_circle_bg)
+                    .hover(move |s| s.bg(copy_circle_hover))
+                    .shadow(pal.control_shadow.clone())
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .justify_center()
                     .cursor_pointer()
                     .tooltip(move |_w, cx| {
                         let lbl = t(locale, TextKey::CaptureActionCopy);
@@ -675,31 +869,22 @@ impl Render for ScrollToolbarView {
                         v.coordinator
                             .update(cx, |c, _| c.finish_scroll_capture(ScrollFinishAction::Copy));
                     }))
-                    .child(icon(Icon::Copy, 13.5, rgb(0xFFFFFF).into())),
+                    .child(icon(Icon::Copy, 15.0, copy_icon_ink)),
             );
 
         let mut bar = div()
             .id("scroll-toolbar-pill")
             .absolute()
-            .left_0()
-            .right_0()
+            .left(px(pad))
+            .w(px(pill_w))
             .h(px(pill_h))
-            .rounded(px(10.0))
-            .bg(rgba(0x141923F4))
-            .border_1()
-            .border_color(rgba(0xFFFFFF2A))
-            .px(px(8.0))
-            .py(px(4.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(5.0))
+            .rounded_full()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         bar = if menu_open && expand_up {
-            bar.bottom_0()
+            bar.bottom(px(pad))
         } else {
-            bar.top_0()
+            bar.top(px(pad))
         };
 
         if !menu_open {
@@ -712,7 +897,36 @@ impl Render for ScrollToolbarView {
             }
         }
 
-        bar = bar.child(left_group).child(actions);
+        if let Some(glass_img) = pill_glass {
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .left(px(-pad))
+                    .top(px(-pad))
+                    .w(px(pill_w + pad * 2.0))
+                    .h(px(pill_h + pad * 2.0))
+                    .child(img(glass_img).size_full().object_fit(ObjectFit::Fill)),
+            );
+        } else {
+            bar = bar
+                .bg(theme.solid_card_bg)
+                .border_1()
+                .border_color(theme.border)
+                .shadow(theme.popover_shadow());
+        }
+
+        bar = bar.child(
+            div()
+                .relative()
+                .size_full()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(left_group)
+                .child(actions),
+        );
 
         let mut host = div()
             .id("scroll-toolbar-root")
@@ -733,30 +947,54 @@ impl Render for ScrollToolbarView {
 
         host = host.child(bar);
 
-        // Real floating dropdown list for Vertical / Horizontal selection!
+        // Real Liquid Glass floating dropdown list for Vertical / Horizontal selection!
         if menu_open {
+            let dd_w = 176.0f32;
+            let dd_h = 80.0f32;
+            let dd_glass = self.resolve_dropdown_glass(dd_w, dd_h, is_dark, window, cx);
             let mut dropdown = div()
                 .id("scroll-dir-dropdown")
                 .absolute()
-                .left(px(94.0))
-                .w(px(156.0))
-                .rounded(px(10.0))
-                .bg(rgba(0x161B26FA))
-                .border_1()
-                .border_color(rgba(0xFFFFFF2E))
-                .shadow(dark_tokens.popover_shadow())
-                .p(px(4.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .left(px(pad + 94.0))
+                .w(px(dd_w))
+                .h(px(dd_h))
+                .rounded(px(14.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
+            let dd_y_anchor = pad + pill_h + 8.0;
             dropdown = if expand_up {
-                dropdown.bottom(px(pill_h + 6.0))
+                dropdown.bottom(px(dd_y_anchor))
             } else {
-                dropdown.top(px(pill_h + 6.0))
+                dropdown.top(px(dd_y_anchor))
             };
+
+            if let Some(gimg) = dd_glass {
+                dropdown = dropdown.child(
+                    div()
+                        .absolute()
+                        .left(px(-pad))
+                        .top(px(-pad))
+                        .w(px(dd_w + pad * 2.0))
+                        .h(px(dd_h + pad * 2.0))
+                        .child(img(gimg).size_full().object_fit(ObjectFit::Fill)),
+                );
+            } else {
+                dropdown = dropdown
+                    .bg(theme.solid_card_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.popover_shadow());
+            }
+
+            let mut dd_list = div()
+                .relative()
+                .size_full()
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.0));
 
             for &(opt_dir, ic, label_key, row_id) in &[
                 (
@@ -773,24 +1011,19 @@ impl Render for ScrollToolbarView {
                 ),
             ] {
                 let selected = dir == opt_dir;
-                dropdown = dropdown.child(
+                let active_bg = pal.active_btn_bg;
+                dd_list = dd_list.child(
                     div()
                         .id(row_id)
-                        .h(px(32.0))
-                        .px(px(9.0))
-                        .rounded(px(7.0))
+                        .h(px(33.0))
+                        .px(px(10.0))
+                        .rounded(px(9.0))
                         .bg(if selected {
-                            rgba(0x2563EB33)
+                            active_bg
                         } else {
-                            gpui::transparent_black().into()
+                            gpui::transparent_black()
                         })
-                        .hover(|s| {
-                            s.bg(if selected {
-                                rgba(0x2563EB44)
-                            } else {
-                                rgba(0xFFFFFF1A)
-                            })
-                        })
+                        .hover(move |s| s.bg(if selected { active_bg } else { hover_bg }))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -808,32 +1041,71 @@ impl Render for ScrollToolbarView {
                                     ic,
                                     13.5,
                                     if selected {
-                                        rgb(0x60A5FA).into()
+                                        pal.slider_fill_bg
                                     } else {
-                                        rgb(0x9CA3AF).into()
+                                        ink_muted
                                     },
                                 ))
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_size(px(12.0))
                                         .font_weight(if selected {
-                                            gpui::FontWeight::MEDIUM
+                                            gpui::FontWeight::SEMIBOLD
                                         } else {
                                             gpui::FontWeight::NORMAL
                                         })
-                                        .text_color(rgb(0xF9FAFB))
+                                        .text_color(ink_primary)
                                         .child(t(locale, label_key)),
                                 ),
                         )
                         .when(selected, |el| {
-                            el.child(icon(Icon::Check, 13.0, rgb(0x60A5FA).into()))
+                            el.child(icon(Icon::Check, 13.0, pal.slider_fill_bg))
                         }),
                 );
             }
 
-            host = host.child(dropdown);
+            let animated_dd = dropdown.child(dd_list).with_spring(
+                SharedString::from("scroll-dir-dd-open"),
+                SpringAnimation::new(SPRING_POPOVER_ENTER).to(1.0).from(0.0),
+                move |el, p| el.opacity((p * 1.6).clamp(0.0, 1.0)),
+            );
+            host = host.child(animated_dd);
         }
 
         host
+    }
+}
+
+fn sample_avg_luma(buf: &PixelBuffer) -> f32 {
+    if buf.width == 0 || buf.height == 0 || buf.rgba.len() < 4 {
+        return 0.2;
+    }
+    let step_x = (buf.width / 12).max(1);
+    let step_y = (buf.height / 12).max(1);
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut y = 0;
+    while y < buf.height {
+        let mut x = 0;
+        while x < buf.width {
+            let idx = (y as usize * buf.width as usize + x as usize) * 4;
+            let r = buf.rgba[idx] as f32 / 255.0;
+            let g = buf.rgba[idx + 1] as f32 / 255.0;
+            let b = buf.rgba[idx + 2] as f32 / 255.0;
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            count += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if count == 0 { 0.2 } else { sum / count as f32 }
+}
+
+fn synthetic_fallback_backdrop(is_dark: bool) -> PixelBuffer {
+    if is_dark {
+        PixelBuffer::solid(64, 32, 22, 28, 42, 255)
+    } else {
+        PixelBuffer::solid(64, 32, 236, 241, 249, 255)
     }
 }

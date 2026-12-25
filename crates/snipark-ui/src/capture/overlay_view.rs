@@ -2,20 +2,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, App, Bounds, BoxShadow, Context, CursorStyle, DispatchPhase, Entity, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Pixels, Point as GpuiPoint, Render, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, SpringAnimation, SpringPlayback, Subscription, Task, Window, canvas,
-    div, img, point, prelude::*, px, rgb, rgba,
+    AnimationExt, App, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathBuilder, Pixels, Point as GpuiPoint, Render, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, SpringAnimation, Subscription, Task, Window, WindowControlArea, canvas, div, img,
+    point, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
-    AnnotationDocument, AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool,
-    AnnotationToolGroup, CaptureExportStyle, DEFAULT_PALETTE, DisplaySnapshot, OcrResult,
-    PixelBuffer, PixelRect, RgbaColor, SelectionState, SpotlightHole, ToolSizeMemory,
-    WindowSnapRect, apply_export_style, composite_virtual_pixel_rect, compute_blur_preview_blocks,
-    compute_mosaic_blocks, compute_mosaic_stroke_blocks, compute_spotlight_veil_rects,
-    extract_magnifier_callout_patch, extract_virtual_magnifier_patch, flatten_annotations,
-    hit_test_window_stack,
+    AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind,
+    AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DEFAULT_PALETTE, DisplaySnapshot,
+    OcrResult, PixelBuffer, PixelRect, ResizeHandle, RgbaColor, SelectionState, SpotlightHole,
+    ToolSizeMemory, WindowSnapRect, apply_export_style, composite_virtual_pixel_rect,
+    compute_blur_preview_blocks, compute_mosaic_blocks, compute_mosaic_stroke_blocks,
+    compute_spotlight_veil_rects, extract_magnifier_callout_patch, extract_virtual_magnifier_patch,
+    flatten_annotations, frontmost_window_at, hit_test_window_stack,
 };
 use snipark_domain::{
     CaptureSettings, EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode,
@@ -25,11 +25,13 @@ use snipark_i18n::{TextKey, t};
 use crate::capture::controller::CaptureCoordinator;
 use crate::shared::config_store::{DismissPanel, resolve_adaptive_panel_dark};
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image, replace_render_image};
+use crate::shared::glass_controls::{
+    GlassControlPalette, glass_drag_capsule_layer, glass_resting_pill, glass_slider_visual,
+};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
-    LENS_SHADOW_PAD, SPRING_GLASS_PRESS, SPRING_POPOVER_ENTER, SPRING_SLIDE_CAPSULE,
-    SPRING_SOLID_SNAP, compute_segment_drag_geometry, synthesize_dock_glass_surface,
-    synthesize_non_magnifying_glass_capsule,
+    SPRING_POPOVER_ENTER, compute_segment_drag_geometry, synthesize_dock_glass_surface,
+    synthesize_exterior_selection_shadow, synthesize_non_magnifying_glass_capsule,
 };
 use crate::shared::text_input::TextInput;
 use crate::shared::theme::ThemeTokens;
@@ -37,7 +39,10 @@ use crate::shared::translation::{
     InlineTranslationActions, InlineTranslationState, render_inline_translation_card,
 };
 
-const HANDLE_HIT_RADIUS_LOGICAL: f32 = 9.0;
+/// Transparent outer elevation shadow margin around the standalone Liquid Glass editor window.
+pub const EDITOR_GLASS_PAD: f32 = 14.0;
+
+const HANDLE_HIT_RADIUS_LOGICAL: f32 = 10.0;
 const HANDLE_VISUAL_SIZE: f32 = 8.0;
 const DOCK_GLASS_PAD: f32 = 16.0;
 const TOOL_TRACK_H: f32 = 34.0;
@@ -70,6 +75,9 @@ enum OverlayDrag {
     },
     MovingAnnotation {
         last_px: (f32, f32),
+    },
+    ResizingAnnotation {
+        handle: AnnotationHandle,
     },
     Erasing {
         checkpoint_needed: bool,
@@ -150,19 +158,54 @@ impl CachedDockGlass {
     }
 }
 
-fn tool_slot_rects() -> Vec<(f32, f32)> {
+fn tool_slot_rects_with_dims(single_w: f32, drop_w: f32, gap: f32) -> Vec<(f32, f32)> {
     let mut out = Vec::with_capacity(AnnotationToolGroup::ALL.len());
     let mut x = 0.0f32;
     for &group in AnnotationToolGroup::ALL {
         let w = if group.has_dropdown() {
-            TOOL_SLOT_DROP_W
+            drop_w
         } else {
-            TOOL_SLOT_SINGLE_W
+            single_w
         };
         out.push((x, w));
-        x += w + TOOL_SLOT_GAP;
+        x += w + gap;
     }
     out
+}
+
+fn synthetic_editor_backdrop(is_dark: bool) -> PixelBuffer {
+    let w = 64u32;
+    let h = 64u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let fy = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let (r, g, b) = if is_dark {
+                (
+                    (22.0 + fx * 18.0 + fy * 10.0) as u8,
+                    (28.0 + fx * 20.0 + fy * 14.0) as u8,
+                    (44.0 + fx * 28.0 + fy * 18.0) as u8,
+                )
+            } else {
+                (
+                    (228.0 + fx * 18.0 - fy * 8.0) as u8,
+                    (234.0 + fx * 16.0 - fy * 6.0) as u8,
+                    (246.0 + fx * 8.0 - fy * 4.0) as u8,
+                )
+            };
+            let idx = ((y * w + x) * 4) as usize;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    PixelBuffer {
+        width: w,
+        height: h,
+        rgba,
+    }
 }
 
 fn scroll_steps(ev: &ScrollEvent) -> i32 {
@@ -590,6 +633,98 @@ impl CaptureSessionState {
         if next != self.hover_snap_level {
             self.hover_snap_level = next;
             self.selection.hover_snap = self.hover_snap_stack.get(next).copied();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_refresh_hud(&mut self, continuous_hold: bool) {
+        let (label_key, swatch, ttl_ms) = if continuous_hold {
+            (
+                TextKey::CaptureSideRefreshActive,
+                Some(RgbaColor::rgb(0x38, 0xBD, 0xF8)),
+                480u64,
+            )
+        } else {
+            (TextKey::CaptureSideRefreshed, None, 1050u64)
+        };
+        self.wheel_hud = Some(WheelHudToast {
+            label: t(self.locale, label_key).to_string(),
+            value: String::new(),
+            swatch,
+            expires_at: Instant::now() + Duration::from_millis(ttl_ms),
+        });
+    }
+
+    /// Merges newly probed deep UIA/AX child element rects for `parent_id` into `snap_windows`
+    /// (deduplicated) and immediately refreshes `hover_snap_stack` + `hover_snap` under `cursor_phys`.
+    pub fn merge_probed_ui_elements(
+        &mut self,
+        parent_id: u64,
+        parent_z: i32,
+        display_logical: Rect,
+        display_phys: PixelRect,
+        probed: Vec<PixelRect>,
+    ) -> bool {
+        if self.editor_only || self.annot_mode || self.selection.rect.is_some() || probed.is_empty()
+        {
+            return false;
+        }
+        let scale =
+            (display_phys.width.max(1) as f32 / display_logical.size.width.max(1.0)).max(1.0);
+        let wins = Arc::make_mut(&mut self.snap_windows);
+        let mut next_id = wins
+            .iter()
+            .map(|w| w.window_id)
+            .max()
+            .unwrap_or(0x9000_0000_0000_0000)
+            .max(0x9000_0000_0000_0000)
+            .wrapping_add(1);
+        let mut added = false;
+        // `probed` is ordered `[deepest, ..., outer]`, so assign deeper depths to earlier items
+        let total = probed.len() as u16;
+        for (i, rect) in probed.into_iter().enumerate() {
+            let dup = wins.iter().any(|w| {
+                w.parent_window_id == Some(parent_id)
+                    && w.physical_bounds.is_some_and(|pb| {
+                        (pb.x - rect.x).abs() <= 2
+                            && (pb.y - rect.y).abs() <= 2
+                            && (pb.right() - rect.right()).abs() <= 2
+                            && (pb.bottom() - rect.bottom()).abs() <= 2
+                    })
+            });
+            if dup {
+                continue;
+            }
+            let depth = 8u16.saturating_add(total.saturating_sub(i as u16));
+            wins.push(WindowSnapRect {
+                window_id: next_id,
+                parent_window_id: Some(parent_id),
+                depth,
+                logical_bounds: Rect::new(
+                    rect.x as f32 / scale,
+                    rect.y as f32 / scale,
+                    rect.width as f32 / scale,
+                    rect.height as f32 / scale,
+                ),
+                physical_bounds: Some(rect),
+                z_order: parent_z,
+                title: None,
+            });
+            next_id = next_id.wrapping_add(1);
+            added = true;
+        }
+        let next_stack = hit_test_window_stack(
+            self.cursor_phys,
+            display_logical,
+            display_phys,
+            self.selection.virtual_bounds,
+            &self.snap_windows,
+        );
+        if added || next_stack != self.hover_snap_stack {
+            self.hover_snap_stack = next_stack;
+            self.hover_snap_level = 0;
+            self.selection.hover_snap = self.hover_snap_stack.first().copied();
             return true;
         }
         false
@@ -1311,21 +1446,30 @@ pub struct CaptureOverlayView {
     display_physical_bounds: PixelRect,
     display_scale_factor: f32,
     display_image: Arc<PixelBuffer>,
+    /// Live desktop backdrop cropped behind the standalone editor window (`editor_only == true`)
+    /// so scrolling/history editing renders as Settings-grade frosted Liquid Glass (zero black box!).
+    editor_backdrop: Option<Arc<PixelBuffer>>,
     /// Displayed image bounds inside this window (`(0, 0, win_w, win_h)` for fullscreen capture;
     /// centered uniform-aspect canvas in `editor_only` mode so tall stitched images never distort).
     image_rect: Rect,
     editor_only: bool,
 
     bg_image: Option<Arc<RenderImage>>,
+    editor_shell_glass: CachedDockGlass,
     main_dock_glass: CachedDockGlass,
     prop_dock_glass: CachedDockGlass,
     side_dock_glass: CachedDockGlass,
     dropdown_glass: CachedDockGlass,
     drag_capsule_img: Option<Arc<RenderImage>>,
     drag_capsule_key: Option<(i32, i32, bool, GlassSettings)>,
+    sel_shadow_img: Option<(Arc<RenderImage>, f32, f32, f32)>,
+    sel_shadow_key: Option<(i32, i32, i32, i32)>,
     ui_drag: CaptureUiDrag,
+    hover_cursor: CursorStyle,
     wheel_hud_task: Option<Task<()>>,
     refresh_hold_task: Option<Task<()>>,
+    uia_probe_task: Option<Task<()>>,
+    uia_last_probe_pt: Option<(i32, i32)>,
     focus_handle: FocusHandle,
     text_input: Entity<TextInput>,
     _subs: Vec<Subscription>,
@@ -1338,6 +1482,7 @@ impl CaptureOverlayView {
         session: Entity<CaptureSessionState>,
         display_index: usize,
         image_rect: Rect,
+        editor_backdrop: Option<Arc<PixelBuffer>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (meta, locale, theme_mode, editor_only) = {
@@ -1390,18 +1535,25 @@ impl CaptureOverlayView {
             display_physical_bounds: meta.physical_bounds,
             display_scale_factor: meta.scale_factor,
             display_image: meta.image,
+            editor_backdrop,
             image_rect,
             editor_only,
             bg_image,
+            editor_shell_glass: CachedDockGlass::default(),
             main_dock_glass: CachedDockGlass::default(),
             prop_dock_glass: CachedDockGlass::default(),
             side_dock_glass: CachedDockGlass::default(),
             dropdown_glass: CachedDockGlass::default(),
             drag_capsule_img: None,
             drag_capsule_key: None,
+            sel_shadow_img: None,
+            sel_shadow_key: None,
             ui_drag: CaptureUiDrag::None,
+            hover_cursor: CursorStyle::Crosshair,
             wheel_hud_task: None,
             refresh_hold_task: None,
+            uia_probe_task: None,
+            uia_last_probe_pt: None,
             focus_handle: cx.focus_handle(),
             text_input,
             _subs: vec![sub, text_sub],
@@ -1413,7 +1565,8 @@ impl CaptureOverlayView {
     }
 
     /// Hot-swaps the frozen display pixels and invalidates cached Liquid Glass island surfaces
-    /// after `CaptureCoordinator::refresh_overlay_displays` recaptures live pixels behind the overlay.
+    /// after `CaptureCoordinator::request_refresh_overlay_displays` recaptures live pixels behind
+    /// the overlay.
     pub fn reload_display_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_buf = {
             let s = self.session.read(cx);
@@ -1435,13 +1588,21 @@ impl CaptureOverlayView {
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wheel_hud_task = None;
         self.refresh_hold_task = None;
+        self.uia_probe_task = None;
         drop_render_image(&mut self.bg_image, Some(window), cx);
+        self.editor_shell_glass.release(Some(window), cx);
         self.main_dock_glass.release(Some(window), cx);
         self.prop_dock_glass.release(Some(window), cx);
         self.side_dock_glass.release(Some(window), cx);
         self.dropdown_glass.release(Some(window), cx);
         drop_render_image(&mut self.drag_capsule_img, Some(window), cx);
         self.drag_capsule_key = None;
+        if let Some((old_sh, _, _, _)) = self.sel_shadow_img.take() {
+            let mut opt = Some(old_sh);
+            drop_render_image(&mut opt, Some(window), cx);
+        }
+        self.sel_shadow_key = None;
+        self.editor_backdrop = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1516,6 +1677,106 @@ impl CaptureOverlayView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_editor_shell_glass(
+        &mut self,
+        card_w: f32,
+        card_h: f32,
+        theme_mode: ThemeMode,
+        os_dark: bool,
+        glass: GlassSettings,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Option<Arc<RenderImage>>, bool) {
+        let sampled_luma = self.editor_backdrop.as_deref().map(|b| {
+            sample_image_region_luma(b, Rect::new(0.0, 0.0, b.width as f32, b.height as f32))
+        });
+        let is_dark = resolve_adaptive_panel_dark(theme_mode, sampled_luma, os_dark, None);
+        if glass.engine == GlassEngine::Solid {
+            if self.editor_shell_glass.image.is_some() {
+                self.editor_shell_glass.release(Some(window), cx);
+            }
+            return (None, is_dark);
+        }
+        let key = DockGlassKey {
+            x: 0,
+            y: 0,
+            w: card_w.round() as i32,
+            h: card_h.round() as i32,
+            r: 18,
+            is_dark,
+            glass: glass.clamped(),
+            refresh_gen: 0,
+        };
+        if self.editor_shell_glass.key.as_ref() == Some(&key)
+            && self.editor_shell_glass.image.is_some()
+        {
+            return (self.editor_shell_glass.image.clone(), is_dark);
+        }
+        let fallback;
+        let src_buf: &PixelBuffer = if let Some(b) = self.editor_backdrop.as_deref() {
+            b
+        } else {
+            fallback = synthetic_editor_backdrop(is_dark);
+            &fallback
+        };
+        let region_px = Rect::new(0.0, 0.0, src_buf.width as f32, src_buf.height as f32);
+        let synthesized = synthesize_dock_glass_surface(
+            &src_buf.rgba,
+            src_buf.width,
+            src_buf.height,
+            region_px,
+            card_w,
+            card_h,
+            18.0,
+            EDITOR_GLASS_PAD,
+            is_dark,
+            &glass,
+        );
+        if let Some((img_arc, luma)) = synthesized {
+            self.editor_shell_glass.luma = luma;
+            replace_render_image(
+                &mut self.editor_shell_glass.image,
+                Some(img_arc.clone()),
+                Some(window),
+                cx,
+            );
+            self.editor_shell_glass.key = Some(key);
+            (Some(img_arc), is_dark)
+        } else {
+            self.editor_shell_glass.release(Some(window), cx);
+            (None, is_dark)
+        }
+    }
+
+    fn resolve_selection_exterior_shadow(
+        &mut self,
+        sel_w: f32,
+        sel_h: f32,
+        corner_radius: f32,
+        blur_px: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(Arc<RenderImage>, f32, f32, f32)> {
+        let key = (
+            sel_w.round() as i32,
+            sel_h.round() as i32,
+            corner_radius.round() as i32,
+            blur_px.round() as i32,
+        );
+        if self.sel_shadow_key == Some(key) && self.sel_shadow_img.is_some() {
+            return self.sel_shadow_img.clone();
+        }
+        let next = synthesize_exterior_selection_shadow(sel_w, sel_h, corner_radius, blur_px);
+        if let Some((old_img, _, _, _)) = self.sel_shadow_img.take() {
+            let mut opt = Some(old_img);
+            drop_render_image(&mut opt, Some(window), cx);
+        }
+        self.sel_shadow_img = next.clone();
+        self.sel_shadow_key = next.is_some().then_some(key);
+        next
+    }
+
     fn resolve_drag_capsule_image(
         &mut self,
         lens_w: f32,
@@ -1541,6 +1802,56 @@ impl CaptureOverlayView {
         replace_render_image(&mut self.drag_capsule_img, next.clone(), Some(window), cx);
         self.drag_capsule_key = next.is_some().then_some(key);
         next
+    }
+
+    /// Triggers a debounced off-UI-thread deep UIA/AX probe beneath `virt` inside the frontmost
+    /// external OS window so hovering over buttons/tabs/sidebars/cards inside Chrome/Edge/Electron/
+    /// VS Code/WinUI3/Explorer snaps accurately down to depth 24 without stalling the UI thread.
+    fn schedule_uia_probe_at(&mut self, virt: (i32, i32), cx: &mut Context<Self>) {
+        if self.editor_only {
+            return;
+        }
+        if let Some((lx, ly)) = self.uia_last_probe_pt
+            && (virt.0 - lx).abs() < 10
+            && (virt.1 - ly).abs() < 10
+        {
+            return;
+        }
+        let disp_logical = self.display_logical_bounds;
+        let disp_phys = self.display_physical_bounds;
+        let top_win = {
+            let s = self.session.read(cx);
+            if s.annot_mode || s.selection.rect.is_some() {
+                return;
+            }
+            frontmost_window_at(virt, disp_logical, disp_phys, &s.snap_windows)
+        };
+        let Some((parent_id, parent_z, _)) = top_win else {
+            return;
+        };
+        self.uia_last_probe_pt = Some(virt);
+        let port = self.coordinator.read(cx).capture_port.clone();
+        let session_weak = self.session.downgrade();
+
+        // Replacing `uia_probe_task` cancels any obsolete older debounce/probe automatically.
+        self.uia_probe_task = Some(cx.spawn(async move |_this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(28))
+                .await;
+            let probed = cx
+                .background_executor()
+                .spawn(async move { port.probe_ui_elements_at(virt, parent_id) })
+                .await;
+            if probed.is_empty() {
+                return;
+            }
+            let _ = session_weak.update(cx, |s, cx| {
+                if s.merge_probed_ui_elements(parent_id, parent_z, disp_logical, disp_phys, probed)
+                {
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn show_wheel_hud(
@@ -1580,21 +1891,17 @@ impl CaptureOverlayView {
         if self.editor_only {
             return;
         }
-        let locale = self.session.read(cx).locale;
-        let coord = self.coordinator.clone();
-        let refreshed = coord.update(cx, |c, cx| c.refresh_overlay_displays(cx));
         self.session.update(cx, |s, cx| {
             s.refresh_holding = true;
             cx.notify();
         });
-        if refreshed {
-            self.show_wheel_hud(
-                t(locale, TextKey::CaptureSideRefreshed).to_string(),
-                String::new(),
-                None,
-                cx,
-            );
-        }
+        // IMPORTANT: Defer the initial coordinator refresh so `CaptureOverlayView`'s mutable
+        // listener borrow is released first, preventing any GPUI double-lease reentrancy panic.
+        let coord_first = self.coordinator.clone();
+        cx.defer(move |cx| {
+            coord_first.update(cx, |c, cx| c.request_refresh_overlay_displays(false, cx));
+        });
+
         let session_weak = self.session.downgrade();
         let coord_weak = self.coordinator.downgrade();
         self.refresh_hold_task = Some(cx.spawn(async move |_this, cx| {
@@ -1609,19 +1916,10 @@ impl CaptureOverlayView {
                     break;
                 }
                 let _ = coord_weak.update(cx, |c, cx| {
-                    c.refresh_overlay_displays(cx);
-                });
-                let _ = session_weak.update(cx, |s, cx| {
-                    s.wheel_hud = Some(WheelHudToast {
-                        label: t(s.locale, TextKey::CaptureSideRefreshActive).to_string(),
-                        value: String::new(),
-                        swatch: Some(RgbaColor::rgb(0x38, 0xBD, 0xF8)),
-                        expires_at: Instant::now() + Duration::from_millis(450),
-                    });
-                    cx.notify();
+                    c.request_refresh_overlay_displays(true, cx);
                 });
                 cx.background_executor()
-                    .timer(Duration::from_millis(145))
+                    .timer(Duration::from_millis(150))
                     .await;
             }
         }));
@@ -2326,10 +2624,34 @@ impl CaptureOverlayView {
         let open_text_initial: Option<String> = self.session.update(cx, |s, cx| {
             s.cursor_phys = virt;
             s.active_display_idx = display_idx;
+            let rad_px = (HANDLE_HIT_RADIUS_LOGICAL * sx.max(1.0)).round() as i32;
 
             if s.annot_mode {
                 let px_x = virt.0 as f32;
                 let px_y = virt.1 as f32;
+
+                // 1. Selected annotation corner/endpoint resize handle always takes priority!
+                if let Some(ann_handle) =
+                    s.annotations
+                        .hit_test_selected_handle(px_x, px_y, 10.0 * sx.max(1.0))
+                {
+                    s.annotations.checkpoint();
+                    s.drag = OverlayDrag::ResizingAnnotation { handle: ann_handle };
+                    cx.notify();
+                    return None;
+                }
+
+                // 2. Capture-box 8 corners & 4 borders remain resizable EVEN during edit mode!
+                if !s.editor_only
+                    && s.selection
+                        .begin_resize_handle_only(virt, rad_px)
+                        .is_resize_edge_or_corner()
+                {
+                    s.drag = OverlayDrag::Selection;
+                    cx.notify();
+                    return None;
+                }
+
                 match s.active_tool {
                     AnnotationTool::Select => {
                         if s.annotations.select_at(px_x, px_y, 8.0 * sx).is_some() {
@@ -2337,6 +2659,12 @@ impl CaptureOverlayView {
                             s.drag = OverlayDrag::MovingAnnotation {
                                 last_px: (px_x, px_y),
                             };
+                        } else if !s.editor_only
+                            && s.selection.hit_test_handle(virt, rad_px) == ResizeHandle::Move
+                        {
+                            // In Select tool, dragging empty area inside selection moves the capture box!
+                            s.selection.begin_new_or_adjust(virt, rad_px);
+                            s.drag = OverlayDrag::Selection;
                         }
                         cx.notify();
                         None
@@ -2413,7 +2741,18 @@ impl CaptureOverlayView {
                     }
                 }
             } else {
-                let rad_px = (HANDLE_HIT_RADIUS_LOGICAL * sx.max(1.0)).round() as i32;
+                // Even outside annot_mode, clicking an already-drawn selected annotation's handle resizes it!
+                let px_x = virt.0 as f32;
+                let px_y = virt.1 as f32;
+                if let Some(ann_handle) =
+                    s.annotations
+                        .hit_test_selected_handle(px_x, px_y, 10.0 * sx.max(1.0))
+                {
+                    s.annotations.checkpoint();
+                    s.drag = OverlayDrag::ResizingAnnotation { handle: ann_handle };
+                    cx.notify();
+                    return None;
+                }
                 s.selection.begin_new_or_adjust(virt, rad_px);
                 s.drag = OverlayDrag::Selection;
                 cx.notify();
@@ -2448,8 +2787,9 @@ impl CaptureOverlayView {
         let disp_idx = self.display_index;
         let disp_logical = self.display_logical_bounds;
         let disp_phys = self.display_physical_bounds;
+        let rad_px = (HANDLE_HIT_RADIUS_LOGICAL * sx.max(1.0)).round() as i32;
 
-        self.session.update(cx, |s, cx| {
+        let (next_cursor, should_probe_uia) = self.session.update(cx, |s, cx| {
             s.cursor_phys = virt;
             s.active_display_idx = if dragging {
                 s.display_index_at(virt)
@@ -2458,6 +2798,8 @@ impl CaptureOverlayView {
             };
 
             let mut draft_update = None;
+            let mut probe_uia = false;
+            let mut cursor_style = CursorStyle::Crosshair;
 
             match &mut s.drag {
                 OverlayDrag::None => {
@@ -2474,6 +2816,7 @@ impl CaptureOverlayView {
                         changed = true;
                     }
                     if !s.editor_only && !s.annot_mode && s.selection.rect.is_none() {
+                        probe_uia = true;
                         let next_stack = hit_test_window_stack(
                             virt,
                             disp_logical,
@@ -2487,6 +2830,41 @@ impl CaptureOverlayView {
                             s.selection.hover_snap = s.hover_snap_stack.first().copied();
                             changed = true;
                         }
+                    }
+                    // Compute live OS resize/move cursor feedback
+                    if let Some(ah) = s.annotations.hit_test_selected_handle(
+                        virt.0 as f32,
+                        virt.1 as f32,
+                        10.0 * sx.max(1.0),
+                    ) {
+                        cursor_style = match ah {
+                            AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                                CursorStyle::ResizeUpLeftDownRight
+                            }
+                            AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                                CursorStyle::ResizeUpRightDownLeft
+                            }
+                            AnnotationHandle::Start | AnnotationHandle::End => {
+                                CursorStyle::PointingHand
+                            }
+                        };
+                    } else if !s.editor_only && s.selection.rect.is_some() {
+                        cursor_style = match s.selection.hit_test_handle(virt, rad_px) {
+                            ResizeHandle::North | ResizeHandle::South => CursorStyle::ResizeUpDown,
+                            ResizeHandle::East | ResizeHandle::West => CursorStyle::ResizeLeftRight,
+                            ResizeHandle::NorthWest | ResizeHandle::SouthEast => {
+                                CursorStyle::ResizeUpLeftDownRight
+                            }
+                            ResizeHandle::NorthEast | ResizeHandle::SouthWest => {
+                                CursorStyle::ResizeUpRightDownLeft
+                            }
+                            ResizeHandle::Move
+                                if !s.annot_mode || s.active_tool == AnnotationTool::Select =>
+                            {
+                                CursorStyle::OpenHand
+                            }
+                            _ => CursorStyle::Crosshair,
+                        };
                     }
                     if s.annot_mode
                         && s.active_tool == AnnotationTool::Polyline
@@ -2512,17 +2890,44 @@ impl CaptureOverlayView {
                     }
                 }
                 OverlayDrag::Selection => {
+                    cursor_style = match s.selection.active_handle {
+                        ResizeHandle::North | ResizeHandle::South => CursorStyle::ResizeUpDown,
+                        ResizeHandle::East | ResizeHandle::West => CursorStyle::ResizeLeftRight,
+                        ResizeHandle::NorthWest | ResizeHandle::SouthEast => {
+                            CursorStyle::ResizeUpLeftDownRight
+                        }
+                        ResizeHandle::NorthEast | ResizeHandle::SouthWest => {
+                            CursorStyle::ResizeUpRightDownLeft
+                        }
+                        ResizeHandle::Move => CursorStyle::ClosedHand,
+                        ResizeHandle::None => CursorStyle::Crosshair,
+                    };
                     s.selection.update_drag(virt);
                     s.update_magnifier_at(virt);
                     cx.notify();
                 }
                 OverlayDrag::MovingAnnotation { last_px } => {
+                    cursor_style = CursorStyle::ClosedHand;
                     let cur_x = virt.0 as f32;
                     let cur_y = virt.1 as f32;
                     let dx = cur_x - last_px.0;
                     let dy = cur_y - last_px.1;
                     *last_px = (cur_x, cur_y);
                     s.annotations.move_selected(dx, dy);
+                    cx.notify();
+                }
+                OverlayDrag::ResizingAnnotation { handle } => {
+                    cursor_style = match handle {
+                        AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                            CursorStyle::ResizeUpLeftDownRight
+                        }
+                        AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                            CursorStyle::ResizeUpRightDownLeft
+                        }
+                        AnnotationHandle::Start | AnnotationHandle::End => CursorStyle::ClosedHand,
+                    };
+                    s.annotations
+                        .resize_selected_handle(*handle, virt.0 as f32, virt.1 as f32);
                     cx.notify();
                 }
                 OverlayDrag::Erasing { checkpoint_needed } => {
@@ -2545,7 +2950,16 @@ impl CaptureOverlayView {
                 s.update_draft_item(start, cur, &pts, sx);
                 cx.notify();
             }
+            (cursor_style, probe_uia)
         });
+
+        if self.hover_cursor != next_cursor {
+            self.hover_cursor = next_cursor;
+            cx.notify();
+        }
+        if should_probe_uia {
+            self.schedule_uia_probe_at(virt, cx);
+        }
     }
 
     fn handle_mouse_up(
@@ -2569,6 +2983,7 @@ impl CaptureOverlayView {
                     cx.notify();
                 }
                 OverlayDrag::MovingAnnotation { .. }
+                | OverlayDrag::ResizingAnnotation { .. }
                 | OverlayDrag::Erasing { .. }
                 | OverlayDrag::None => {}
             }
@@ -2952,12 +3367,16 @@ impl Drop for CaptureOverlayView {
     fn drop(&mut self) {
         self.wheel_hud_task = None;
         self.refresh_hold_task = None;
+        self.uia_probe_task = None;
         self.bg_image = None;
+        self.editor_shell_glass.image = None;
         self.main_dock_glass.image = None;
         self.prop_dock_glass.image = None;
         self.side_dock_glass.image = None;
         self.dropdown_glass.image = None;
         self.drag_capsule_img = None;
+        self.sel_shadow_img = None;
+        self.editor_backdrop = None;
     }
 }
 
@@ -3093,6 +3512,7 @@ impl Render for CaptureOverlayView {
         let ann_items = s.annotations.items.clone();
         let draft_clone = s.draft_item.clone();
         let selected_ann_id = s.annotations.selected_id;
+        let selected_ann_handles = s.annotations.selected_handles();
         let hovered_ann_id = s.hovered_ann_id;
         let wheel_hud = s
             .wheel_hud
@@ -3119,15 +3539,20 @@ impl Render for CaptureOverlayView {
         let phys_to_ui_x = |vx: f32| img_rect.left() + (vx - disp_phys.x as f32) * inv_sx;
         let phys_to_ui_y = |vy: f32| img_rect.top() + (vy - disp_phys.y as f32) * inv_sy;
 
+        let mut editor_shell_dark = theme.is_dark;
         let mut root = div()
             .id("capture-overlay-root")
             .relative()
             .size_full()
-            .bg(rgb(0x0B0F17))
+            .bg(if self.editor_only {
+                gpui::transparent_black()
+            } else {
+                rgb(0x0B0F17).into()
+            })
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_dismiss_action))
-            .cursor(CursorStyle::Crosshair)
+            .cursor(self.hover_cursor)
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
@@ -3135,10 +3560,60 @@ impl Render for CaptureOverlayView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_key_down(cx.listener(Self::handle_key_down));
 
+        // 0. Standalone scrolling-screenshot / image editor: rounded 18px Settings-grade frosted
+        //    Liquid Glass studio window floating over the real desktop backdrop (ZERO black box!).
+        if self.editor_only {
+            let card_w = (win_w - EDITOR_GLASS_PAD * 2.0).max(200.0);
+            let card_h = (win_h - EDITOR_GLASS_PAD * 2.0).max(200.0);
+            let (shell_glass, is_ed_dark) = self
+                .resolve_editor_shell_glass(card_w, card_h, theme_mode, os_dark, glass, window, cx);
+            editor_shell_dark = is_ed_dark;
+            let mut shell = div()
+                .absolute()
+                .left(px(EDITOR_GLASS_PAD))
+                .top(px(EDITOR_GLASS_PAD))
+                .w(px(card_w))
+                .h(px(card_h))
+                .rounded(px(18.0));
+            if let Some(glass_img) = shell_glass {
+                shell = shell.child(
+                    div()
+                        .absolute()
+                        .left(px(-EDITOR_GLASS_PAD))
+                        .top(px(-EDITOR_GLASS_PAD))
+                        .w(px(card_w + EDITOR_GLASS_PAD * 2.0))
+                        .h(px(card_h + EDITOR_GLASS_PAD * 2.0))
+                        .child(img(glass_img).size_full().object_fit(ObjectFit::Fill)),
+                );
+            } else {
+                let st = if is_ed_dark {
+                    ThemeTokens::dark()
+                } else {
+                    ThemeTokens::light()
+                };
+                shell = shell
+                    .bg(st.solid_card_bg)
+                    .border_1()
+                    .border_color(st.border)
+                    .shadow(st.popover_shadow());
+            }
+            root = root.child(shell);
+        }
+
         // 1. Frozen screenshot: 1:1 `.inset_0().size_full()` in capture mode (ZERO pixel shift!),
-        //    or centered aspect-ratio-preserved stitched image in editor_only mode.
+        //    or elevated hairline-framed stitched image inside the Liquid Glass studio in editor_only mode.
         if let Some(bg) = self.bg_image.clone() {
             if self.editor_only {
+                let frame_border = if editor_shell_dark {
+                    rgba(0xFFFFFF2E)
+                } else {
+                    rgba(0x0F172A1E)
+                };
+                let frame_shadow = if editor_shell_dark {
+                    ThemeTokens::dark().popover_shadow()
+                } else {
+                    ThemeTokens::light().popover_shadow()
+                };
                 root = root.child(
                     div()
                         .absolute()
@@ -3146,6 +3621,11 @@ impl Render for CaptureOverlayView {
                         .top(px(img_rect.top()))
                         .w(px(img_rect.size.width))
                         .h(px(img_rect.size.height))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(frame_border)
+                        .shadow(frame_shadow)
                         .child(img(bg).size_full().object_fit(ObjectFit::Fill)),
                 );
             } else {
@@ -3405,9 +3885,12 @@ impl Render for CaptureOverlayView {
             }
         }
 
-        // 4. Selection border (live rounded corner + shadow preview), 8 resize handles,
-        //    and Dimensions HUD (`W × H px` + active style pills) — strictly ABOVE annotations!
-        if let Some((full_phys, vis_phys, l, t_y, ri, b)) = visible_sel_ui {
+        // 4. Selection border (live rounded corner + STRICTLY EXTERIOR hollow shadow),
+        //    8 always-visible resize handles (active EVEN while annotating!), Dimensions HUD,
+        //    OR sleek draggable Liquid Glass studio header in `editor_only` mode.
+        if !self.editor_only
+            && let Some((full_phys, vis_phys, l, t_y, ri, b)) = visible_sel_ui
+        {
             let border_color = if sel_phys_opt.is_some() {
                 rgb(0x3B82F6)
             } else {
@@ -3420,6 +3903,34 @@ impl Render for CaptureOverlayView {
             } else {
                 0.0
             };
+
+            // Strictly hollow exterior drop shadow (`sd_fg <= 0 -> alpha == 0`):
+            // NEVER leaks inside the transparent selection box!
+            if sel_phys_opt.is_some() && shadow_enabled {
+                let sel_w_ui = (ri - l).max(1.0);
+                let sel_h_ui = (b - t_y).max(1.0);
+                if let Some((sh_img, pad_x, pad_top, pad_bottom)) = self
+                    .resolve_selection_exterior_shadow(
+                        sel_w_ui,
+                        sel_h_ui,
+                        live_r,
+                        shadow_blur as f32,
+                        window,
+                        cx,
+                    )
+                {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(l - pad_x))
+                            .top(px(t_y - pad_top))
+                            .w(px(sel_w_ui + pad_x * 2.0))
+                            .h(px(sel_h_ui + pad_top + pad_bottom))
+                            .child(img(sh_img).size_full().object_fit(ObjectFit::Fill)),
+                    );
+                }
+            }
+
             let mut border_div = div()
                 .absolute()
                 .left(px(l))
@@ -3427,13 +3938,6 @@ impl Render for CaptureOverlayView {
                 .w(px((ri - l).max(1.0)))
                 .h(px((b - t_y).max(1.0)))
                 .when(live_r > 0.5, |el| el.rounded(px(live_r)))
-                .when(sel_phys_opt.is_some() && shadow_enabled, |el| {
-                    let y_off = (shadow_blur as f32 * 0.30).round();
-                    el.shadow(vec![
-                        BoxShadow::new(px(0.0), px(y_off), rgba(0x05091488).into())
-                            .blur_radius(px(shadow_blur as f32)),
-                    ])
-                })
                 .border_color(border_color);
             if vis_phys.x == full_phys.x {
                 border_div = border_div.border_l_2();
@@ -3449,7 +3953,8 @@ impl Render for CaptureOverlayView {
             }
             root = root.child(border_div);
 
-            if sel_phys_opt.is_some() && !annot_mode && !self.editor_only {
+            // Always show all 8 selection resize handles (including during edit/annotation mode!)
+            if sel_phys_opt.is_some() {
                 let fl = full_phys.x;
                 let ft = full_phys.y;
                 let fr = full_phys.right();
@@ -3483,7 +3988,8 @@ impl Render for CaptureOverlayView {
                                 .rounded(px(2.5))
                                 .bg(rgb(0xFFFFFF))
                                 .border_1()
-                                .border_color(rgb(0x1D4ED8)),
+                                .border_color(rgb(0x1D4ED8))
+                                .shadow(ThemeTokens::dark().control_lift_shadow()),
                         );
                     }
                 }
@@ -3548,6 +4054,120 @@ impl Render for CaptureOverlayView {
                 }
                 root = root.child(hud_row);
             }
+        }
+
+        // 4a. Selected annotation corner / endpoint resize handles (strictly above canvas, below docks)
+        for (handle, hx_p, hy_p) in &selected_ann_handles {
+            let hx = phys_to_ui_x(*hx_p);
+            let hy = phys_to_ui_y(*hy_p);
+            if hx >= -12.0 && hx <= win_w + 12.0 && hy >= -12.0 && hy <= win_h + 12.0 {
+                let h_cur = match handle {
+                    AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                        CursorStyle::ResizeUpLeftDownRight
+                    }
+                    AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                        CursorStyle::ResizeUpRightDownLeft
+                    }
+                    AnnotationHandle::Start | AnnotationHandle::End => CursorStyle::PointingHand,
+                };
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(hx - 5.0))
+                        .top(px(hy - 5.0))
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .rounded_full()
+                        .bg(rgb(0x06B6D4))
+                        .border_2()
+                        .border_color(rgb(0xFFFFFF))
+                        .shadow(ThemeTokens::dark().control_lift_shadow())
+                        .cursor(h_cur),
+                );
+            }
+        }
+
+        // 4a-bis. Standalone Liquid Glass studio draggable 38px header bar (`editor_only`)
+        if self.editor_only {
+            let card_w = (win_w - EDITOR_GLASS_PAD * 2.0).max(200.0);
+            let ed_pal =
+                GlassControlPalette::resolve(editor_shell_dark, glass.engine != GlassEngine::Solid);
+            let ed_hover = ed_pal.hover_bg;
+            let ed_close_tint: Hsla = if editor_shell_dark {
+                rgb(0xFCA5A5).into()
+            } else {
+                rgb(0xDC2626).into()
+            };
+            let dims_text = format!(
+                "{} × {} px",
+                self.display_image.width, self.display_image.height
+            );
+            let header = div()
+                .id("cap-editor-header")
+                .absolute()
+                .left(px(EDITOR_GLASS_PAD))
+                .top(px(EDITOR_GLASS_PAD))
+                .w(px(card_w))
+                .h(px(38.0))
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .occlude()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    #[cfg(target_os = "macos")]
+                    window.start_window_move();
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = window;
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(ed_pal.track_bg)
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(ed_pal.ink_primary)
+                                .child(dims_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ed_pal.ink_muted)
+                                .child(t(locale, tool_label_key(active_tool))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cap-editor-close")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_full()
+                        .hover(move |st| st.bg(ed_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            let coord = v.coordinator.clone();
+                            coord.update(cx, |c, cx| c.close_all_overlays(cx));
+                        }))
+                        .tooltip(move |_w, cx| {
+                            let lbl = t(locale, TextKey::CaptureActionCancel);
+                            cx.new(|_| CaptureTooltip(lbl)).into()
+                        })
+                        .child(icon(Icon::Close, 13.5, ed_close_tint)),
+                );
+            root = root.child(header);
         }
 
         // 4b. PixPin-style direct-on-canvas transparent inline text editor (actual color & font size!)
@@ -3973,7 +4593,8 @@ impl Render for CaptureOverlayView {
         }
 
         // 6. Unified Liquid Glass Main Dock + Floating Secondary Property Island +
-        //    Floating Liquid Glass Tool Dropdown (ZERO hard vertical divider lines!)
+        //    Floating Liquid Glass Tool Dropdown (ZERO hard vertical divider lines,
+        //    shared Settings-page Liquid Glass control primitives, ZERO right-end clipping!)
         if !is_dragging
             && let Some(sel_phys) = sel_phys_opt
             && sel_phys.width >= 24
@@ -3986,20 +4607,97 @@ impl Render for CaptureOverlayView {
             let sel_t = phys_to_ui_y(vis.y as f32);
             let sel_b = phys_to_ui_y(vis.bottom() as f32);
 
-            let tool_rects = tool_slot_rects();
+            let dock_src_arc: Arc<PixelBuffer> = if self.editor_only {
+                self.editor_backdrop
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(synthetic_editor_backdrop(editor_shell_dark)))
+            } else {
+                self.display_image.clone()
+            };
+            let dock_src_buf: &PixelBuffer = dock_src_arc.as_ref();
+            let (dock_src_rect, dock_sx, dock_sy) = if self.editor_only {
+                (
+                    Rect::new(0.0, 0.0, win_w, win_h),
+                    dock_src_buf.width as f32 / win_w.max(1.0),
+                    dock_src_buf.height as f32 / win_h.max(1.0),
+                )
+            } else {
+                (img_rect, sx, sy)
+            };
+
+            let outer_margin = if self.editor_only {
+                EDITOR_GLASS_PAD + 10.0
+            } else {
+                8.0
+            };
+            let max_avail_w = (win_w - outer_margin * 2.0).max(360.0);
+            let action_count = if self.editor_only { 5usize } else { 7usize };
+
+            // Exact unclipped geometry with graceful narrow-screen compaction so the right-end
+            // Cancel / Copy buttons NEVER clip on narrow displays or small editor windows.
+            let full_tool_rects =
+                tool_slot_rects_with_dims(TOOL_SLOT_SINGLE_W, TOOL_SLOT_DROP_W, TOOL_SLOT_GAP);
+            let full_track_outer =
+                full_tool_rects.last().map(|&(x, w)| x + w).unwrap_or(310.0) + 4.0;
+            let full_actions_w =
+                (action_count as f32) * 30.0 + (action_count as f32) * 2.0 + 4.0 + 32.0;
+            let full_main_w = 7.0 * 2.0 + full_track_outer + 10.0 + full_actions_w + 4.0;
+
+            let compact = (max_avail_w / full_main_w).clamp(0.70, 1.0);
+            let (
+                slot_single_w,
+                slot_drop_w,
+                slot_gap,
+                act_btn_w,
+                act_gap,
+                copy_ml,
+                copy_w,
+                dock_px,
+                cluster_gap,
+            ) = if full_main_w <= max_avail_w {
+                (
+                    TOOL_SLOT_SINGLE_W,
+                    TOOL_SLOT_DROP_W,
+                    TOOL_SLOT_GAP,
+                    30.0f32,
+                    2.0f32,
+                    4.0f32,
+                    32.0f32,
+                    7.0f32,
+                    10.0f32,
+                )
+            } else {
+                (
+                    (TOOL_SLOT_SINGLE_W * compact).floor().max(22.0),
+                    (TOOL_SLOT_DROP_W * compact).floor().max(30.0),
+                    if compact < 0.88 { 1.0 } else { TOOL_SLOT_GAP },
+                    (30.0 * compact).floor().max(22.0),
+                    if compact < 0.88 { 1.0 } else { 2.0 },
+                    if compact < 0.88 { 2.0 } else { 4.0 },
+                    (32.0 * compact).floor().max(24.0),
+                    if compact < 0.88 { 5.0 } else { 7.0 },
+                    (10.0 * compact).floor().max(4.0),
+                )
+            };
+            let drop_caret_w = (slot_drop_w * 0.33).floor().clamp(10.0, 14.0);
+            let drop_main_w = (slot_drop_w - drop_caret_w).max(18.0);
+
+            let tool_rects = tool_slot_rects_with_dims(slot_single_w, slot_drop_w, slot_gap);
             let track_inner_w = tool_rects.last().map(|&(x, w)| x + w).unwrap_or(310.0);
             let track_outer_w = track_inner_w + 4.0;
-            let action_count = if self.editor_only { 5 } else { 7 };
-            let actions_w =
-                (action_count as f32) * 30.0 + ((action_count - 1) as f32) * 2.0 + 6.0 + 32.0; // circular monochrome Copy button
+            let actions_w = (action_count as f32) * act_btn_w
+                + (action_count as f32) * act_gap
+                + copy_ml
+                + copy_w;
             let main_w =
-                (6.0 + track_outer_w + 10.0 + actions_w + 6.0).min((win_w - 16.0).max(380.0));
+                (dock_px * 2.0 + track_outer_w + cluster_gap + actions_w + 4.0).min(max_avail_w);
             let main_x = if self.editor_only {
-                ((win_w - main_w) * 0.5).max(8.0)
+                ((win_w - main_w) * 0.5).max(outer_margin)
             } else {
-                (sel_r - main_w)
-                    .max(sel_l)
-                    .clamp(8.0, (win_w - main_w - 8.0).max(8.0))
+                (sel_r - main_w).max(sel_l).clamp(
+                    outer_margin,
+                    (win_w - main_w - outer_margin).max(outer_margin),
+                )
             };
             let stacked_h = if annot_mode {
                 MAIN_DOCK_H + 8.0 + PROP_DOCK_H
@@ -4007,7 +4705,10 @@ impl Render for CaptureOverlayView {
                 MAIN_DOCK_H
             };
             let (main_y, prop_above) = if self.editor_only {
-                ((win_h - MAIN_DOCK_H - 12.0).max(8.0), true)
+                (
+                    (win_h - EDITOR_GLASS_PAD - MAIN_DOCK_H - 12.0).max(EDITOR_GLASS_PAD + 44.0),
+                    true,
+                )
             } else if sel_b + 10.0 + stacked_h <= win_h - 6.0 {
                 (sel_b + 10.0, false)
             } else if sel_t - 10.0 - stacked_h >= 6.0 {
@@ -4018,10 +4719,10 @@ impl Render for CaptureOverlayView {
 
             let (main_glass, dock_dark) = Self::resolve_cached_dock_glass(
                 &mut self.main_dock_glass,
-                &self.display_image,
-                img_rect,
-                sx,
-                sy,
+                dock_src_buf,
+                dock_src_rect,
+                dock_sx,
+                dock_sy,
                 main_x,
                 main_y,
                 main_w,
@@ -4036,48 +4737,12 @@ impl Render for CaptureOverlayView {
             );
 
             let is_glass = glass.engine != GlassEngine::Solid;
-            let spring_cfg = if is_glass {
-                SPRING_SLIDE_CAPSULE
-            } else {
-                SPRING_SOLID_SNAP
-            };
-            let ink_primary: Hsla = if dock_dark {
-                rgb(0xF8FAFC).into()
-            } else {
-                rgb(0x0F172A).into()
-            };
-            let ink_muted: Hsla = if dock_dark {
-                rgba(0xE2E8F099).into()
-            } else {
-                rgba(0x0F172A88).into()
-            };
-            let ink_disabled: Hsla = if dock_dark {
-                rgba(0x94A3B859).into()
-            } else {
-                rgba(0x64748B66).into()
-            };
-            let hover_pill_bg = if dock_dark {
-                rgba(0xFFFFFF1C)
-            } else {
-                rgba(0x0F172A12)
-            };
-            let rail_bg = if dock_dark {
-                rgba(0x0000002E)
-            } else {
-                rgba(0x0F172A0E)
-            };
-            let rest_cap_bg = if dock_dark {
-                rgba(0xFFFFFF2E)
-            } else {
-                rgba(0xFFFFFFDE)
-            };
-            let rest_cap_rim = if dock_dark {
-                rgba(0xFFFFFF40)
-            } else {
-                rgba(0x0F172A16)
-            };
+            let main_pal = GlassControlPalette::resolve(dock_dark, is_glass);
+            let ink_primary = main_pal.ink_primary;
+            let ink_muted = main_pal.ink_muted;
+            let hover_pill_bg = main_pal.hover_bg;
 
-            let track_left_abs = main_x + 6.0 + 2.0;
+            let track_left_abs = main_x + dock_px + 2.0;
             let active_group_idx = active_tool.group().index();
             let tool_drag_info = match &self.ui_drag {
                 CaptureUiDrag::ToolTrack {
@@ -4103,7 +4768,7 @@ impl Render for CaptureOverlayView {
                 None
             };
 
-            // 6a. Build Q-elastic draggable 8-slot Tool Group Track
+            // 6a. Build Q-elastic draggable 8-slot Tool Group Track (shared Settings glass_controls!)
             let mut tool_track = div()
                 .id("cap-tool-track")
                 .relative()
@@ -4111,7 +4776,7 @@ impl Render for CaptureOverlayView {
                 .h(px(TOOL_TRACK_H))
                 .p(px(2.0))
                 .rounded_full()
-                .bg(rail_bg)
+                .bg(main_pal.track_bg)
                 .flex()
                 .items_center();
 
@@ -4121,88 +4786,35 @@ impl Render for CaptureOverlayView {
             let (rest_x, rest_w) = tool_rects
                 .get(rest_slot_idx)
                 .copied()
-                .unwrap_or((0.0, TOOL_SLOT_SINGLE_W));
-            let playback = if tool_drag_info.is_some() {
-                SpringPlayback::Completed
-            } else {
-                SpringPlayback::Running
-            };
+                .unwrap_or((0.0, slot_single_w));
 
             if annot_mode || tool_drag_info.is_some() {
                 let dragging_now = tool_drag_info.is_some();
                 let hide_rest = dragging_now && tool_drag_capsule.is_some();
-                if !hide_rest {
-                    let rest_capsule_w = div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(rest_cap_bg)
-                        .border_1()
-                        .border_color(rest_cap_rim)
-                        .shadow(if dock_dark {
-                            ThemeTokens::dark().control_lift_shadow()
-                        } else {
-                            ThemeTokens::light().control_lift_shadow()
-                        })
-                        .with_spring(
-                            SharedString::from("cap-tool-cap-w"),
-                            SpringAnimation::new(spring_cfg)
-                                .to(rest_w)
-                                .playback(playback),
-                            |el, w| el.w(px(w.max(24.0))),
-                        );
-                    let rest_capsule = div()
-                        .absolute()
-                        .top(px(2.0))
-                        .h(px(TOOL_TRACK_H - 4.0))
-                        .child(rest_capsule_w)
-                        .with_spring(
-                            SharedString::from("cap-tool-cap-x"),
-                            SpringAnimation::new(spring_cfg)
-                                .to(rest_x + 2.0)
-                                .playback(playback),
-                            |el, x| el.left(px(x.max(2.0))),
-                        );
-                    tool_track = tool_track.child(rest_capsule);
-                }
+                tool_track = tool_track.child(glass_resting_pill(
+                    "cap-tool-cap",
+                    rest_x + 2.0,
+                    rest_w,
+                    TOOL_TRACK_H - 4.0,
+                    2.0,
+                    dragging_now,
+                    hide_rest,
+                    &main_pal,
+                ));
             }
 
             if let Some((cx_pos, lens_w, lens_arc)) = tool_drag_capsule {
-                let lens_h = TOOL_TRACK_H;
-                let left_px = 2.0 + cx_pos - lens_w * 0.5;
-                tool_track = tool_track.child(
-                    div()
-                        .absolute()
-                        .left(px(left_px))
-                        .top(px(0.0))
-                        .w(px(lens_w))
-                        .h(px(lens_h))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(-LENS_SHADOW_PAD))
-                                .top(px(-LENS_SHADOW_PAD))
-                                .w(px(lens_w + LENS_SHADOW_PAD * 2.0))
-                                .h(px(lens_h + LENS_SHADOW_PAD * 2.0))
-                                .child(img(lens_arc).size_full().object_fit(ObjectFit::Fill)),
-                        )
-                        .with_spring(
-                            SharedString::from("cap-tool-drag-pop"),
-                            SpringAnimation::new(SPRING_GLASS_PRESS).to(1.0).from(0.0),
-                            move |el, p| {
-                                let swell = (1.0 - p) * -2.0;
-                                el.left(px(left_px - swell))
-                                    .w(px((lens_w + swell * 2.0).max(24.0)))
-                                    .opacity((p * 1.9).clamp(0.0, 1.0))
-                            },
-                        ),
-                );
+                tool_track = tool_track.child(glass_drag_capsule_layer(
+                    "cap-tool-drag-pop",
+                    2.0 + cx_pos,
+                    0.0,
+                    lens_w,
+                    TOOL_TRACK_H,
+                    lens_arc,
+                ));
             }
 
-            let mut slots_row = div()
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(TOOL_SLOT_GAP));
+            let mut slots_row = div().relative().flex().items_center().gap(px(slot_gap));
 
             for &group in AnnotationToolGroup::ALL {
                 let gidx = group.index();
@@ -4247,7 +4859,7 @@ impl Render for CaptureOverlayView {
                             .child(
                                 div()
                                     .id(("cap-grp-main", gidx))
-                                    .w(px(28.0))
+                                    .w(px(drop_main_w))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -4280,7 +4892,7 @@ impl Render for CaptureOverlayView {
                             .child(
                                 div()
                                     .id(("cap-grp-caret", gidx))
-                                    .w(px(14.0))
+                                    .w(px(drop_caret_w))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -4372,8 +4984,8 @@ impl Render for CaptureOverlayView {
             let action_btn = |id: &'static str, ic: Icon, tint: Hsla, tip: TextKey| {
                 div()
                     .id(id)
-                    .w(px(30.0))
-                    .h(px(30.0))
+                    .w(px(act_btn_w))
+                    .h(px(act_btn_w))
                     .rounded_full()
                     .hover(move |st| st.bg(hover_pill_bg))
                     .flex()
@@ -4387,7 +4999,7 @@ impl Render for CaptureOverlayView {
                     .child(icon(ic, 14.5, tint))
             };
 
-            let mut action_group = div().flex().items_center().gap(px(2.0));
+            let mut action_group = div().flex().items_center().gap(px(act_gap));
             if !self.editor_only {
                 action_group = action_group
                     .child(
@@ -4510,17 +5122,13 @@ impl Render for CaptureOverlayView {
                 .child(
                     div()
                         .id("cap-copy")
-                        .ml(px(4.0))
-                        .w(px(32.0))
-                        .h(px(32.0))
+                        .ml(px(copy_ml))
+                        .w(px(copy_w))
+                        .h(px(copy_w))
                         .rounded_full()
                         .bg(copy_circle_bg)
                         .hover(move |st| st.bg(copy_circle_hover))
-                        .shadow(if dock_dark {
-                            ThemeTokens::dark().control_lift_shadow()
-                        } else {
-                            ThemeTokens::light().control_lift_shadow()
-                        })
+                        .shadow(main_pal.control_shadow.clone())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4578,110 +5186,19 @@ impl Render for CaptureOverlayView {
                 div()
                     .relative()
                     .size_full()
-                    .px(px(6.0))
+                    .px(px(dock_px))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(cluster_gap))
                     .child(tool_track)
                     .child(action_group),
             );
             root = root.child(main_dock);
 
-            // 6c. Secondary Floating Property Liquid Glass Island (8px air gap, ZERO dividers)
+            // 6c. Secondary Floating Property Liquid Glass Island (8px air gap, ZERO dividers,
+            //     shared Settings glass_controls, exact unclipped localized width math!)
             if annot_mode {
-                let has_seg = matches!(
-                    active_tool,
-                    AnnotationTool::Rect
-                        | AnnotationTool::Ellipse
-                        | AnnotationTool::Spotlight
-                        | AnnotationTool::Mosaic
-                        | AnnotationTool::Magnifier
-                );
-                let has_colors = active_tool.uses_color()
-                    || (active_tool == AnnotationTool::Select && has_selected_ann);
-                let slider_tool = if pending_text_pos.is_some() {
-                    Some(AnnotationTool::Text)
-                } else if active_tool.uses_stroke() && active_tool != AnnotationTool::Magnifier {
-                    Some(active_tool)
-                } else {
-                    None
-                };
-
-                let mut prop_w = 18.0f32 + 88.0; // padding + undo/redo/del
-                let mut groups_cnt = 1usize;
-                if has_seg {
-                    prop_w += 100.0;
-                    groups_cnt += 1;
-                }
-                if has_colors {
-                    prop_w += 164.0;
-                    groups_cnt += 1;
-                }
-                if slider_tool.is_some() {
-                    prop_w += SIZE_SLIDER_W + 46.0;
-                    groups_cnt += 1;
-                }
-                prop_w += (groups_cnt.saturating_sub(1) as f32) * 12.0;
-                let prop_w = prop_w.clamp(220.0, main_w);
-                let prop_x =
-                    (main_x + (main_w - prop_w) * 0.5).clamp(8.0, (win_w - prop_w - 8.0).max(8.0));
-                let prop_y = if prop_above {
-                    (main_y - PROP_DOCK_H - 8.0).max(8.0)
-                } else {
-                    (main_y + MAIN_DOCK_H + 8.0).min((win_h - PROP_DOCK_H - 8.0).max(8.0))
-                };
-
-                let (prop_glass, prop_dark) = Self::resolve_cached_dock_glass(
-                    &mut self.prop_dock_glass,
-                    &self.display_image,
-                    img_rect,
-                    sx,
-                    sy,
-                    prop_x,
-                    prop_y,
-                    prop_w,
-                    PROP_DOCK_H,
-                    PROP_DOCK_H * 0.5,
-                    theme_mode,
-                    os_dark,
-                    glass,
-                    refresh_count,
-                    window,
-                    cx,
-                );
-
-                let p_ink: Hsla = if prop_dark {
-                    rgb(0xF8FAFC).into()
-                } else {
-                    rgb(0x0F172A).into()
-                };
-                let p_muted: Hsla = if prop_dark {
-                    rgba(0xCBD5E1B8).into()
-                } else {
-                    rgba(0x334155CC).into()
-                };
-                let p_rail_bg = if prop_dark {
-                    rgba(0x0000002E)
-                } else {
-                    rgba(0x0F172A0E)
-                };
-                let p_cap_bg = if prop_dark {
-                    rgba(0xFFFFFF2E)
-                } else {
-                    rgba(0xFFFFFFDF)
-                };
-                let p_cap_rim = if prop_dark {
-                    rgba(0xFFFFFF40)
-                } else {
-                    rgba(0x0F172A18)
-                };
-                let p_hover = if prop_dark {
-                    rgba(0xFFFFFF1C)
-                } else {
-                    rgba(0x0F172A12)
-                };
-
                 let seg_spec: Option<(&'static str, Vec<&'static str>, usize)> = match active_tool {
                     AnnotationTool::Rect | AnnotationTool::Ellipse => Some((
                         "shape-fill",
@@ -4720,6 +5237,127 @@ impl Render for CaptureOverlayView {
                     )),
                     _ => None,
                 };
+                let has_colors = active_tool.uses_color()
+                    || (active_tool == AnnotationTool::Select && has_selected_ann);
+                let slider_tool = if pending_text_pos.is_some() {
+                    Some(AnnotationTool::Text)
+                } else if active_tool.uses_stroke() && active_tool != AnnotationTool::Magnifier {
+                    Some(active_tool)
+                } else {
+                    None
+                };
+
+                // Exact localized width for each control group so ZERO button/label clips.
+                let base_seg_slot_w = seg_spec
+                    .as_ref()
+                    .map(|(_, labels, _)| {
+                        let max_lbl_px = labels
+                            .iter()
+                            .map(|lbl| {
+                                lbl.chars()
+                                    .map(|c| if c.is_ascii() { 6.6 } else { 11.5 })
+                                    .sum::<f32>()
+                            })
+                            .fold(0.0f32, f32::max);
+                        (max_lbl_px + 18.0).clamp(36.0, 74.0).ceil()
+                    })
+                    .unwrap_or(0.0);
+                let seg_count = seg_spec.as_ref().map(|(_, l, _)| l.len()).unwrap_or(0);
+                let mut seg_slot_w = base_seg_slot_w;
+                let mut sw_sz = 16.0f32;
+                let mut sw_gap = 5.0f32;
+                let mut slider_w = SIZE_SLIDER_W;
+                let val_pill_w = 42.0f32;
+                let mut prop_px = 10.0f32;
+                let mut prop_gap = 10.0f32;
+                let edit_ops_w = 88.0f32; // 3 * 28px + 2 * 2px
+
+                let calc_prop_w =
+                    |s_slot: f32, sw_s: f32, sw_g: f32, sl_w: f32, p_px: f32, p_gap: f32| -> f32 {
+                        let mut left_w = 0.0f32;
+                        let mut left_groups = 0usize;
+                        if seg_count > 0 {
+                            left_w += s_slot * seg_count as f32 + 4.0;
+                            left_groups += 1;
+                        }
+                        if has_colors {
+                            let n = DEFAULT_PALETTE.len() as f32;
+                            left_w += n * sw_s + (n - 1.0) * sw_g;
+                            left_groups += 1;
+                        }
+                        if slider_tool.is_some() {
+                            left_w += sl_w + 6.0 + val_pill_w;
+                            left_groups += 1;
+                        }
+                        if left_groups > 1 {
+                            left_w += (left_groups - 1) as f32 * p_gap;
+                        }
+                        let between_gap = if left_groups > 0 { p_gap } else { 0.0 };
+                        p_px * 2.0 + left_w + between_gap + edit_ops_w + 6.0
+                    };
+
+                let mut needed_prop_w =
+                    calc_prop_w(seg_slot_w, sw_sz, sw_gap, slider_w, prop_px, prop_gap);
+                if needed_prop_w > max_avail_w {
+                    slider_w = 74.0;
+                    sw_sz = 14.0;
+                    sw_gap = 3.0;
+                    prop_px = 7.0;
+                    prop_gap = 6.0;
+                    if seg_count > 0 {
+                        seg_slot_w = (seg_slot_w - 6.0).max(34.0);
+                    }
+                    needed_prop_w =
+                        calc_prop_w(seg_slot_w, sw_sz, sw_gap, slider_w, prop_px, prop_gap);
+                }
+
+                let seg_track_w = if seg_count > 0 {
+                    seg_slot_w * seg_count as f32 + 4.0
+                } else {
+                    0.0
+                };
+                let swatches_w = if has_colors {
+                    let n = DEFAULT_PALETTE.len() as f32;
+                    n * sw_sz + (n - 1.0) * sw_gap
+                } else {
+                    0.0
+                };
+
+                let prop_w = needed_prop_w.clamp(140.0, max_avail_w);
+                let prop_x = (main_x + (main_w - prop_w) * 0.5).clamp(
+                    outer_margin,
+                    (win_w - prop_w - outer_margin).max(outer_margin),
+                );
+                let prop_y = if prop_above {
+                    (main_y - PROP_DOCK_H - 8.0).max(8.0)
+                } else {
+                    (main_y + MAIN_DOCK_H + 8.0).min((win_h - PROP_DOCK_H - 8.0).max(8.0))
+                };
+
+                let (prop_glass, prop_dark) = Self::resolve_cached_dock_glass(
+                    &mut self.prop_dock_glass,
+                    dock_src_buf,
+                    dock_src_rect,
+                    dock_sx,
+                    dock_sy,
+                    prop_x,
+                    prop_y,
+                    prop_w,
+                    PROP_DOCK_H,
+                    PROP_DOCK_H * 0.5,
+                    theme_mode,
+                    os_dark,
+                    glass,
+                    refresh_count,
+                    window,
+                    cx,
+                );
+
+                let prop_pal = GlassControlPalette::resolve(prop_dark, is_glass);
+                let p_ink = prop_pal.ink_primary;
+                let p_muted = prop_pal.ink_muted;
+                let p_hover = prop_pal.hover_bg;
+                let p_disabled = prop_pal.ink_disabled;
 
                 let seg_drag_info = match (&self.ui_drag, &seg_spec) {
                     (
@@ -4741,77 +5379,52 @@ impl Render for CaptureOverlayView {
                     None
                 };
 
-                let mut prop_left = div().flex().items_center().gap(px(12.0));
-                let mut cursor_x_in_prop = prop_x + 9.0;
+                let mut prop_left = div().flex().items_center().gap(px(prop_gap));
+                let mut cursor_x_in_prop = prop_x + prop_px;
 
                 if let Some((seg_id, labels, active_seg_idx)) = seg_spec {
                     let count = labels.len();
-                    let seg_w = 96.0 / count as f32;
-                    let rects: Vec<(f32, f32)> =
-                        (0..count).map(|i| (i as f32 * seg_w, seg_w)).collect();
+                    let rects: Vec<(f32, f32)> = (0..count)
+                        .map(|i| (i as f32 * seg_slot_w, seg_slot_w))
+                        .collect();
                     let seg_track_left = cursor_x_in_prop + 2.0;
-                    cursor_x_in_prop += 100.0 + 12.0;
+                    cursor_x_in_prop += seg_track_w + prop_gap;
 
                     let display_idx = seg_drag_info.map(|(h, _, _)| h).unwrap_or(active_seg_idx);
                     let (rx, rw) = rects[display_idx.min(count - 1)];
-                    let seg_playback = if seg_drag_info.is_some() {
-                        SpringPlayback::Completed
-                    } else {
-                        SpringPlayback::Running
-                    };
+                    let dragging_seg = seg_drag_info.is_some();
+                    let hide_seg_rest = dragging_seg && seg_drag_cap.is_some();
 
                     let mut seg_track = div()
                         .id(SharedString::from(format!("cap-seg-track-{seg_id}")))
                         .relative()
-                        .w(px(100.0))
+                        .w(px(seg_track_w))
                         .h(px(28.0))
                         .p(px(2.0))
                         .rounded_full()
-                        .bg(p_rail_bg)
+                        .bg(prop_pal.track_bg)
                         .flex()
-                        .items_center();
+                        .items_center()
+                        .child(glass_resting_pill(
+                            &format!("cap-seg-{seg_id}"),
+                            rx + 2.0,
+                            rw,
+                            24.0,
+                            2.0,
+                            dragging_seg,
+                            hide_seg_rest,
+                            &prop_pal,
+                        ));
 
-                    if !(seg_drag_info.is_some() && seg_drag_cap.is_some()) {
-                        seg_track = seg_track.child(
-                            div()
-                                .absolute()
-                                .top(px(2.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(p_cap_bg)
-                                .border_1()
-                                .border_color(p_cap_rim)
-                                .w(px(rw))
-                                .with_spring(
-                                    SharedString::from(format!("cap-seg-x-{seg_id}")),
-                                    SpringAnimation::new(spring_cfg)
-                                        .to(rx + 2.0)
-                                        .playback(seg_playback),
-                                    |el, x| el.left(px(x.max(2.0))),
-                                ),
-                        );
-                    }
                     if let Some((cx_pos, lw, lens_arc)) = seg_drag_cap {
-                        let lx = 2.0 + cx_pos - lw * 0.5;
-                        seg_track = seg_track.child(
-                            div()
-                                .absolute()
-                                .left(px(lx))
-                                .top(px(0.0))
-                                .w(px(lw))
-                                .h(px(28.0))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-LENS_SHADOW_PAD))
-                                        .top(px(-LENS_SHADOW_PAD))
-                                        .w(px(lw + LENS_SHADOW_PAD * 2.0))
-                                        .h(px(28.0 + LENS_SHADOW_PAD * 2.0))
-                                        .child(
-                                            img(lens_arc).size_full().object_fit(ObjectFit::Fill),
-                                        ),
-                                ),
-                        );
+                        seg_track = seg_track.child(glass_drag_capsule_layer(
+                            format!("cap-seg-drag-{seg_id}"),
+                            2.0 + cx_pos,
+                            0.0,
+                            lw,
+                            28.0,
+                            lens_arc,
+                        ));
                     }
 
                     let mut seg_items = div().relative().flex().items_center();
@@ -4821,7 +5434,7 @@ impl Render for CaptureOverlayView {
                         seg_items = seg_items.child(
                             div()
                                 .id(("cap-seg-opt", idx + (seg_id.len() * 16)))
-                                .w(px(seg_w))
+                                .w(px(seg_slot_w))
                                 .h(px(24.0))
                                 .rounded_full()
                                 .flex()
@@ -4867,15 +5480,15 @@ impl Render for CaptureOverlayView {
                 }
 
                 if has_colors {
-                    cursor_x_in_prop += 164.0 + 12.0;
-                    let mut swatches = div().flex().items_center().gap(px(5.0));
+                    cursor_x_in_prop += swatches_w + prop_gap;
+                    let mut swatches = div().flex().items_center().gap(px(sw_gap));
                     for &col in &DEFAULT_PALETTE {
                         let is_sel = col == active_color;
                         swatches = swatches.child(
                             div()
                                 .id(("cap-color", col.to_u32_rgb() as usize))
-                                .w(px(16.0))
-                                .h(px(16.0))
+                                .w(px(sw_sz))
+                                .h(px(sw_sz))
                                 .rounded_full()
                                 .bg(rgb(col.to_u32_rgb()))
                                 .border_2()
@@ -4936,25 +5549,10 @@ impl Render for CaptureOverlayView {
                         _ => ((cur_v - min_v) / (max_v - min_v).max(1.0)).clamp(0.0, 1.0),
                     };
                     let slider_left_abs = cursor_x_in_prop;
-                    let fill_w = (ratio * SIZE_SLIDER_W).clamp(4.0, SIZE_SLIDER_W);
-                    let thumb_sz = if dragging_slider { 17.0 } else { 14.0 };
-                    let thumb_x =
-                        (ratio * (SIZE_SLIDER_W - thumb_sz)).clamp(0.0, SIZE_SLIDER_W - thumb_sz);
-                    let fill_col: Hsla = if prop_dark {
-                        rgba(0xF8FAFCE6).into()
+                    let slider_drag_cap = if dragging_slider {
+                        self.resolve_drag_capsule_image(26.0, 20.0, prop_dark, glass, window, cx)
                     } else {
-                        rgba(0x0F172AD9).into()
-                    };
-                    let track_col = if prop_dark {
-                        rgba(0xFFFFFF26)
-                    } else {
-                        rgba(0x0F172A1E)
-                    };
-                    let thumb_bg: Hsla = rgb(0xFFFFFF).into();
-                    let thumb_border = if prop_dark {
-                        rgba(0xFFFFFF55)
-                    } else {
-                        rgba(0x0F172A2E)
+                        None
                     };
 
                     let slider_group = div()
@@ -4968,19 +5566,16 @@ impl Render for CaptureOverlayView {
                         .child(
                             div()
                                 .id("cap-size-slider")
-                                .relative()
-                                .w(px(SIZE_SLIDER_W))
+                                .w(px(slider_w))
                                 .h(px(24.0))
-                                .flex()
-                                .items_center()
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, ev: &MouseDownEvent, window, cx| {
                                         cx.stop_propagation();
                                         let r = ((ev.position.x.as_f32() - slider_left_abs)
-                                            / SIZE_SLIDER_W)
-                                            .clamp(0.0, 1.0);
+                                            / slider_w.max(1.0))
+                                        .clamp(0.0, 1.0);
                                         let raw = min_v + r * (max_v - min_v);
                                         let snapped = (min_v
                                             + ((raw - min_v) / step_v).round() * step_v)
@@ -4988,7 +5583,7 @@ impl Render for CaptureOverlayView {
                                         v.ui_drag = CaptureUiDrag::SizeSlider {
                                             tool: st_tool,
                                             track_left: slider_left_abs,
-                                            track_width: SIZE_SLIDER_W,
+                                            track_width: slider_w,
                                             min_val: min_v,
                                             max_val: max_v,
                                             step: step_v,
@@ -5013,40 +5608,25 @@ impl Render for CaptureOverlayView {
                                         cx.notify();
                                     }),
                                 )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(4.0))
-                                        .rounded_full()
-                                        .bg(track_col)
-                                        .child(
-                                            div()
-                                                .w(px(fill_w))
-                                                .h_full()
-                                                .rounded_full()
-                                                .bg(fill_col),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(thumb_x))
-                                        .top(px((24.0 - thumb_sz) * 0.5))
-                                        .w(px(thumb_sz))
-                                        .h(px(thumb_sz))
-                                        .rounded_full()
-                                        .bg(thumb_bg)
-                                        .border_1()
-                                        .border_color(thumb_border)
-                                        .shadow(ThemeTokens::light().control_lift_shadow()),
-                                ),
+                                .child(glass_slider_visual(
+                                    "cap-size-sl",
+                                    slider_w,
+                                    24.0,
+                                    5.0,
+                                    18.0,
+                                    14.0,
+                                    ratio,
+                                    dragging_slider,
+                                    slider_drag_cap,
+                                    &prop_pal,
+                                )),
                         )
                         .child(
                             div()
-                                .w(px(36.0))
+                                .w(px(val_pill_w))
                                 .h(px(22.0))
                                 .rounded_full()
-                                .bg(p_rail_bg)
+                                .bg(prop_pal.track_bg)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -5082,7 +5662,7 @@ impl Render for CaptureOverlayView {
                         rgb(0xDC2626).into()
                     }
                 } else {
-                    ink_disabled
+                    p_disabled
                 };
                 let edit_ops = div()
                     .flex()
@@ -5092,7 +5672,7 @@ impl Render for CaptureOverlayView {
                         p_action_btn(
                             "cap-undo",
                             Icon::Undo,
-                            if can_undo { p_ink } else { ink_disabled },
+                            if can_undo { p_ink } else { p_disabled },
                             TextKey::CaptureActionUndo,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -5106,7 +5686,7 @@ impl Render for CaptureOverlayView {
                         p_action_btn(
                             "cap-redo",
                             Icon::Redo,
-                            if can_redo { p_ink } else { ink_disabled },
+                            if can_redo { p_ink } else { p_disabled },
                             TextKey::CaptureActionRedo,
                         )
                         .on_click(cx.listener(|v, _, _, cx| {
@@ -5171,11 +5751,11 @@ impl Render for CaptureOverlayView {
                     div()
                         .relative()
                         .size_full()
-                        .px(px(9.0))
+                        .px(px(prop_px))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(prop_gap))
                         .child(prop_left)
                         .child(edit_ops),
                 );
@@ -5188,11 +5768,13 @@ impl Render for CaptureOverlayView {
                 && open_group.has_dropdown()
             {
                 let sub_tools = open_group.tools();
-                let menu_w = 172.0f32;
+                let menu_w = 178.0f32;
                 let menu_h = (sub_tools.len() as f32) * 34.0 + 10.0;
                 let slot_offset = tool_rects[open_group.index()].0;
-                let menu_x =
-                    (track_left_abs + slot_offset).clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+                let menu_x = (track_left_abs + slot_offset).clamp(
+                    outer_margin,
+                    (win_w - menu_w - outer_margin).max(outer_margin),
+                );
                 let anchor_bottom = if !prop_above && annot_mode {
                     main_y + MAIN_DOCK_H + 8.0 + PROP_DOCK_H + 6.0
                 } else {
@@ -5213,10 +5795,10 @@ impl Render for CaptureOverlayView {
 
                 let (dd_glass, dd_dark) = Self::resolve_cached_dock_glass(
                     &mut self.dropdown_glass,
-                    &self.display_image,
-                    img_rect,
-                    sx,
-                    sy,
+                    dock_src_buf,
+                    dock_src_rect,
+                    dock_sx,
+                    dock_sy,
                     menu_x,
                     menu_y,
                     menu_w,
@@ -5229,26 +5811,11 @@ impl Render for CaptureOverlayView {
                     window,
                     cx,
                 );
-                let dd_ink: Hsla = if dd_dark {
-                    rgb(0xF8FAFC).into()
-                } else {
-                    rgb(0x0F172A).into()
-                };
-                let dd_muted: Hsla = if dd_dark {
-                    rgba(0xCBD5E1A8).into()
-                } else {
-                    rgba(0x475569B8).into()
-                };
-                let dd_sel_bg = if dd_dark {
-                    rgba(0xFFFFFF24)
-                } else {
-                    rgba(0x0F172A14)
-                };
-                let dd_hover_bg = if dd_dark {
-                    rgba(0xFFFFFF16)
-                } else {
-                    rgba(0x0F172A0D)
-                };
+                let dd_pal = GlassControlPalette::resolve(dd_dark, is_glass);
+                let dd_ink = dd_pal.ink_primary;
+                let dd_muted = dd_pal.ink_muted;
+                let dd_sel_bg = dd_pal.active_btn_bg;
+                let dd_hover_bg = dd_pal.hover_bg;
 
                 let mut dropdown = div()
                     .id("cap-tool-dropdown")
@@ -5308,7 +5875,7 @@ impl Render for CaptureOverlayView {
                             .px(px(9.0))
                             .rounded(px(9.0))
                             .bg(if is_selected {
-                                dd_sel_bg.into()
+                                dd_sel_bg
                             } else {
                                 gpui::transparent_black()
                             })

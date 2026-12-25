@@ -50,6 +50,13 @@ pub trait ScreenCapturePort: Send + Sync {
         None
     }
 
+    /// Probes deep live UI elements directly beneath `phys_pt` inside the frontmost external
+    /// window (`top_window_id`), returning rects from deepest element up to container.
+    /// Called asynchronously off the UI thread during pre-selection hover snapping.
+    fn probe_ui_elements_at(&self, _phys_pt: (i32, i32), _top_window_id: u64) -> Vec<PixelRect> {
+        Vec::new()
+    }
+
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError>;
 }
 

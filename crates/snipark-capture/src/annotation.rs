@@ -599,6 +599,111 @@ fn point_to_segment_dist(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -
 
 const MAX_UNDO_STEPS: usize = 64;
 
+/// Interactive drag handle on a selected annotation (corners for box shapes, endpoints for lines/arrows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationHandle {
+    NorthWest,
+    NorthEast,
+    SouthWest,
+    SouthEast,
+    Start,
+    End,
+}
+
+impl AnnotationItem {
+    /// Returns draggable resize handle positions in original physical pixel coordinates.
+    pub fn resize_handles(&self) -> Vec<(AnnotationHandle, f32, f32)> {
+        match &self.kind {
+            AnnotationKind::Arrow { x0, y0, x1, y1 } | AnnotationKind::Line { x0, y0, x1, y1 } => {
+                vec![
+                    (AnnotationHandle::Start, *x0, *y0),
+                    (AnnotationHandle::End, *x1, *y1),
+                ]
+            }
+            AnnotationKind::Rect { x0, y0, x1, y1, .. }
+            | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
+            | AnnotationKind::Blur { x0, y0, x1, y1, .. }
+            | AnnotationKind::SolidRedact { x0, y0, x1, y1 }
+            | AnnotationKind::Spotlight { x0, y0, x1, y1, .. }
+            | AnnotationKind::Magnifier { x0, y0, x1, y1, .. } => {
+                let lx = x0.min(*x1);
+                let rx = x0.max(*x1);
+                let ty = y0.min(*y1);
+                let by = y0.max(*y1);
+                vec![
+                    (AnnotationHandle::NorthWest, lx, ty),
+                    (AnnotationHandle::NorthEast, rx, ty),
+                    (AnnotationHandle::SouthWest, lx, by),
+                    (AnnotationHandle::SouthEast, rx, by),
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Moves a single corner or endpoint handle of this annotation to `(px, py)`.
+    pub fn resize_handle(&mut self, handle: AnnotationHandle, px: f32, py: f32) -> bool {
+        const MIN_BOX: f32 = 8.0;
+        let apply_box = |x0: &mut f32, y0: &mut f32, x1: &mut f32, y1: &mut f32| -> bool {
+            let mut lx = (*x0).min(*x1);
+            let mut rx = (*x0).max(*x1);
+            let mut ty = (*y0).min(*y1);
+            let mut by = (*y0).max(*y1);
+            match handle {
+                AnnotationHandle::NorthWest => {
+                    lx = px.min(rx - MIN_BOX);
+                    ty = py.min(by - MIN_BOX);
+                }
+                AnnotationHandle::NorthEast => {
+                    rx = px.max(lx + MIN_BOX);
+                    ty = py.min(by - MIN_BOX);
+                }
+                AnnotationHandle::SouthWest => {
+                    lx = px.min(rx - MIN_BOX);
+                    by = py.max(ty + MIN_BOX);
+                }
+                AnnotationHandle::SouthEast => {
+                    rx = px.max(lx + MIN_BOX);
+                    by = py.max(ty + MIN_BOX);
+                }
+                AnnotationHandle::Start | AnnotationHandle::End => return false,
+            }
+            *x0 = lx;
+            *y0 = ty;
+            *x1 = rx;
+            *y1 = by;
+            true
+        };
+
+        match &mut self.kind {
+            AnnotationKind::Arrow { x0, y0, x1, y1 } | AnnotationKind::Line { x0, y0, x1, y1 } => {
+                match handle {
+                    AnnotationHandle::Start => {
+                        *x0 = px;
+                        *y0 = py;
+                        true
+                    }
+                    AnnotationHandle::End => {
+                        *x1 = px;
+                        *y1 = py;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            AnnotationKind::Rect { x0, y0, x1, y1, .. }
+            | AnnotationKind::Ellipse { x0, y0, x1, y1, .. }
+            | AnnotationKind::Mosaic { x0, y0, x1, y1, .. }
+            | AnnotationKind::Blur { x0, y0, x1, y1, .. }
+            | AnnotationKind::SolidRedact { x0, y0, x1, y1 }
+            | AnnotationKind::Spotlight { x0, y0, x1, y1, .. }
+            | AnnotationKind::Magnifier { x0, y0, x1, y1, .. } => apply_box(x0, y0, x1, y1),
+            _ => false,
+        }
+    }
+}
+
 /// Summary of an annotation size/thickness/zoom adjustment for cursor HUD feedback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdjustedAnnotationSize {
@@ -751,6 +856,42 @@ impl AnnotationDocument {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.translate(dx, dy);
             return true;
+        }
+        false
+    }
+
+    pub fn selected_handles(&self) -> Vec<(AnnotationHandle, f32, f32)> {
+        let Some(id) = self.selected_id else {
+            return Vec::new();
+        };
+        self.items
+            .iter()
+            .find(|i| i.id == id)
+            .map(AnnotationItem::resize_handles)
+            .unwrap_or_default()
+    }
+
+    pub fn hit_test_selected_handle(
+        &self,
+        px: f32,
+        py: f32,
+        radius: f32,
+    ) -> Option<AnnotationHandle> {
+        let r = radius.max(6.0);
+        for (handle, hx, hy) in self.selected_handles() {
+            if ((px - hx).powi(2) + (py - hy).powi(2)).sqrt() <= r {
+                return Some(handle);
+            }
+        }
+        None
+    }
+
+    pub fn resize_selected_handle(&mut self, handle: AnnotationHandle, px: f32, py: f32) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            return item.resize_handle(handle, px, py);
         }
         false
     }
@@ -1322,5 +1463,55 @@ mod tests {
         assert_eq!(mem.adjust(AnnotationTool::Text, 3), Some(28.0));
         assert_eq!(mem.adjust(AnnotationTool::Magnifier, 1), Some(3.0));
         assert_eq!(AnnotationTool::Magnifier.format_size(3.0), "3×");
+    }
+
+    #[test]
+    fn annotation_handle_resize_updates_box_corners_and_arrow_endpoints() {
+        let mut doc = AnnotationDocument::new();
+        let rect_id = doc.add_item(
+            DEFAULT_PALETTE[0],
+            3.0,
+            AnnotationKind::Rect {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 220.0,
+                y1: 180.0,
+                filled: false,
+            },
+        );
+        assert_eq!(doc.selected_id, Some(rect_id));
+        assert_eq!(doc.selected_handles().len(), 4);
+        assert_eq!(
+            doc.hit_test_selected_handle(220.0, 180.0, 10.0),
+            Some(AnnotationHandle::SouthEast)
+        );
+        assert!(doc.resize_selected_handle(AnnotationHandle::SouthEast, 300.0, 260.0));
+        if let AnnotationKind::Rect { x0, y0, x1, y1, .. } = doc.items[0].kind {
+            assert_eq!((x0, y0, x1, y1), (100.0, 100.0, 300.0, 260.0));
+        } else {
+            panic!("expected Rect");
+        }
+
+        let arrow_id = doc.add_item(
+            DEFAULT_PALETTE[1],
+            3.0,
+            AnnotationKind::Arrow {
+                x0: 10.0,
+                y0: 20.0,
+                x1: 90.0,
+                y1: 60.0,
+            },
+        );
+        assert_eq!(doc.selected_id, Some(arrow_id));
+        assert_eq!(
+            doc.hit_test_selected_handle(12.0, 22.0, 10.0),
+            Some(AnnotationHandle::Start)
+        );
+        assert!(doc.resize_selected_handle(AnnotationHandle::Start, 40.0, 50.0));
+        if let AnnotationKind::Arrow { x0, y0, x1, y1 } = doc.items[1].kind {
+            assert_eq!((x0, y0, x1, y1), (40.0, 50.0, 90.0, 60.0));
+        } else {
+            panic!("expected Arrow");
+        }
     }
 }

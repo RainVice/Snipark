@@ -1,13 +1,13 @@
 use gpui::{
-    App, Context, DispatchPhase, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Subscription, Window, WindowControlArea, canvas, div, img, prelude::*, px, rgb,
-    rgba,
+    App, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Subscription, Window, WindowControlArea, canvas, div, img,
+    prelude::*, px, rgb, rgba,
 };
 use raw_window_handle::HasWindowHandle;
 use snipark_capture::{
-    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE, PinContent,
-    PinItemState, PixelBuffer, RgbaColor, flatten_annotations,
+    AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool,
+    DEFAULT_PALETTE, PinContent, PinItemState, PixelBuffer, RgbaColor, flatten_annotations,
 };
 use snipark_domain::{GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t, t_args};
@@ -21,6 +21,7 @@ use crate::capture::overlay_view::{
 };
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::{bgra_to_render_image, drop_render_image, replace_render_image};
+use crate::shared::glass_controls::GlassControlPalette;
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::synthesize_dock_glass_surface;
 use crate::shared::text_input::TextInput;
@@ -37,6 +38,12 @@ enum PinDrag {
     Drawing {
         start_px: (f32, f32),
         points: Vec<(f32, f32)>,
+    },
+    MovingAnnotation {
+        last_px: (f32, f32),
+    },
+    ResizingAnnotation {
+        handle: AnnotationHandle,
     },
     Erasing {
         checkpoint_needed: bool,
@@ -67,6 +74,7 @@ pub struct PinWindowView {
     active_stroke: f32,
     active_font_size: f32,
     hovered_ann_id: Option<AnnotationId>,
+    hover_cursor: CursorStyle,
     last_wheel_checkpoint_id: Option<AnnotationId>,
     drag: PinDrag,
     draft_item: Option<AnnotationItem>,
@@ -145,6 +153,7 @@ impl PinWindowView {
             active_stroke: 3.0,
             active_font_size: 20.0,
             hovered_ann_id: None,
+            hover_cursor: CursorStyle::Crosshair,
             last_wheel_checkpoint_id: None,
             drag: PinDrag::None,
             draft_item: None,
@@ -417,7 +426,33 @@ impl PinWindowView {
                 return;
             }
 
+            // 1. Selected annotation resize handle always takes priority!
+            if let Some(ah) =
+                self.item
+                    .annotations
+                    .hit_test_selected_handle(px_x, px_y, 10.0 * sx.max(1.0))
+            {
+                self.item.annotations.checkpoint();
+                self.drag = PinDrag::ResizingAnnotation { handle: ah };
+                cx.notify();
+                return;
+            }
+
             match self.active_tool {
+                AnnotationTool::Select => {
+                    if self
+                        .item
+                        .annotations
+                        .select_at(px_x, px_y, 8.0 * sx)
+                        .is_some()
+                    {
+                        self.item.annotations.checkpoint();
+                        self.drag = PinDrag::MovingAnnotation {
+                            last_px: (px_x, px_y),
+                        };
+                    }
+                    cx.notify();
+                }
                 AnnotationTool::Counter => {
                     let num = self.item.annotations.next_counter_value();
                     self.item.annotations.add_item(
@@ -505,33 +540,92 @@ impl PinWindowView {
         let cx_px = ev.position.x.as_f32() * sx;
         let cy_px = ev.position.y.as_f32() * sy;
         if matches!(self.drag, PinDrag::None) {
+            let mut changed = false;
+            let mut next_cursor = CursorStyle::Crosshair;
             if self.annot_mode && !self.item.annotations.is_empty() {
-                let next_hover = self
-                    .item
-                    .annotations
-                    .hit_test_topmost(cx_px, cy_px, 8.0 * sx);
-                if next_hover != self.hovered_ann_id {
-                    self.hovered_ann_id = next_hover;
-                    self.last_wheel_checkpoint_id = None;
-                    cx.notify();
+                if let Some(ah) =
+                    self.item
+                        .annotations
+                        .hit_test_selected_handle(cx_px, cy_px, 10.0 * sx.max(1.0))
+                {
+                    next_cursor = match ah {
+                        AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                            CursorStyle::ResizeUpLeftDownRight
+                        }
+                        AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                            CursorStyle::ResizeUpRightDownLeft
+                        }
+                        AnnotationHandle::Start | AnnotationHandle::End => {
+                            CursorStyle::PointingHand
+                        }
+                    };
+                } else {
+                    let next_hover = self
+                        .item
+                        .annotations
+                        .hit_test_topmost(cx_px, cy_px, 8.0 * sx);
+                    if next_hover.is_some() && self.active_tool == AnnotationTool::Select {
+                        next_cursor = CursorStyle::OpenHand;
+                    }
+                    if next_hover != self.hovered_ann_id {
+                        self.hovered_ann_id = next_hover;
+                        self.last_wheel_checkpoint_id = None;
+                        changed = true;
+                    }
                 }
             } else if self.hovered_ann_id.is_some() {
                 self.hovered_ann_id = None;
                 self.last_wheel_checkpoint_id = None;
+                changed = true;
+            }
+            if next_cursor != self.hover_cursor {
+                self.hover_cursor = next_cursor;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
             return;
         }
-        if let PinDrag::Erasing { checkpoint_needed } = &mut self.drag {
-            let hit_radius = ((6.0 + self.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
-            if self
-                .item
-                .annotations
-                .erase_at(cx_px, cy_px, hit_radius, checkpoint_needed)
-            {
+        match &mut self.drag {
+            PinDrag::MovingAnnotation { last_px } => {
+                let dx = cx_px - last_px.0;
+                let dy = cy_px - last_px.1;
+                *last_px = (cx_px, cy_px);
+                self.hover_cursor = CursorStyle::ClosedHand;
+                self.item.annotations.move_selected(dx, dy);
                 cx.notify();
+                return;
             }
-            return;
+            PinDrag::ResizingAnnotation { handle } => {
+                let h = *handle;
+                self.hover_cursor = match h {
+                    AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                        CursorStyle::ResizeUpLeftDownRight
+                    }
+                    AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                        CursorStyle::ResizeUpRightDownLeft
+                    }
+                    AnnotationHandle::Start | AnnotationHandle::End => CursorStyle::ClosedHand,
+                };
+                self.item
+                    .annotations
+                    .resize_selected_handle(h, cx_px, cy_px);
+                cx.notify();
+                return;
+            }
+            PinDrag::Erasing { checkpoint_needed } => {
+                let hit_radius = ((6.0 + self.active_stroke * 1.8) * sx).clamp(8.0, 64.0);
+                if self
+                    .item
+                    .annotations
+                    .erase_at(cx_px, cy_px, hit_radius, checkpoint_needed)
+                {
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
         }
         let draft_update = if let PinDrag::Drawing { start_px, points } = &mut self.drag {
             let s = *start_px;
@@ -561,7 +655,9 @@ impl PinWindowView {
                     cx.notify();
                 }
             }
-            PinDrag::Erasing { .. } => {
+            PinDrag::MovingAnnotation { .. }
+            | PinDrag::ResizingAnnotation { .. }
+            | PinDrag::Erasing { .. } => {
                 cx.notify();
             }
             PinDrag::None => {}
@@ -831,6 +927,7 @@ impl Render for PinWindowView {
             .when(can_drag, |el| {
                 el.window_control_area(WindowControlArea::Drag)
             })
+            .when(self.annot_mode, |el| el.cursor(self.hover_cursor))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_dismiss_action))
             .on_scroll(cx.listener(Self::handle_scroll))
@@ -1152,12 +1249,81 @@ impl Render for PinWindowView {
             );
         }
 
-        // Compact floating Liquid Glass mini toolbar while annotating a pinned image (ZERO hard dividers)
-        if self.annot_mode && is_image && !is_drawing {
+        // Selected annotation corner / endpoint resize handles while annotating a pinned image
+        if self.annot_mode && is_image {
+            let win_w = self.item.bounds.size.width.max(60.0);
             let win_h = self.item.bounds.size.height.max(60.0);
-            let bar_w = 342.0f32;
+            for (handle, hx_p, hy_p) in self.item.annotations.selected_handles() {
+                let hx = hx_p * inv_sx;
+                let hy = hy_p * inv_sy;
+                if hx >= -10.0 && hx <= win_w + 10.0 && hy >= -10.0 && hy <= win_h + 10.0 {
+                    let h_cur = match handle {
+                        AnnotationHandle::NorthWest | AnnotationHandle::SouthEast => {
+                            CursorStyle::ResizeUpLeftDownRight
+                        }
+                        AnnotationHandle::NorthEast | AnnotationHandle::SouthWest => {
+                            CursorStyle::ResizeUpRightDownLeft
+                        }
+                        AnnotationHandle::Start | AnnotationHandle::End => {
+                            CursorStyle::PointingHand
+                        }
+                    };
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(hx - 5.0))
+                            .top(px(hy - 5.0))
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(rgb(0x06B6D4))
+                            .border_2()
+                            .border_color(rgb(0xFFFFFF))
+                            .shadow(ThemeTokens::dark().control_lift_shadow())
+                            .cursor(h_cur),
+                    );
+                }
+            }
+        }
+
+        // Compact floating Liquid Glass mini toolbar while annotating a pinned image
+        // (shared Settings GlassControlPalette, ZERO hard dividers, ZERO right-end clipping)
+        if self.annot_mode && is_image && !is_drawing {
+            let win_w = self.item.bounds.size.width.max(120.0);
+            let win_h = self.item.bounds.size.height.max(60.0);
+            let pin_tools: &[(AnnotationTool, Icon)] = &[
+                (AnnotationTool::Select, Icon::MousePointer),
+                (AnnotationTool::Rect, Icon::Square),
+                (AnnotationTool::Arrow, Icon::ArrowUpRight),
+                (AnnotationTool::Brush, Icon::Pencil),
+                (AnnotationTool::Text, Icon::TypeTool),
+                (AnnotationTool::Blur, Icon::Droplet),
+                (AnnotationTool::Mosaic, Icon::GridMosaic),
+                (AnnotationTool::SolidRedact, Icon::SquareSolid),
+                (AnnotationTool::Counter, Icon::Hash),
+                (AnnotationTool::Eraser, Icon::Eraser),
+            ];
+            let max_bar_w = (win_w - 16.0).max(200.0);
+            let full_tools_w = pin_tools.len() as f32 * 26.0 + (pin_tools.len() - 1) as f32 * 2.0;
+            let full_right_w = 38.0 + 4.0 + 26.0 + 4.0 + 26.0;
+            let full_bar_w = 12.0 + full_tools_w + 8.0 + full_right_w + 4.0;
+            let compact = (max_bar_w / full_bar_w).clamp(0.72, 1.0);
+            let (btn_sz, tool_gap, right_gap, bar_px, show_badge) = if full_bar_w <= max_bar_w {
+                (26.0f32, 2.0f32, 4.0f32, 6.0f32, true)
+            } else {
+                let sz = (26.0 * compact).floor().max(20.0);
+                let show_b = max_bar_w >= 310.0;
+                (sz, 1.0f32, 2.0f32, 4.0f32, show_b)
+            };
+            let tools_w = pin_tools.len() as f32 * btn_sz + (pin_tools.len() - 1) as f32 * tool_gap;
+            let right_w = if show_badge {
+                38.0 + right_gap + btn_sz + right_gap + btn_sz
+            } else {
+                btn_sz + right_gap + btn_sz
+            };
+            let bar_w = (bar_px * 2.0 + tools_w + 6.0 + right_w + 4.0).min(max_bar_w);
             let bar_h = 36.0f32;
-            let bar_x = 8.0f32;
+            let bar_x = ((win_w - bar_w) * 0.5).max(8.0);
             let bar_y = (win_h - bar_h - 8.0).max(4.0);
             let is_dark_dock = theme.is_dark;
             let glass = self.glass.clamped();
@@ -1198,21 +1364,11 @@ impl Render for PinWindowView {
                 self.mini_dock_key = self.mini_dock_glass.is_some().then_some(dock_key);
             }
 
-            let dock_ink: Hsla = if is_dark_dock {
-                rgb(0xF8FAFC).into()
-            } else {
-                rgb(0x0F172A).into()
-            };
-            let dock_hover = if is_dark_dock {
-                rgba(0xFFFFFF1E)
-            } else {
-                rgba(0x0F172A14)
-            };
-            let dock_active_bg = if is_dark_dock {
-                rgba(0xFFFFFF30)
-            } else {
-                rgba(0xFFFFFFE0)
-            };
+            let dock_pal =
+                GlassControlPalette::resolve(is_dark_dock, glass.engine != GlassEngine::Solid);
+            let dock_ink = dock_pal.ink_primary;
+            let dock_hover = dock_pal.hover_bg;
+            let dock_active_bg = dock_pal.active_btn_bg;
             let done_bg: Hsla = if is_dark_dock {
                 rgb(0xF8FAFC).into()
             } else {
@@ -1282,33 +1438,23 @@ impl Render for PinWindowView {
             let mut row = div()
                 .relative()
                 .size_full()
-                .px(px(5.0))
+                .px(px(bar_px))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(4.0));
 
-            let mut tools_cluster = div().flex().items_center().gap(px(2.0));
-            for &(tool, ic) in &[
-                (AnnotationTool::Rect, Icon::Square),
-                (AnnotationTool::Arrow, Icon::ArrowUpRight),
-                (AnnotationTool::Brush, Icon::Pencil),
-                (AnnotationTool::Text, Icon::TypeTool),
-                (AnnotationTool::Blur, Icon::Droplet),
-                (AnnotationTool::Mosaic, Icon::GridMosaic),
-                (AnnotationTool::SolidRedact, Icon::SquareSolid),
-                (AnnotationTool::Counter, Icon::Hash),
-                (AnnotationTool::Eraser, Icon::Eraser),
-            ] {
+            let mut tools_cluster = div().flex().items_center().gap(px(tool_gap));
+            for &(tool, ic) in pin_tools {
                 let active = self.active_tool == tool;
                 tools_cluster = tools_cluster.child(
                     div()
                         .id(("pin-tool", tool as u8 as usize))
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(px(btn_sz))
+                        .h(px(btn_sz))
                         .rounded_full()
                         .bg(if active {
-                            dock_active_bg.into()
+                            dock_active_bg
                         } else {
                             gpui::transparent_black()
                         })
@@ -1321,36 +1467,33 @@ impl Render for PinWindowView {
                             v.active_tool = tool;
                             cx.notify();
                         }))
-                        .child(icon(ic, 13.5, dock_ink)),
+                        .child(icon(ic, 13.0, dock_ink)),
                 );
             }
 
-            let right_cluster = div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(
+            let mut right_cluster = div().flex().items_center().gap(px(right_gap));
+            if show_badge {
+                right_cluster = right_cluster.child(
                     div()
-                        .px(px(6.0))
+                        .w(px(38.0))
                         .h(px(22.0))
                         .rounded_full()
-                        .bg(if is_dark_dock {
-                            rgba(0x0000002E)
-                        } else {
-                            rgba(0x0F172A10)
-                        })
+                        .bg(dock_pal.track_bg)
                         .flex()
                         .items_center()
+                        .justify_center()
                         .text_size(px(10.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(dock_ink)
                         .child(size_badge),
-                )
+                );
+            }
+            right_cluster = right_cluster
                 .child(
                     div()
                         .id("pin-undo")
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(px(btn_sz))
+                        .h(px(btn_sz))
                         .rounded_full()
                         .hover(move |st| st.bg(dock_hover))
                         .flex()
@@ -1361,16 +1504,17 @@ impl Render for PinWindowView {
                             v.item.annotations.undo();
                             cx.notify();
                         }))
-                        .child(icon(Icon::Undo, 13.5, dock_ink)),
+                        .child(icon(Icon::Undo, 13.0, dock_ink)),
                 )
                 .child(
                     div()
                         .id("pin-annot-done")
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .w(px(btn_sz))
+                        .h(px(btn_sz))
                         .rounded_full()
                         .bg(done_bg)
                         .hover(move |st| st.opacity(0.88))
+                        .shadow(dock_pal.control_shadow.clone())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1378,6 +1522,7 @@ impl Render for PinWindowView {
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.annot_mode = false;
                             v.hovered_ann_id = None;
+                            v.item.annotations.selected_id = None;
                             cx.notify();
                         }))
                         .child(icon(Icon::Check, 13.0, done_ink)),

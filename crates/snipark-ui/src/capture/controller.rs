@@ -32,9 +32,12 @@ use snipark_platform::{
     write_png_to_os_clipboard,
 };
 
-use crate::capture::overlay_view::{CaptureOverlayView, CaptureSessionState};
+use crate::capture::overlay_view::{CaptureOverlayView, CaptureSessionState, EDITOR_GLASS_PAD};
 use crate::capture::pin_view::PinWindowView;
-use crate::capture::scroll_hud_view::{ScrollFrameView, ScrollPreviewView, ScrollToolbarView};
+use crate::capture::scroll_hud_view::{
+    SCROLL_TOOLBAR_GLASS_PAD, ScrollFrameView, ScrollPreviewView, ScrollToolbarView,
+    compute_scroll_toolbar_pill_size,
+};
 use crate::shared::theme::ThemeTokens;
 use crate::shared::translation::{
     InlineTranslationState, SharedTranslator, format_translation_error,
@@ -143,7 +146,7 @@ struct ScrollPreviewEntry {
 
 struct ScrollToolbarEntry {
     handle: AnyWindowHandle,
-    _view: Entity<ScrollToolbarView>,
+    view: Entity<ScrollToolbarView>,
 }
 
 /// Manages per-monitor fullscreen screenshot overlays, scrolling stitching loops,
@@ -161,6 +164,8 @@ pub struct CaptureCoordinator {
     pub glass: GlassSettings,
 
     overlays: Vec<OverlayWindowEntry>,
+    active_session: Option<Entity<CaptureSessionState>>,
+    refresh_in_flight: bool,
     pending_overlay_opens: usize,
     pins: HashMap<PinId, PinWindowEntry>,
     next_pin_id: u64,
@@ -201,6 +206,8 @@ impl CaptureCoordinator {
             theme_mode,
             glass,
             overlays: Vec::new(),
+            active_session: None,
+            refresh_in_flight: false,
             pending_overlay_opens: 0,
             pins: HashMap::new(),
             next_pin_id: 1,
@@ -328,6 +335,8 @@ impl CaptureCoordinator {
                 None,
             )
         });
+        self.active_session = Some(session.clone());
+        self.refresh_in_flight = false;
 
         for (idx, (display_id, disp_phys, disp_logical)) in
             display_open_specs.into_iter().enumerate()
@@ -381,6 +390,7 @@ impl CaptureCoordinator {
                         session_for_view,
                         idx,
                         image_rect,
+                        None,
                         cx,
                     )
                 });
@@ -436,16 +446,27 @@ impl CaptureCoordinator {
         }
     }
 
-    /// Recaptures fresh desktop pixels behind all active screenshot overlays (single click or
-    /// continuous hold-to-refresh) while preserving the current selection, corner radius, aspect
-    /// lock, drop shadow, and every drawn annotation.
-    pub fn refresh_overlay_displays(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(first_entry) = self.overlays.first() else {
-            return false;
+    /// Asynchronously recaptures fresh desktop pixels behind all active screenshot overlays
+    /// (single click or continuous hold-to-refresh) while preserving the current selection,
+    /// corner radius, aspect lock, drop shadow, and every drawn annotation.
+    ///
+    /// Strictly non-reentrant: NEVER reads any `Entity<CaptureOverlayView>` synchronously (uses
+    /// `self.active_session`), runs OS `BitBlt`/`DwmFlush` off the UI thread on
+    /// `background_executor`, guards overlapping calls with `refresh_in_flight`, and updates each
+    /// overlay texture via `cx.defer`.
+    pub fn request_refresh_overlay_displays(
+        &mut self,
+        continuous_hold: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refresh_in_flight || self.overlays.is_empty() {
+            return;
+        }
+        let Some(session) = self.active_session.clone() else {
+            return;
         };
-        let session = first_entry.view.read(cx).session_entity();
         if session.read(cx).editor_only {
-            return false;
+            return;
         }
 
         let mut exclude_tokens = if self.settings.exclude_snipark_windows {
@@ -459,55 +480,75 @@ impl CaptureCoordinator {
             }
         }
 
-        let Ok(fresh_displays) = self.capture_port.capture_all_displays(&exclude_tokens) else {
-            return false;
-        };
-        if fresh_displays.is_empty() {
-            return false;
-        }
+        self.refresh_in_flight = true;
+        let expected_epoch = self.overlay_epoch;
+        let port = self.capture_port.clone();
+        let bg_task = cx
+            .background_executor()
+            .spawn(async move { port.capture_all_displays(&exclude_tokens) });
 
-        let mut updated = false;
-        session.update(cx, |s, cx| {
-            for (i, meta) in s.displays.iter_mut().enumerate() {
-                let matched = fresh_displays
-                    .iter()
-                    .find(|f| f.physical_bounds == meta.physical_bounds)
-                    .or_else(|| fresh_displays.get(i));
-                if let Some(fresh) = matched {
-                    let next_arc = Arc::new(fresh.image.clone());
-                    meta.image = next_arc.clone();
-                    if let Some(pair) = s.display_pairs.get_mut(i) {
-                        pair.1 = next_arc;
-                    }
-                    updated = true;
+        cx.spawn(async move |this, cx| {
+            let fresh_res = bg_task.await;
+            let _ = this.update(cx, |c, cx| {
+                c.refresh_in_flight = false;
+                if c.overlay_epoch != expected_epoch {
+                    return;
                 }
-            }
-            if updated {
-                s.refresh_count = s.refresh_count.wrapping_add(1);
-                s.magnifier_last_px = None;
-                let cur = s.cursor_phys;
-                s.update_magnifier_at(cur);
-                cx.notify();
-            }
-        });
+                let Ok(fresh_displays) = fresh_res else {
+                    return;
+                };
+                if fresh_displays.is_empty() {
+                    return;
+                }
+                let Some(session) = c.active_session.clone() else {
+                    return;
+                };
 
-        if !updated {
-            return false;
-        }
-
-        let targets: Vec<(AnyWindowHandle, Entity<CaptureOverlayView>)> = self
-            .overlays
-            .iter()
-            .map(|e| (e.handle, e.view.clone()))
-            .collect();
-        for (handle, view) in targets {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |v, cx| v.reload_display_image(window, cx));
+                let mut updated = false;
+                session.update(cx, |s, cx| {
+                    for (i, meta) in s.displays.iter_mut().enumerate() {
+                        let matched = fresh_displays
+                            .iter()
+                            .find(|f| f.physical_bounds == meta.physical_bounds)
+                            .or_else(|| fresh_displays.get(i));
+                        if let Some(fresh) = matched {
+                            let next_arc = Arc::new(fresh.image.clone());
+                            meta.image = next_arc.clone();
+                            if let Some(pair) = s.display_pairs.get_mut(i) {
+                                pair.1 = next_arc;
+                            }
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        s.refresh_count = s.refresh_count.wrapping_add(1);
+                        s.magnifier_last_px = None;
+                        let cur = s.cursor_phys;
+                        s.update_magnifier_at(cur);
+                        s.set_refresh_hud(continuous_hold);
+                        cx.notify();
+                    }
                 });
+
+                if !updated {
+                    return;
+                }
+
+                let targets: Vec<(AnyWindowHandle, Entity<CaptureOverlayView>)> = c
+                    .overlays
+                    .iter()
+                    .map(|e| (e.handle, e.view.clone()))
+                    .collect();
+                for (handle, view) in targets {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |v, cx| v.reload_display_image(window, cx));
+                        });
+                    });
+                }
             });
-        }
-        true
+        })
+        .detach();
     }
 
     /// Opens the annotation/export editor directly on an existing or stitched image (`G07`).
@@ -530,20 +571,71 @@ impl CaptureCoordinator {
         cx: &mut Context<Self>,
     ) {
         self.close_overlay_windows_only(cx);
+        let pad = EDITOR_GLASS_PAD;
+        let header_h = 38.0f32;
+        let dock_zone_h = 114.0f32;
+        let side_pad = 24.0f32;
+
+        // Query active monitor logical bounds & DPI so the editor window centers nicely and grabs
+        // a real desktop backdrop for its Settings-grade frosted Liquid Glass surface (zero black box!).
+        let exclude_tokens = if self.settings.exclude_snipark_windows {
+            (self.callbacks.exclude_tokens_provider)(cx)
+        } else {
+            Vec::new()
+        };
+        let active_mon = self
+            .capture_port
+            .capture_all_displays(&exclude_tokens)
+            .ok()
+            .and_then(|mut d| (!d.is_empty()).then(|| d.remove(0)));
+
+        let (mon_logical, mon_scale) = active_mon
+            .as_ref()
+            .map(|d| (d.logical_bounds, d.scale_factor.max(1.0)))
+            .unwrap_or((Rect::new(0.0, 0.0, 1440.0, 900.0), 1.0));
+
+        let max_card_w = (mon_logical.size.width - 72.0).clamp(640.0, 1260.0);
+        let max_card_h = (mon_logical.size.height - 72.0).clamp(400.0, 880.0);
+        let max_canvas_w = (max_card_w - side_pad * 2.0).max(240.0);
+        let max_canvas_h = (max_card_h - header_h - dock_zone_h - 12.0).max(160.0);
+
         let img_w = image.width.max(1) as f32;
         let img_h = image.height.max(1) as f32;
-        let max_canvas_w = 1240.0f32;
-        let max_canvas_h = 740.0f32;
         let fit = (max_canvas_w / img_w).min(max_canvas_h / img_h).min(1.0);
         let canvas_w = (img_w * fit).round().max(120.0);
         let canvas_h = (img_h * fit).round().max(90.0);
-        let win_w = (canvas_w + 48.0).clamp(800.0, 1340.0);
-        let win_h = (canvas_h + 112.0).clamp(360.0, 880.0);
-        let img_origin_x = ((win_w - canvas_w) * 0.5).round();
-        let img_origin_y = 20.0f32;
+
+        // Card width always fits BOTH the canvas AND the full editor Liquid Glass dock without clipping.
+        let card_w = (canvas_w + side_pad * 2.0).clamp(620.0, max_card_w);
+        let card_h = (canvas_h + header_h + dock_zone_h + 12.0).clamp(380.0, max_card_h);
+        let win_w = card_w + pad * 2.0;
+        let win_h = card_h + pad * 2.0;
+        let win_x = (mon_logical.left() + (mon_logical.size.width - win_w) * 0.5)
+            .round()
+            .max(mon_logical.left() + 8.0);
+        let win_y = (mon_logical.top() + (mon_logical.size.height - win_h) * 0.5)
+            .round()
+            .max(mon_logical.top() + 8.0);
+        let win_rect = Rect::new(win_x, win_y, win_w, win_h);
+
+        let img_origin_x = pad + ((card_w - canvas_w) * 0.5).round();
+        let img_origin_y = pad + header_h + 6.0;
         let image_rect = Rect::new(img_origin_x, img_origin_y, canvas_w, canvas_h);
 
-        let win_rect = Rect::new(80.0, 60.0, win_w, win_h);
+        // Crop real desktop pixels behind `win_rect` from active monitor snapshot for Liquid Glass.
+        let editor_backdrop = active_mon.and_then(|mon| {
+            let rel_x = ((win_x - mon.logical_bounds.left()) * mon.scale_factor).round() as i32;
+            let rel_y = ((win_y - mon.logical_bounds.top()) * mon.scale_factor).round() as i32;
+            let crop_w = (win_w * mon.scale_factor).round().max(16.0) as u32;
+            let crop_h = (win_h * mon.scale_factor).round().max(16.0) as u32;
+            let clamped = PixelRect::new(rel_x, rel_y, crop_w, crop_h)
+                .clamp_within(PixelRect::new(0, 0, mon.image.width, mon.image.height));
+            (!clamped.is_empty())
+                .then(|| mon.image.crop(clamped).ok())
+                .flatten()
+                .map(Arc::new)
+        });
+
         let phys_bounds = PixelRect::new(0, 0, image.width, image.height);
         let snap = DisplaySnapshot {
             id: "editor".into(),
@@ -568,6 +660,9 @@ impl CaptureCoordinator {
                 source_ref,
             )
         });
+        self.active_session = Some(session.clone());
+        self.refresh_in_flight = false;
+
         let bounds = Bounds {
             origin: GpuiPoint {
                 x: px(win_rect.origin.x),
@@ -588,7 +683,7 @@ impl CaptureCoordinator {
             is_movable: true,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
         let coord = cx.entity();
@@ -599,7 +694,7 @@ impl CaptureCoordinator {
             let raw_token = if let Ok(raw) = HasWindowHandle::window_handle(window) {
                 let raw_handle = raw.as_raw();
                 configure_capture_overlay_window(raw_handle);
-                position_floating_window(raw_handle, win_rect, window.scale_factor());
+                position_floating_window(raw_handle, win_rect, mon_scale);
                 window.bounds_changed(cx);
                 if defer_show {
                     prepare_cloaked_floating_window(raw_handle);
@@ -608,8 +703,9 @@ impl CaptureCoordinator {
             } else {
                 0
             };
-            let view =
-                cx.new(|cx| CaptureOverlayView::new(coord.clone(), session, 0, image_rect, cx));
+            let view = cx.new(|cx| {
+                CaptureOverlayView::new(coord.clone(), session, 0, image_rect, editor_backdrop, cx)
+            });
             view.read(cx).focus_handle(cx).focus(window, cx);
             let handle = gpui::Window::window_handle(window);
             let still_active = coord.update(cx, |c, _| {
@@ -666,6 +762,8 @@ impl CaptureCoordinator {
     fn close_overlay_windows_only(&mut self, cx: &mut Context<Self>) {
         self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
         self.pending_overlay_opens = 0;
+        self.active_session = None;
+        self.refresh_in_flight = false;
         let drained = std::mem::take(&mut self.overlays);
         for entry in drained {
             let h = entry.handle;
@@ -700,8 +798,10 @@ impl CaptureCoordinator {
         }
         if let Some(tb) = self.scroll_toolbar.take() {
             let h = tb.handle;
+            let view = tb.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, _| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
                 });
             });
@@ -1226,19 +1326,23 @@ impl CaptureCoordinator {
         let max_preview_win_w = (display_logical.size.width - 48.0).clamp(220.0, 1200.0);
         let max_preview_win_h = (display_logical.size.height - 48.0).clamp(180.0, 960.0);
 
-        // PixPin-style horizontal toolbar anchored directly below the capture frame.
-        let tb_w = 564.0f32.min((display_logical.size.width - 16.0).max(400.0));
-        let tb_h = 40.0f32;
+        // Unified Liquid Glass horizontal toolbar anchored directly below the capture frame,
+        // padded by `SCROLL_TOOLBAR_GLASS_PAD` for smooth outer elevation shadow & zero clipping.
+        let (pill_w_pref, pill_h_pref) = compute_scroll_toolbar_pill_size(self.locale);
+        let pad = SCROLL_TOOLBAR_GLASS_PAD;
+        let max_tb_w = (display_logical.size.width - 8.0).max(400.0);
+        let tb_w = (pill_w_pref + pad * 2.0).min(max_tb_w);
+        let tb_h = pill_h_pref + pad * 2.0;
         let tb_x = (logical_rect.left() + (logical_rect.size.width - tb_w) * 0.5).clamp(
-            display_logical.left() + 8.0,
-            (display_logical.right() - tb_w - 8.0).max(display_logical.left() + 8.0),
+            display_logical.left() + 4.0,
+            (display_logical.right() - tb_w - 4.0).max(display_logical.left() + 4.0),
         );
-        let tb_y = if logical_rect.bottom() + 10.0 + tb_h <= display_logical.bottom() - 8.0 {
-            logical_rect.bottom() + 10.0
-        } else if logical_rect.top() - 10.0 - tb_h >= display_logical.top() + 8.0 {
-            logical_rect.top() - 10.0 - tb_h
+        let tb_y = if logical_rect.bottom() + 10.0 - pad + tb_h <= display_logical.bottom() - 4.0 {
+            logical_rect.bottom() + 10.0 - pad
+        } else if logical_rect.top() - 10.0 + pad - tb_h >= display_logical.top() + 4.0 {
+            logical_rect.top() - 10.0 + pad - tb_h
         } else {
-            (display_logical.bottom() - tb_h - 12.0).max(display_logical.top() + 8.0)
+            (display_logical.bottom() - tb_h - 4.0).max(display_logical.top() + 4.0)
         };
         let tb_rect = Rect::new(tb_x, tb_y, tb_w, tb_h);
 
@@ -1496,7 +1600,21 @@ impl CaptureCoordinator {
         )
         .detach();
 
-        // 3. Open separate PixPin-style horizontal floating toolbar directly below the frame.
+        // 3. Open separate Liquid Glass horizontal floating toolbar directly below the frame.
+        let tb_phys = PixelRect::new(
+            (tb_rect.origin.x * scale_factor).round() as i32,
+            (tb_rect.origin.y * scale_factor).round() as i32,
+            (tb_rect.size.width * scale_factor).round().max(16.0) as u32,
+            (tb_rect.size.height * scale_factor).round().max(16.0) as u32,
+        );
+        let tb_backdrop = self
+            .capture_port
+            .capture_screen_pixel_rect(tb_phys)
+            .ok()
+            .map(Arc::new);
+        let tb_theme_mode = self.theme_mode;
+        let tb_glass = self.glass;
+
         let tb_bounds = Bounds {
             origin: GpuiPoint {
                 x: px(tb_rect.origin.x),
@@ -1538,11 +1656,14 @@ impl CaptureCoordinator {
                     ScrollToolbarView::new(
                         coord_tb.clone(),
                         locale,
+                        tb_theme_mode,
+                        tb_glass,
                         init_w,
                         init_h,
                         tb_rect,
                         display_logical,
                         scale_factor,
+                        tb_backdrop,
                         cx,
                     )
                 });
@@ -1551,7 +1672,7 @@ impl CaptureCoordinator {
                     if c.scroll_epoch == expected_scroll_epoch {
                         c.scroll_toolbar = Some(ScrollToolbarEntry {
                             handle,
-                            _view: view.clone(),
+                            view: view.clone(),
                         });
                         true
                     } else {

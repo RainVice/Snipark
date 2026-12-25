@@ -8,8 +8,9 @@ pub mod scroll_stitch;
 pub mod selection;
 
 pub use annotation::{
-    AdjustedAnnotationSize, AnnotationDocument, AnnotationId, AnnotationItem, AnnotationKind,
-    AnnotationTool, AnnotationToolGroup, DEFAULT_PALETTE, RgbaColor, ToolSizeMemory,
+    AdjustedAnnotationSize, AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem,
+    AnnotationKind, AnnotationTool, AnnotationToolGroup, DEFAULT_PALETTE, RgbaColor,
+    ToolSizeMemory,
 };
 pub use model::{
     CaptureError, CaptureMode, DisplaySnapshot, PermissionState, PixelBuffer, PixelRect,
@@ -33,4 +34,4 @@ pub use scroll_stitch::{
     StitchStepOutcome, adaptive_scroll_notches, compute_scroll_preview_window_size,
     frame_motion_diff,
 };
-pub use selection::{ResizeHandle, SelectionState, hit_test_window_stack};
+pub use selection::{ResizeHandle, SelectionState, frontmost_window_at, hit_test_window_stack};

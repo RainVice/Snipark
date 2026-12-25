@@ -1,5 +1,6 @@
 pub mod config_store;
 pub mod event_wake;
+pub mod glass_controls;
 pub mod icons;
 pub mod liquid_glass;
 pub mod rich_text;
