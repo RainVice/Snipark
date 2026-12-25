@@ -7,11 +7,12 @@ use gpui::{
     Subscription, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
-    AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, DEFAULT_PALETTE,
-    DisplaySnapshot, OcrResult, PixelBuffer, PixelRect, RgbaColor, SelectionState, WindowSnapRect,
-    composite_virtual_pixel_rect, compute_blur_preview_blocks, compute_mosaic_blocks,
-    compute_mosaic_stroke_blocks, extract_magnifier_callout_patch, extract_virtual_magnifier_patch,
-    flatten_annotations, hit_test_window_stack,
+    AnnotationDocument, AnnotationItem, AnnotationKind, AnnotationTool, AnnotationToolGroup,
+    DEFAULT_PALETTE, DisplaySnapshot, OcrResult, PixelBuffer, PixelRect, RgbaColor, SelectionState,
+    SpotlightHole, WindowSnapRect, composite_virtual_pixel_rect, compute_blur_preview_blocks,
+    compute_mosaic_blocks, compute_mosaic_stroke_blocks, compute_spotlight_veil_rects,
+    extract_magnifier_callout_patch, extract_virtual_magnifier_patch, flatten_annotations,
+    hit_test_window_stack,
 };
 use snipark_domain::{CaptureSettings, EntryId, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
@@ -120,6 +121,9 @@ pub struct CaptureSessionState {
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
     pub mosaic_brush_mode: bool,
+    pub magnifier_zoom: f32,
+    pub group_last_tool: [AnnotationTool; 8],
+    pub open_tool_dropdown: Option<AnnotationToolGroup>,
     pub annotations: AnnotationDocument,
     drag: OverlayDrag,
     pub draft_item: Option<AnnotationItem>,
@@ -176,6 +180,17 @@ impl CaptureSessionState {
         if editor_only {
             selection.select_all_displays();
         }
+        let mut group_last_tool = [
+            AnnotationToolGroup::Select.default_tool(),
+            AnnotationToolGroup::Shapes.default_tool(),
+            AnnotationToolGroup::Draw.default_tool(),
+            AnnotationToolGroup::Lines.default_tool(),
+            AnnotationToolGroup::Text.default_tool(),
+            AnnotationToolGroup::Redact.default_tool(),
+            AnnotationToolGroup::Counter.default_tool(),
+            AnnotationToolGroup::Eraser.default_tool(),
+        ];
+        group_last_tool[initial_tool.group().index()] = initial_tool;
 
         let mut state = Self {
             displays: metas,
@@ -198,6 +213,9 @@ impl CaptureSessionState {
             shape_filled: false,
             spotlight_ellipse: false,
             mosaic_brush_mode: false,
+            magnifier_zoom: 2.0,
+            group_last_tool,
+            open_tool_dropdown: None,
             annotations: AnnotationDocument::new(),
             drag: OverlayDrag::None,
             draft_item: None,
@@ -369,7 +387,7 @@ impl CaptureSessionState {
                 y0: start.1,
                 x1: cur.0,
                 y1: cur.1,
-                zoom: 2.0,
+                zoom: self.magnifier_zoom,
             },
             AnnotationTool::Brush => AnnotationKind::Brush {
                 points: pts.to_vec(),
@@ -430,6 +448,9 @@ pub struct AnnotationViewport {
     pub scale_y: f32,
     pub source_origin_x: f32,
     pub source_origin_y: f32,
+    /// Optional UI-space clip bounds `(left, top, right, bottom)` for Spotlight dimming
+    /// (matches active selection rectangle so spotlights never double-dim outside selection).
+    pub clip_bounds: Option<(f32, f32, f32, f32)>,
 }
 
 /// Shared vector preview renderer reused identically by Screenshot Overlay and Pin Window inline annotation.
@@ -451,12 +472,13 @@ pub fn paint_annotation_items(
         scale_y,
         source_origin_x,
         source_origin_y,
+        clip_bounds,
     } = viewport;
     let to_ui = |ix: f32, iy: f32| -> GpuiPoint<Pixels> {
         point(px(origin_x + ix * scale_x), px(origin_y + iy * scale_y))
     };
 
-    // 1. Paint Spotlight dimming veil first when any spotlight annotation exists.
+    // 1. Paint exact geometric Spotlight dimming veil (0.000px offset for any number of rect/ellipse spotlights).
     let spotlights: Vec<(f32, f32, f32, f32, bool, RgbaColor, f32)> = items
         .iter()
         .chain(draft)
@@ -475,74 +497,35 @@ pub fn paint_annotation_items(
         let win_sz = window.viewport_size();
         let vw = win_sz.width.as_f32();
         let vh = win_sz.height.as_f32();
+        let (clip_l, clip_t, clip_r, clip_b) = clip_bounds
+            .map(|(l, t, r, b)| {
+                (
+                    l.clamp(0.0, vw),
+                    t.clamp(0.0, vh),
+                    r.clamp(0.0, vw),
+                    b.clamp(0.0, vh),
+                )
+            })
+            .unwrap_or((0.0, 0.0, vw, vh));
         let veil = rgba(0x00000094);
-        if spotlights.len() == 1 && !spotlights[0].4 {
-            let (x0, y0, x1, y1, _, _, _) = spotlights[0];
-            let l = (origin_x + x0.min(x1) * scale_x).clamp(0.0, vw);
-            let t = (origin_y + y0.min(y1) * scale_y).clamp(0.0, vh);
-            let r = (origin_x + x0.max(x1) * scale_x).clamp(l, vw);
-            let b = (origin_y + y0.max(y1) * scale_y).clamp(t, vh);
-            if t > 0.0 {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(vw), px(t))),
-                    veil,
-                ));
-            }
-            if b < vh {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(0.0), px(b)), gpui::size(px(vw), px(vh - b))),
-                    veil,
-                ));
-            }
-            if l > 0.0 {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(0.0), px(t)), gpui::size(px(l), px(b - t))),
-                    veil,
-                ));
-            }
-            if r < vw {
-                window.paint_quad(gpui::fill(
-                    Bounds::new(point(px(r), px(t)), gpui::size(px(vw - r), px(b - t))),
-                    veil,
-                ));
-            }
-        } else {
-            // Coarse grid veil excluding union of all rect/ellipse spotlights
-            let grid = 32usize;
-            let cw = (vw / grid as f32).max(4.0);
-            let ch = (vh / grid as f32).max(4.0);
-            for gy in 0..grid {
-                let uy = gy as f32 * ch;
-                let py_px = (uy + ch * 0.5 - origin_y) / scale_y.max(1e-4);
-                for gx in 0..grid {
-                    let ux = gx as f32 * cw;
-                    let px_px = (ux + cw * 0.5 - origin_x) / scale_x.max(1e-4);
-                    let inside = spotlights.iter().any(|&(x0, y0, x1, y1, ellipse, _, _)| {
-                        let lx = x0.min(x1);
-                        let rx = x0.max(x1);
-                        let ty = y0.min(y1);
-                        let by = y0.max(y1);
-                        if ellipse {
-                            let cx = (lx + rx) * 0.5;
-                            let cy = (ty + by) * 0.5;
-                            let rad_x = ((rx - lx) * 0.5).max(1.0);
-                            let rad_y = ((by - ty) * 0.5).max(1.0);
-                            ((px_px - cx) / rad_x).powi(2) + ((py_px - cy) / rad_y).powi(2) <= 1.0
-                        } else {
-                            px_px >= lx && px_px <= rx && py_px >= ty && py_px <= by
-                        }
-                    });
-                    if !inside {
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                point(px(ux), px(uy)),
-                                gpui::size(px(cw + 0.5), px(ch + 0.5)),
-                            ),
-                            veil,
-                        ));
-                    }
-                }
-            }
+        let holes: Vec<SpotlightHole> = spotlights
+            .iter()
+            .map(|&(x0, y0, x1, y1, ellipse, _, _)| SpotlightHole {
+                left: origin_x + x0.min(x1) * scale_x,
+                top: origin_y + y0.min(y1) * scale_y,
+                right: origin_x + x0.max(x1) * scale_x,
+                bottom: origin_y + y0.max(y1) * scale_y,
+                ellipse,
+            })
+            .collect();
+        for rect in compute_spotlight_veil_rects(clip_l, clip_t, clip_r, clip_b, &holes) {
+            window.paint_quad(gpui::fill(
+                Bounds::new(
+                    point(px(rect.left), px(rect.top)),
+                    gpui::size(px(rect.width), px(rect.height)),
+                ),
+                veil,
+            ));
         }
         for &(x0, y0, x1, y1, ellipse, color, stroke) in &spotlights {
             let col: Hsla = rgba((color.to_u32_rgb() << 8) | u32::from(color.a)).into();
@@ -1270,6 +1253,19 @@ impl CaptureOverlayView {
             }
         }
 
+        // Clicking outside an open tool dropdown closes it first without accidentally drawing.
+        let closed_dropdown = self.session.update(cx, |s, cx| {
+            if s.open_tool_dropdown.take().is_some() {
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        if closed_dropdown {
+            return;
+        }
+
         // Clicking outside an open inline text box commits any typed text first.
         let pending_text = self.session.read(cx).pending_text_pos.is_some();
         if pending_text {
@@ -1504,7 +1500,10 @@ impl CaptureOverlayView {
 
     fn dismiss_step(&mut self, cx: &mut Context<Self>) {
         let should_close_all = self.session.update(cx, |s, cx| {
-            if !s.polyline_points.is_empty() {
+            if s.open_tool_dropdown.take().is_some() {
+                cx.notify();
+                false
+            } else if !s.polyline_points.is_empty() {
                 s.polyline_points.clear();
                 s.draft_item = None;
                 cx.notify();
@@ -1776,11 +1775,94 @@ impl CaptureOverlayView {
             }
             s.annot_mode = true;
             s.active_tool = tool;
+            s.group_last_tool[tool.group().index()] = tool;
+            s.open_tool_dropdown = None;
             cx.notify();
         });
         self.coordinator.update(cx, |c, _| {
             c.last_tool = tool;
         });
+    }
+
+    fn click_tool_group(
+        &mut self,
+        group: AnnotationToolGroup,
+        toggle_dropdown_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = self.display_scale_factor;
+        let selected_tool = self.session.update(cx, |s, cx| {
+            let remembered = s.group_last_tool[group.index()];
+            let already_active = s.annot_mode && s.active_tool.group() == group;
+            if group.has_dropdown() && (toggle_dropdown_only || already_active) {
+                if !s.annot_mode {
+                    s.annot_mode = true;
+                    s.active_tool = remembered;
+                }
+                s.open_tool_dropdown = if s.open_tool_dropdown == Some(group) {
+                    None
+                } else {
+                    Some(group)
+                };
+                cx.notify();
+                return Some(s.active_tool);
+            }
+            if !s.polyline_points.is_empty() && remembered != AnnotationTool::Polyline {
+                s.commit_polyline(scale);
+            }
+            s.annot_mode = true;
+            s.active_tool = remembered;
+            s.open_tool_dropdown = None;
+            cx.notify();
+            Some(remembered)
+        });
+        if let Some(tool) = selected_tool {
+            self.coordinator.update(cx, |c, _| {
+                c.last_tool = tool;
+            });
+        }
+    }
+}
+
+fn tool_icon(tool: AnnotationTool) -> Icon {
+    match tool {
+        AnnotationTool::Select => Icon::MousePointer,
+        AnnotationTool::Rect => Icon::Square,
+        AnnotationTool::Ellipse => Icon::Circle,
+        AnnotationTool::Spotlight => Icon::Lightbulb,
+        AnnotationTool::Arrow => Icon::ArrowUpRight,
+        AnnotationTool::Line => Icon::Minus,
+        AnnotationTool::Polyline => Icon::Polyline,
+        AnnotationTool::Magnifier => Icon::Search,
+        AnnotationTool::Brush => Icon::Pencil,
+        AnnotationTool::Highlighter => Icon::Highlighter,
+        AnnotationTool::Text => Icon::TypeTool,
+        AnnotationTool::Blur => Icon::Droplet,
+        AnnotationTool::Mosaic => Icon::GridMosaic,
+        AnnotationTool::SolidRedact => Icon::SquareSolid,
+        AnnotationTool::Counter => Icon::Hash,
+        AnnotationTool::Eraser => Icon::Eraser,
+    }
+}
+
+fn tool_label_key(tool: AnnotationTool) -> TextKey {
+    match tool {
+        AnnotationTool::Select => TextKey::CaptureToolSelect,
+        AnnotationTool::Rect => TextKey::CaptureToolRect,
+        AnnotationTool::Ellipse => TextKey::CaptureToolEllipse,
+        AnnotationTool::Spotlight => TextKey::CaptureToolSpotlight,
+        AnnotationTool::Arrow => TextKey::CaptureToolArrow,
+        AnnotationTool::Line => TextKey::CaptureToolLine,
+        AnnotationTool::Polyline => TextKey::CaptureToolPolyline,
+        AnnotationTool::Magnifier => TextKey::CaptureToolMagnifier,
+        AnnotationTool::Brush => TextKey::CaptureToolBrush,
+        AnnotationTool::Highlighter => TextKey::CaptureToolHighlighter,
+        AnnotationTool::Text => TextKey::CaptureToolText,
+        AnnotationTool::Blur => TextKey::CaptureToolBlur,
+        AnnotationTool::Mosaic => TextKey::CaptureToolMosaic,
+        AnnotationTool::SolidRedact => TextKey::CaptureToolRedact,
+        AnnotationTool::Counter => TextKey::CaptureToolCounter,
+        AnnotationTool::Eraser => TextKey::CaptureToolEraser,
     }
 }
 
@@ -1817,6 +1899,9 @@ impl Render for CaptureOverlayView {
         let shape_filled = s.shape_filled;
         let spotlight_ellipse = s.spotlight_ellipse;
         let mosaic_brush_mode = s.mosaic_brush_mode;
+        let magnifier_zoom = s.magnifier_zoom;
+        let group_last_tool = s.group_last_tool;
+        let open_tool_dropdown = s.open_tool_dropdown;
         let can_undo = s.annotations.can_undo();
         let can_redo = s.annotations.can_redo();
         let has_selected_ann = s.annotations.selected_id.is_some();
@@ -2045,6 +2130,22 @@ impl Render for CaptureOverlayView {
         let canvas_oy = img_rect.top() - disp_phys.y as f32 * inv_sy;
         let src_ox = disp_phys.x as f32;
         let src_oy = disp_phys.y as f32;
+        let spotlight_clip = if self.editor_only {
+            (
+                img_rect.left(),
+                img_rect.top(),
+                img_rect.right(),
+                img_rect.bottom(),
+            )
+        } else if let Some(vis_phys) = sel_phys_opt.and_then(|s| s.intersection(disp_phys)) {
+            let l = phys_to_ui_x(vis_phys.x as f32).clamp(0.0, win_w);
+            let t_y = phys_to_ui_y(vis_phys.y as f32).clamp(0.0, win_h);
+            let ri = phys_to_ui_x(vis_phys.right() as f32).clamp(l, win_w);
+            let b = phys_to_ui_y(vis_phys.bottom() as f32).clamp(t_y, win_h);
+            (l, t_y, ri, b)
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         root = root.child(
             canvas(
                 |_, _, _| (),
@@ -2061,6 +2162,7 @@ impl Render for CaptureOverlayView {
                             scale_y: inv_sy,
                             source_origin_x: src_ox,
                             source_origin_y: src_oy,
+                            clip_bounds: Some(spotlight_clip),
                         },
                         Some(src_pixels.as_ref()),
                     );
@@ -2300,8 +2402,8 @@ impl Render for CaptureOverlayView {
             root = root.child(loupe);
         }
 
-        // 5. Floating PixPin-style two-tier annotation + action toolbar (hidden during drags,
-        //    rendered ONCE on the anchor monitor containing the selection's bottom-right edge)
+        // 5. Floating PixPin-style grouped annotation toolbar + real floating tool dropdown list +
+        //    contextual segmented property bar (hidden during drags, rendered ONCE on anchor monitor)
         if !is_dragging
             && let Some(sel_phys) = sel_phys_opt
             && sel_phys.width >= 24
@@ -2313,8 +2415,9 @@ impl Render for CaptureOverlayView {
             let sel_r = phys_to_ui_x(vis.right() as f32);
             let sel_t = phys_to_ui_y(vis.y as f32);
             let sel_b = phys_to_ui_y(vis.bottom() as f32);
+            let dark_tokens = ThemeTokens::dark();
 
-            let tb_w = 780.0f32.min((win_w - 16.0).max(360.0));
+            let tb_w = 626.0f32.min((win_w - 16.0).max(380.0));
             let tb_x = if self.editor_only {
                 ((win_w - tb_w) * 0.5).max(8.0)
             } else {
@@ -2322,7 +2425,7 @@ impl Render for CaptureOverlayView {
                     .max(sel_l)
                     .clamp(8.0, (win_w - tb_w - 8.0).max(8.0))
             };
-            let tb_h = if annot_mode { 76.0 } else { 38.0 };
+            let tb_h = if annot_mode { 80.0 } else { 40.0 };
             let tb_y = if self.editor_only {
                 (win_h - tb_h - 10.0).max(8.0)
             } else if sel_b + 8.0 + tb_h <= win_h {
@@ -2339,141 +2442,168 @@ impl Render for CaptureOverlayView {
                 .top(px(tb_y))
                 .w(px(tb_w))
                 .rounded(px(10.0))
-                .bg(rgba(0x141923EA))
+                .bg(rgba(0x141923F2))
                 .border_1()
-                .border_color(rgba(0xFFFFFF26))
-                .p(px(5.0))
+                .border_color(rgba(0xFFFFFF2A))
+                .shadow(dark_tokens.popover_shadow())
+                .px(px(6.0))
+                .py(px(5.0))
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-            let tools: &[(AnnotationTool, Icon, TextKey)] = &[
-                (
-                    AnnotationTool::Select,
-                    Icon::MousePointer,
-                    TextKey::CaptureToolSelect,
-                ),
-                (AnnotationTool::Rect, Icon::Square, TextKey::CaptureToolRect),
-                (
-                    AnnotationTool::Ellipse,
-                    Icon::Circle,
-                    TextKey::CaptureToolEllipse,
-                ),
-                (
-                    AnnotationTool::Spotlight,
-                    Icon::Lightbulb,
-                    TextKey::CaptureToolSpotlight,
-                ),
-                (
-                    AnnotationTool::Arrow,
-                    Icon::ArrowUpRight,
-                    TextKey::CaptureToolArrow,
-                ),
-                (AnnotationTool::Line, Icon::Minus, TextKey::CaptureToolLine),
-                (
-                    AnnotationTool::Polyline,
-                    Icon::Polyline,
-                    TextKey::CaptureToolPolyline,
-                ),
-                (
-                    AnnotationTool::Magnifier,
-                    Icon::Search,
-                    TextKey::CaptureToolMagnifier,
-                ),
-                (
-                    AnnotationTool::Brush,
-                    Icon::Pencil,
-                    TextKey::CaptureToolBrush,
-                ),
-                (
-                    AnnotationTool::Highlighter,
-                    Icon::Highlighter,
-                    TextKey::CaptureToolHighlighter,
-                ),
-                (
-                    AnnotationTool::Text,
-                    Icon::TypeTool,
-                    TextKey::CaptureToolText,
-                ),
-                (
-                    AnnotationTool::Blur,
-                    Icon::Droplet,
-                    TextKey::CaptureToolBlur,
-                ),
-                (
-                    AnnotationTool::Mosaic,
-                    Icon::GridMosaic,
-                    TextKey::CaptureToolMosaic,
-                ),
-                (
-                    AnnotationTool::SolidRedact,
-                    Icon::SquareSolid,
-                    TextKey::CaptureToolRedact,
-                ),
-                (
-                    AnnotationTool::Counter,
-                    Icon::Hash,
-                    TextKey::CaptureToolCounter,
-                ),
-                (
-                    AnnotationTool::Eraser,
-                    Icon::Eraser,
-                    TextKey::CaptureToolEraser,
-                ),
-            ];
+            let mut top_row = div().flex().items_center().justify_between().gap(px(4.0));
+            let mut tool_group_row = div().flex().items_center().gap(px(3.0));
+            let mut slot_offsets = [0.0f32; 8];
+            let mut cur_slot_x = 6.0f32;
 
-            let mut top_row = div().flex().items_center().justify_between().gap(px(2.0));
-            let mut tool_group = div().flex().items_center().gap(px(2.0));
-            for &(tool, ic, label_key) in tools {
-                let active = annot_mode && active_tool == tool;
-                tool_group = tool_group.child(
-                    div()
-                        .id(("cap-tool", tool as u8 as usize))
-                        .w(px(25.0))
-                        .h(px(25.0))
-                        .rounded(px(6.0))
-                        .bg(if active {
-                            rgb(0x2563EB).into()
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| {
-                            s.bg(if active {
-                                rgb(0x2563EB)
+            for &group in AnnotationToolGroup::ALL {
+                let gidx = group.index();
+                slot_offsets[gidx] = cur_slot_x;
+                let remembered = group_last_tool[gidx];
+                let group_active = annot_mode && active_tool.group() == group;
+                let is_open = open_tool_dropdown == Some(group);
+                let ic = tool_icon(remembered);
+                let label_key = tool_label_key(remembered);
+
+                if group.has_dropdown() {
+                    cur_slot_x += 41.0; // 38px split button + 3px gap
+                    tool_group_row = tool_group_row.child(
+                        div()
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(if group_active {
+                                rgb(0x2563EB).into()
+                            } else if is_open {
+                                rgba(0xFFFFFF24).into()
                             } else {
-                                rgba(0xFFFFFF1F)
+                                gpui::transparent_black()
                             })
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tooltip(move |_w, cx| {
-                            let lbl = t(locale, label_key);
-                            cx.new(|_| CaptureTooltip(lbl)).into()
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| v.select_tool(tool, cx)))
-                        .child(icon(
-                            ic,
-                            13.5,
-                            if active {
-                                rgb(0xFFFFFF).into()
+                            .border_1()
+                            .border_color(if is_open {
+                                rgb(0x60A5FA).into()
                             } else {
-                                rgb(0xE5E7EB).into()
-                            },
-                        )),
-                );
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                s.bg(if group_active {
+                                    rgb(0x1D4ED8)
+                                } else {
+                                    rgba(0xFFFFFF1F)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(("cap-grp-main", gidx))
+                                    .w(px(24.0))
+                                    .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(move |_w, cx| {
+                                        let lbl = t(locale, label_key);
+                                        cx.new(|_| CaptureTooltip(lbl)).into()
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.click_tool_group(group, false, cx);
+                                    }))
+                                    .child(icon(
+                                        ic,
+                                        14.0,
+                                        if group_active {
+                                            rgb(0xFFFFFF).into()
+                                        } else {
+                                            rgb(0xE5E7EB).into()
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(("cap-grp-caret", gidx))
+                                    .w(px(14.0))
+                                    .h(px(28.0))
+                                    .rounded_r(px(5.0))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.click_tool_group(group, true, cx);
+                                    }))
+                                    .child(icon(
+                                        if is_open {
+                                            Icon::ChevronUp
+                                        } else {
+                                            Icon::ChevronDown
+                                        },
+                                        9.5,
+                                        if group_active {
+                                            rgba(0xFFFFFFD9).into()
+                                        } else {
+                                            rgb(0x9CA3AF).into()
+                                        },
+                                    )),
+                            ),
+                    );
+                } else {
+                    cur_slot_x += 31.0; // 28px single button + 3px gap
+                    tool_group_row = tool_group_row.child(
+                        div()
+                            .id(("cap-grp-single", gidx))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .bg(if group_active {
+                                rgb(0x2563EB).into()
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .hover(|s| {
+                                s.bg(if group_active {
+                                    rgb(0x1D4ED8)
+                                } else {
+                                    rgba(0xFFFFFF1F)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(move |_w, cx| {
+                                let lbl = t(locale, label_key);
+                                cx.new(|_| CaptureTooltip(lbl)).into()
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.select_tool(remembered, cx);
+                            }))
+                            .child(icon(
+                                ic,
+                                14.0,
+                                if group_active {
+                                    rgb(0xFFFFFF).into()
+                                } else {
+                                    rgb(0xE5E7EB).into()
+                                },
+                            )),
+                    );
+                }
             }
-            top_row = top_row.child(tool_group);
+            top_row = top_row
+                .child(tool_group_row)
+                .child(div().w(px(1.0)).h(px(18.0)).bg(rgba(0xFFFFFF22)));
 
             let mut action_group = div().flex().items_center().gap(px(3.0));
             let action_btn = |id: &'static str, ic: Icon, tint: u32, tip: TextKey| {
                 div()
                     .id(id)
-                    .w(px(25.0))
-                    .h(px(25.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
                     .rounded(px(6.0))
                     .hover(|s| s.bg(rgba(0xFFFFFF22)))
                     .flex()
@@ -2484,7 +2614,7 @@ impl Render for CaptureOverlayView {
                         let lbl = t(locale, tip);
                         cx.new(|_| CaptureTooltip(lbl)).into()
                     })
-                    .child(icon(ic, 13.5, rgb(tint).into()))
+                    .child(icon(ic, 14.0, rgb(tint).into()))
             };
 
             if !self.editor_only {
@@ -2499,6 +2629,7 @@ impl Render for CaptureOverlayView {
                         .on_click(cx.listener(|v, _, _, cx| {
                             let dp = v.display_physical_bounds;
                             v.session.update(cx, |s, cx| {
+                                s.open_tool_dropdown = None;
                                 s.selection.toggle_display_or_all(dp);
                                 cx.notify();
                             });
@@ -2578,8 +2709,8 @@ impl Render for CaptureOverlayView {
                 .child(
                     div()
                         .id("cap-copy")
-                        .px(px(9.0))
-                        .h(px(25.0))
+                        .px(px(10.0))
+                        .h(px(28.0))
                         .rounded(px(6.0))
                         .bg(rgb(0x2563EB))
                         .hover(|s| s.bg(rgb(0x1D4ED8)))
@@ -2612,162 +2743,263 @@ impl Render for CaptureOverlayView {
                     .justify_between()
                     .border_t_1()
                     .border_color(rgba(0xFFFFFF1C))
-                    .pt(px(4.0));
+                    .pt(px(5.0));
 
-                let mut swatches = div().flex().items_center().gap(px(5.0));
-                for &col in &DEFAULT_PALETTE {
-                    let is_sel = col == active_color;
-                    swatches = swatches.child(
-                        div()
-                            .id(("cap-color", col.to_u32_rgb() as usize))
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(col.to_u32_rgb()))
-                            .border_2()
-                            .border_color(if is_sel {
-                                rgb(0x60A5FA)
-                            } else {
-                                rgba(0xFFFFFF40)
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.session.update(cx, |s, cx| {
-                                    s.active_color = col;
-                                    cx.notify();
-                                });
-                                v.coordinator.update(cx, |c, _| c.last_color = col);
-                            })),
-                    );
-                }
+                let mut left_controls = div().flex().items_center().gap(px(8.0));
 
-                let mut strokes = div().flex().items_center().gap(px(6.0));
-                for &w in &STROKE_WIDTH_PRESETS {
-                    let is_sel = (active_stroke - w).abs() < 0.1;
-                    let dot = (w * 1.9).clamp(6.0, 14.0);
-                    strokes = strokes.child(
-                        div()
-                            .id(("cap-stroke", w as usize))
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .bg(if is_sel {
-                                rgba(0xFFFFFF2E).into()
+                // Contextual segmented pills (both/all options visible — never a blind cycle toggle!)
+                let seg_pill = |id: &'static str, active: bool, label: &'static str| {
+                    div()
+                        .id(id)
+                        .px(px(8.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            rgb(0x2563EB).into()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if active {
+                                rgb(0x2563EB)
                             } else {
-                                gpui::transparent_black()
+                                rgba(0xFFFFFF18)
                             })
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(if active {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if active { rgb(0xFFFFFF) } else { rgb(0xD1D5DB) })
+                        .cursor_pointer()
+                        .child(label)
+                };
+
+                if matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse) {
+                    left_controls = left_controls.child(
+                        div()
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0xFFFFFF12))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.session.update(cx, |s, cx| {
-                                    s.active_stroke = w;
-                                    cx.notify();
-                                });
-                                v.coordinator.update(cx, |c, _| c.last_stroke_width = w);
-                            }))
+                            .gap(px(2.0))
                             .child(
-                                div()
-                                    .w(px(dot))
-                                    .h(px(dot))
-                                    .rounded(px(dot * 0.5))
-                                    .bg(rgb(0xE5E7EB)),
+                                seg_pill(
+                                    "cap-seg-hollow",
+                                    !shape_filled,
+                                    t(locale, TextKey::CaptureStyleHollow),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.shape_filled = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_pill(
+                                    "cap-seg-filled",
+                                    shape_filled,
+                                    t(locale, TextKey::CaptureStyleFilled),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.shape_filled = true;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
                             ),
                     );
-                }
-
-                // Contextual style toggle pills (Filled/Outline, Mosaic Box/Brush, Spotlight Rect/Ellipse)
-                let mut mode_toggle = div().flex().items_center().gap(px(4.0));
-                if matches!(active_tool, AnnotationTool::Rect | AnnotationTool::Ellipse) {
-                    mode_toggle = mode_toggle.child(
+                } else if active_tool == AnnotationTool::Spotlight {
+                    left_controls = left_controls.child(
                         div()
-                            .id("cap-toggle-fill")
-                            .px(px(7.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .bg(if shape_filled {
-                                rgb(0x2563EB)
-                            } else {
-                                rgba(0xFFFFFF1C)
-                            })
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0xFFFFFF12))
                             .flex()
                             .items_center()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xF9FAFB))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.session.update(cx, |s, cx| {
-                                    s.shape_filled = !s.shape_filled;
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if shape_filled {
-                                t(locale, TextKey::CaptureStyleFilled)
-                            } else {
-                                t(locale, TextKey::CaptureStyleHollow)
-                            }),
+                            .gap(px(2.0))
+                            .child(
+                                seg_pill(
+                                    "cap-seg-spot-rect",
+                                    !spotlight_ellipse,
+                                    t(locale, TextKey::CaptureToolRect),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.spotlight_ellipse = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_pill(
+                                    "cap-seg-spot-ellipse",
+                                    spotlight_ellipse,
+                                    t(locale, TextKey::CaptureToolEllipse),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.spotlight_ellipse = true;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            ),
                     );
                 } else if active_tool == AnnotationTool::Mosaic {
-                    mode_toggle = mode_toggle.child(
+                    left_controls = left_controls.child(
                         div()
-                            .id("cap-toggle-mosaic-mode")
-                            .px(px(7.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .bg(if mosaic_brush_mode {
-                                rgb(0x2563EB)
-                            } else {
-                                rgba(0xFFFFFF1C)
-                            })
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0xFFFFFF12))
                             .flex()
                             .items_center()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xF9FAFB))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .gap(px(2.0))
+                            .child(
+                                seg_pill(
+                                    "cap-seg-mosaic-box",
+                                    !mosaic_brush_mode,
+                                    t(locale, TextKey::CaptureMosaicRect),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.mosaic_brush_mode = false;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_pill(
+                                    "cap-seg-mosaic-brush",
+                                    mosaic_brush_mode,
+                                    t(locale, TextKey::CaptureMosaicBrush),
+                                )
+                                .on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.session.update(cx, |s, cx| {
+                                            s.mosaic_brush_mode = true;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            ),
+                    );
+                } else if active_tool == AnnotationTool::Magnifier {
+                    let mut zoom_bar = div()
+                        .p(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(rgba(0xFFFFFF12))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0));
+                    for &(z, zid, zlbl) in &[
+                        (2.0f32, "cap-seg-zoom-2x", "2×"),
+                        (3.0f32, "cap-seg-zoom-3x", "3×"),
+                        (4.0f32, "cap-seg-zoom-4x", "4×"),
+                    ] {
+                        let is_z = (magnifier_zoom - z).abs() < 0.1;
+                        zoom_bar = zoom_bar.child(seg_pill(zid, is_z, zlbl).on_click(cx.listener(
+                            move |v, _, _, cx| {
                                 v.session.update(cx, |s, cx| {
-                                    s.mosaic_brush_mode = !s.mosaic_brush_mode;
+                                    s.magnifier_zoom = z;
                                     cx.notify();
                                 });
-                            }))
-                            .child(if mosaic_brush_mode {
-                                t(locale, TextKey::CaptureMosaicBrush)
-                            } else {
-                                t(locale, TextKey::CaptureMosaicRect)
-                            }),
-                    );
-                } else if active_tool == AnnotationTool::Spotlight {
-                    mode_toggle = mode_toggle.child(
-                        div()
-                            .id("cap-toggle-spot-shape")
-                            .px(px(7.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
-                            .bg(rgba(0xFFFFFF1C))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xF9FAFB))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.session.update(cx, |s, cx| {
-                                    s.spotlight_ellipse = !s.spotlight_ellipse;
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if spotlight_ellipse {
-                                t(locale, TextKey::CaptureToolEllipse)
-                            } else {
-                                t(locale, TextKey::CaptureToolRect)
-                            }),
-                    );
+                            },
+                        )));
+                    }
+                    left_controls = left_controls.child(zoom_bar);
+                }
+
+                if active_tool.uses_color() {
+                    let mut swatches = div().flex().items_center().gap(px(5.0));
+                    for &col in &DEFAULT_PALETTE {
+                        let is_sel = col == active_color;
+                        swatches = swatches.child(
+                            div()
+                                .id(("cap-color", col.to_u32_rgb() as usize))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(col.to_u32_rgb()))
+                                .border_2()
+                                .border_color(if is_sel {
+                                    rgb(0x60A5FA)
+                                } else {
+                                    rgba(0xFFFFFF40)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.session.update(cx, |s, cx| {
+                                        s.active_color = col;
+                                        cx.notify();
+                                    });
+                                    v.coordinator.update(cx, |c, _| c.last_color = col);
+                                })),
+                        );
+                    }
+                    left_controls = left_controls.child(swatches);
+                }
+
+                if active_tool.uses_stroke() {
+                    let mut strokes = div().flex().items_center().gap(px(4.0));
+                    for &w in &STROKE_WIDTH_PRESETS {
+                        let is_sel = (active_stroke - w).abs() < 0.1;
+                        let dot = (w * 1.9).clamp(6.0, 14.0);
+                        strokes = strokes.child(
+                            div()
+                                .id(("cap-stroke", w as usize))
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(5.0))
+                                .bg(if is_sel {
+                                    rgba(0xFFFFFF2E).into()
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.session.update(cx, |s, cx| {
+                                        s.active_stroke = w;
+                                        cx.notify();
+                                    });
+                                    v.coordinator.update(cx, |c, _| c.last_stroke_width = w);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(dot))
+                                        .h(px(dot))
+                                        .rounded(px(dot * 0.5))
+                                        .bg(rgb(0xE5E7EB)),
+                                ),
+                        );
+                    }
+                    left_controls = left_controls.child(strokes);
                 }
 
                 let edit_ops = div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(3.0))
                     .child(
                         action_btn(
                             "cap-undo",
@@ -2811,21 +3043,109 @@ impl Render for CaptureOverlayView {
                         })),
                     );
 
-                style_row = style_row
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(swatches)
-                            .child(strokes)
-                            .child(mode_toggle),
-                    )
-                    .child(edit_ops);
+                style_row = style_row.child(left_controls).child(edit_ops);
                 toolbar = toolbar.child(style_row);
             }
 
             root = root.child(toolbar);
+
+            // 5b. Real floating Dropdown List anchored directly to the open tool group slot
+            if let Some(open_group) = open_tool_dropdown
+                && open_group.has_dropdown()
+            {
+                let sub_tools = open_group.tools();
+                let menu_w = 156.0f32;
+                let menu_h = (sub_tools.len() as f32) * 34.0 + 10.0;
+                let menu_x = (tb_x + slot_offsets[open_group.index()])
+                    .clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+                let menu_y = if tb_y + tb_h + 6.0 + menu_h <= win_h - 6.0 {
+                    tb_y + tb_h + 6.0
+                } else {
+                    (tb_y - menu_h - 6.0).max(6.0)
+                };
+
+                let mut dropdown = div()
+                    .id("cap-tool-dropdown")
+                    .absolute()
+                    .left(px(menu_x))
+                    .top(px(menu_y))
+                    .w(px(menu_w))
+                    .rounded(px(10.0))
+                    .bg(rgba(0x161B26FA))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF2E))
+                    .shadow(dark_tokens.popover_shadow())
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                for &sub_tool in sub_tools {
+                    let is_selected = annot_mode && active_tool == sub_tool;
+                    let sub_ic = tool_icon(sub_tool);
+                    let sub_lbl = t(locale, tool_label_key(sub_tool));
+                    dropdown = dropdown.child(
+                        div()
+                            .id(("cap-dd-item", sub_tool as u8 as usize))
+                            .h(px(32.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
+                            .bg(if is_selected {
+                                rgba(0x2563EB33)
+                            } else {
+                                gpui::transparent_black().into()
+                            })
+                            .hover(|s| {
+                                s.bg(if is_selected {
+                                    rgba(0x2563EB44)
+                                } else {
+                                    rgba(0xFFFFFF1A)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.select_tool(sub_tool, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(
+                                        sub_ic,
+                                        14.0,
+                                        if is_selected {
+                                            rgb(0x60A5FA).into()
+                                        } else {
+                                            rgb(0xD1D5DB).into()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(if is_selected {
+                                                gpui::FontWeight::MEDIUM
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(0xF9FAFB))
+                                            .child(sub_lbl),
+                                    ),
+                            )
+                            .when(is_selected, |el| {
+                                el.child(icon(Icon::Check, 13.0, rgb(0x60A5FA).into()))
+                            }),
+                    );
+                }
+
+                root = root.child(dropdown);
+            }
         }
 
         // 7. Inline OCR & Translation result panel when invoked during screenshot

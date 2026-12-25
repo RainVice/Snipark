@@ -1123,8 +1123,8 @@ impl CaptureCoordinator {
         let max_preview_win_h = (display_logical.size.height - 48.0).clamp(180.0, 960.0);
 
         // PixPin-style horizontal toolbar anchored directly below the capture frame.
-        let tb_w = 540.0f32.min((display_logical.size.width - 16.0).max(380.0));
-        let tb_h = 38.0f32;
+        let tb_w = 564.0f32.min((display_logical.size.width - 16.0).max(400.0));
+        let tb_h = 40.0f32;
         let tb_x = (logical_rect.left() + (logical_rect.size.width - tb_w) * 0.5).clamp(
             display_logical.left() + 8.0,
             (display_logical.right() - tb_w - 8.0).max(display_logical.left() + 8.0),
@@ -1373,8 +1373,18 @@ impl CaptureCoordinator {
                         prepare_cloaked_floating_window(raw_handle);
                     }
                 }
-                let view = cx
-                    .new(|cx| ScrollToolbarView::new(coord_tb.clone(), locale, init_w, init_h, cx));
+                let view = cx.new(|cx| {
+                    ScrollToolbarView::new(
+                        coord_tb.clone(),
+                        locale,
+                        init_w,
+                        init_h,
+                        tb_rect,
+                        display_logical,
+                        scale_factor,
+                        cx,
+                    )
+                });
                 let handle = gpui::Window::window_handle(window);
                 let still_active = coord_tb.update(cx, |c, _| {
                     if c.scroll_epoch == expected_scroll_epoch {
@@ -1423,7 +1433,7 @@ impl CaptureCoordinator {
         };
         let render_scale = scale_factor.clamp(1.0, 2.0);
 
-        let build_preview_for = move |stitcher: &ScrollStitcher| -> ScrollPreviewFrame {
+        let build_preview_for = move |stitcher: &mut ScrollStitcher| -> ScrollPreviewFrame {
             let dir = stitcher.direction();
             let (tw, th) = stitcher.dimensions();
             let rect = layout_preview_rect(dir, tw, th);
@@ -1464,8 +1474,8 @@ impl CaptureCoordinator {
                         direction: init_dir,
                         ..StitchConfig::default()
                     };
-                    let stitcher = ScrollStitcher::new(initial, cfg);
-                    let preview = build_preview_for(&stitcher);
+                    let mut stitcher = ScrollStitcher::new(initial, cfg);
+                    let preview = build_preview_for(&mut stitcher);
                     Ok::<_, snipark_capture::CaptureError>((stitcher, preview))
                 })
                 .await;
@@ -1497,30 +1507,59 @@ impl CaptureCoordinator {
                     let next_rect = layout_preview_rect(dir, total_w, total_h);
                     let slot_snapshot = preview_slot.lock().ok().and_then(|mut guard| {
                         let (handle, weak, cur_rect) = guard.as_mut()?;
-                        let resized = (next_rect.size.height - cur_rect.size.height).abs() >= 1.0
-                            || (next_rect.size.width - cur_rect.size.width).abs() >= 1.0
-                            || (next_rect.origin.x - cur_rect.origin.x).abs() >= 1.0
+                        let size_changed = (next_rect.size.height - cur_rect.size.height).abs()
+                            >= 1.0
+                            || (next_rect.size.width - cur_rect.size.width).abs() >= 1.0;
+                        let pos_changed = (next_rect.origin.x - cur_rect.origin.x).abs() >= 1.0
                             || (next_rect.origin.y - cur_rect.origin.y).abs() >= 1.0;
+                        let resized = size_changed || pos_changed;
+                        let prev_expected = *cur_rect;
                         if resized {
                             *cur_rect = next_rect;
                         }
-                        Some((*handle, weak.clone(), next_rect, resized))
+                        Some((*handle, weak.clone(), next_rect, prev_expected, resized))
                     });
-                    if let Some((handle, weak, next_rect, resized)) = slot_snapshot {
+                    if let Some((handle, weak, next_rect, prev_expected, resized)) = slot_snapshot {
                         let _ = handle.update(cx, |_, window, cx| {
                             if resized {
+                                // Respect manual window drag by keeping live origin when user moved preview!
+                                let wb = window.bounds();
+                                let user_dragged = (wb.origin.x.as_f32() - prev_expected.origin.x)
+                                    .abs()
+                                    > 8.0
+                                    || (wb.origin.y.as_f32() - prev_expected.origin.y).abs() > 8.0;
+                                let applied = if user_dragged {
+                                    Rect::new(
+                                        wb.origin.x.as_f32().clamp(
+                                            display_logical.left() + 8.0,
+                                            (display_logical.right() - next_rect.size.width - 8.0)
+                                                .max(display_logical.left() + 8.0),
+                                        ),
+                                        wb.origin.y.as_f32().clamp(
+                                            display_logical.top() + 8.0,
+                                            (display_logical.bottom()
+                                                - next_rect.size.height
+                                                - 8.0)
+                                                .max(display_logical.top() + 8.0),
+                                        ),
+                                        next_rect.size.width,
+                                        next_rect.size.height,
+                                    )
+                                } else {
+                                    next_rect
+                                };
                                 if cfg!(target_os = "windows") {
                                     if let Ok(raw) = HasWindowHandle::window_handle(window) {
                                         position_floating_window(
                                             raw.as_raw(),
-                                            next_rect,
+                                            applied,
                                             scale_factor,
                                         );
                                     }
                                 } else {
                                     window.resize(gpui::size(
-                                        px(next_rect.size.width),
-                                        px(next_rect.size.height),
+                                        px(applied.size.width),
+                                        px(applied.size.height),
                                     ));
                                 }
                                 window.bounds_changed(cx);
@@ -1568,8 +1607,8 @@ impl CaptureCoordinator {
                                 direction: next_dir,
                                 ..StitchConfig::default()
                             };
-                            let st = ScrollStitcher::new(fresh, cfg);
-                            let prev = build_preview_for(&st);
+                            let mut st = ScrollStitcher::new(fresh, cfg);
+                            let prev = build_preview_for(&mut st);
                             let (w, h) = st.dimensions();
                             if let Ok(mut guard) = st_r.lock() {
                                 *guard = Some(st);

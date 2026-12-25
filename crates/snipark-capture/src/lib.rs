@@ -9,7 +9,7 @@ pub mod selection;
 
 pub use annotation::{
     AnnotationDocument, AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool,
-    DEFAULT_PALETTE, RgbaColor,
+    AnnotationToolGroup, DEFAULT_PALETTE, RgbaColor,
 };
 pub use model::{
     CaptureError, CaptureMode, DisplaySnapshot, PermissionState, PixelBuffer, PixelRect,
@@ -23,9 +23,10 @@ pub use pin::{
 };
 pub use ports::{OcrEnginePort, PinClipboardContent, SaveFileDialogPort, ScreenCapturePort};
 pub use raster::{
-    MosaicBlock, TextRasterizer, apply_gaussian_blur, compute_blur_preview_blocks,
-    compute_mosaic_blocks, compute_mosaic_stroke_blocks, extract_magnifier_callout_patch,
-    extract_magnifier_patch, extract_virtual_magnifier_patch, flatten_annotations,
+    MosaicBlock, SpotlightHole, SpotlightVeilRect, TextRasterizer, apply_gaussian_blur,
+    compute_blur_preview_blocks, compute_mosaic_blocks, compute_mosaic_stroke_blocks,
+    compute_spotlight_veil_rects, extract_magnifier_callout_patch, extract_magnifier_patch,
+    extract_virtual_magnifier_patch, flatten_annotations,
 };
 pub use scroll_stitch::{
     SCROLL_PREVIEW_CHROME_PX, ScrollDirection, ScrollPreviewFrame, ScrollStitcher, StitchConfig,

@@ -19,6 +19,128 @@ pub enum AnnotationTool {
     Eraser,
 }
 
+/// PixPin-style grouped annotation toolbar slots.
+/// Multi-tool groups (`Shapes`, `Draw`, `Lines`, `Redact`) expose a real floating dropdown list
+/// and remember the user's last-chosen tool inside each group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnotationToolGroup {
+    Select,
+    Shapes,
+    Draw,
+    Lines,
+    Text,
+    Redact,
+    Counter,
+    Eraser,
+}
+
+impl AnnotationToolGroup {
+    pub const ALL: &'static [Self] = &[
+        Self::Select,
+        Self::Shapes,
+        Self::Draw,
+        Self::Lines,
+        Self::Text,
+        Self::Redact,
+        Self::Counter,
+        Self::Eraser,
+    ];
+
+    pub const fn tools(self) -> &'static [AnnotationTool] {
+        match self {
+            Self::Select => &[AnnotationTool::Select],
+            Self::Shapes => &[
+                AnnotationTool::Rect,
+                AnnotationTool::Ellipse,
+                AnnotationTool::Spotlight,
+            ],
+            Self::Draw => &[AnnotationTool::Brush, AnnotationTool::Highlighter],
+            Self::Lines => &[
+                AnnotationTool::Arrow,
+                AnnotationTool::Line,
+                AnnotationTool::Polyline,
+                AnnotationTool::Magnifier,
+            ],
+            Self::Text => &[AnnotationTool::Text],
+            Self::Redact => &[
+                AnnotationTool::Mosaic,
+                AnnotationTool::Blur,
+                AnnotationTool::SolidRedact,
+            ],
+            Self::Counter => &[AnnotationTool::Counter],
+            Self::Eraser => &[AnnotationTool::Eraser],
+        }
+    }
+
+    pub const fn default_tool(self) -> AnnotationTool {
+        self.tools()[0]
+    }
+
+    pub const fn has_dropdown(self) -> bool {
+        self.tools().len() > 1
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Select => 0,
+            Self::Shapes => 1,
+            Self::Draw => 2,
+            Self::Lines => 3,
+            Self::Text => 4,
+            Self::Redact => 5,
+            Self::Counter => 6,
+            Self::Eraser => 7,
+        }
+    }
+}
+
+impl AnnotationTool {
+    pub const ALL: &'static [Self] = &[
+        Self::Select,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Spotlight,
+        Self::Arrow,
+        Self::Line,
+        Self::Polyline,
+        Self::Magnifier,
+        Self::Brush,
+        Self::Highlighter,
+        Self::Text,
+        Self::Blur,
+        Self::Mosaic,
+        Self::SolidRedact,
+        Self::Counter,
+        Self::Eraser,
+    ];
+
+    pub const fn group(self) -> AnnotationToolGroup {
+        match self {
+            Self::Select => AnnotationToolGroup::Select,
+            Self::Rect | Self::Ellipse | Self::Spotlight => AnnotationToolGroup::Shapes,
+            Self::Brush | Self::Highlighter => AnnotationToolGroup::Draw,
+            Self::Arrow | Self::Line | Self::Polyline | Self::Magnifier => {
+                AnnotationToolGroup::Lines
+            }
+            Self::Text => AnnotationToolGroup::Text,
+            Self::Mosaic | Self::Blur | Self::SolidRedact => AnnotationToolGroup::Redact,
+            Self::Counter => AnnotationToolGroup::Counter,
+            Self::Eraser => AnnotationToolGroup::Eraser,
+        }
+    }
+
+    pub const fn uses_color(self) -> bool {
+        !matches!(
+            self,
+            Self::Select | Self::Blur | Self::Mosaic | Self::Eraser
+        )
+    }
+
+    pub const fn uses_stroke(self) -> bool {
+        !matches!(self, Self::Select)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbaColor {
     pub r: u8,
@@ -643,5 +765,28 @@ mod tests {
         // Single undo restores both erased items cleanly!
         assert!(doc.undo());
         assert_eq!(doc.items.len(), 2);
+    }
+
+    #[test]
+    fn tool_groups_partition_every_annotation_tool() {
+        let mut seen = Vec::new();
+        for &group in AnnotationToolGroup::ALL {
+            assert!(!group.tools().is_empty());
+            for &tool in group.tools() {
+                assert_eq!(tool.group(), group);
+                assert!(!seen.contains(&tool), "duplicate tool {tool:?}");
+                seen.push(tool);
+            }
+        }
+        assert_eq!(seen.len(), AnnotationTool::ALL.len());
+        for &tool in AnnotationTool::ALL {
+            assert!(seen.contains(&tool), "missing tool {tool:?} from groups");
+        }
+        assert!(AnnotationToolGroup::Shapes.has_dropdown());
+        assert!(AnnotationToolGroup::Draw.has_dropdown());
+        assert!(AnnotationToolGroup::Lines.has_dropdown());
+        assert!(AnnotationToolGroup::Redact.has_dropdown());
+        assert!(!AnnotationToolGroup::Select.has_dropdown());
+        assert!(!AnnotationToolGroup::Eraser.has_dropdown());
     }
 }

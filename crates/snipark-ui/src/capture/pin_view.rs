@@ -691,6 +691,7 @@ impl Render for PinWindowView {
                                     scale_y: inv_sy,
                                     source_origin_x: 0.0,
                                     source_origin_y: 0.0,
+                                    clip_bounds: None,
                                 },
                                 pin_pixels.as_deref(),
                             );
@@ -877,14 +878,18 @@ impl Render for PinWindowView {
 
         // Compact floating mini toolbar while annotating a pinned image (hidden during active stroke)
         if self.annot_mode && is_image && !is_drawing {
+            let dark_tokens = ThemeTokens::dark();
             let mut bar = div()
                 .absolute()
                 .left(px(6.0))
                 .bottom(px(6.0))
-                .px(px(5.0))
+                .px(px(6.0))
                 .py(px(4.0))
-                .rounded(px(8.0))
-                .bg(rgba(0x111827E6))
+                .rounded(px(9.0))
+                .bg(rgba(0x141923F0))
+                .border_1()
+                .border_color(rgba(0xFFFFFF2A))
+                .shadow(dark_tokens.popover_shadow())
                 .flex()
                 .items_center()
                 .gap(px(3.0))
@@ -905,13 +910,20 @@ impl Render for PinWindowView {
                 bar = bar.child(
                     div()
                         .id(("pin-tool", tool as u8 as usize))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
                         .bg(if active {
                             rgb(0x2563EB).into()
                         } else {
                             gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if active {
+                                rgb(0x1D4ED8)
+                            } else {
+                                rgba(0xFFFFFF20)
+                            })
                         })
                         .flex()
                         .items_center()
@@ -921,15 +933,24 @@ impl Render for PinWindowView {
                             v.active_tool = tool;
                             cx.notify();
                         }))
-                        .child(icon(ic, 13.0, rgb(0xFFFFFF).into())),
+                        .child(icon(ic, 13.5, rgb(0xFFFFFF).into())),
                 );
             }
             bar = bar
                 .child(
                     div()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(1.0))
+                        .bg(rgba(0xFFFFFF22)),
+                )
+                .child(
+                    div()
                         .id("pin-undo")
-                        .w(px(24.0))
-                        .h(px(24.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(rgba(0xFFFFFF20)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -938,15 +959,16 @@ impl Render for PinWindowView {
                             v.item.annotations.undo();
                             cx.notify();
                         }))
-                        .child(icon(Icon::Undo, 13.0, rgb(0xE5E7EB).into())),
+                        .child(icon(Icon::Undo, 13.5, rgb(0xE5E7EB).into())),
                 )
                 .child(
                     div()
                         .id("pin-annot-done")
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
                         .bg(rgb(0x16A34A))
+                        .hover(|s| s.bg(rgb(0x15803D)))
                         .flex()
                         .items_center()
                         .justify_center()

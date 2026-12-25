@@ -896,6 +896,179 @@ fn apply_spotlights(
     }
 }
 
+/// Normalized spotlight cutout in UI logical coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotlightHole {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub ellipse: bool,
+}
+
+/// Exact non-overlapping dimmed rectangle belonging to the complement of all spotlight cutouts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpotlightVeilRect {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Computes an exact, non-overlapping partition of `clip` minus the union of all `holes`:
+/// - Any number of rectangular spotlights (`!ellipse`) use exact coordinate compression
+///   (`0.000px` edge error, zero overlap double-darkening, O(N) horizontal bands).
+/// - Any Y-span intersecting an elliptical spotlight (`ellipse`) is subdivided into crisp
+///   `1.5px` analytic horizontal scanline strips subtracting the exact chord intervals.
+pub fn compute_spotlight_veil_rects(
+    clip_l: f32,
+    clip_t: f32,
+    clip_r: f32,
+    clip_b: f32,
+    holes: &[SpotlightHole],
+) -> Vec<SpotlightVeilRect> {
+    if clip_r <= clip_l + 1e-3 || clip_b <= clip_t + 1e-3 {
+        return Vec::new();
+    }
+    if holes.is_empty() {
+        return vec![SpotlightVeilRect {
+            left: clip_l,
+            top: clip_t,
+            width: clip_r - clip_l,
+            height: clip_b - clip_t,
+        }];
+    }
+
+    let mut ys = Vec::with_capacity(holes.len() * 2 + 2);
+    ys.push(clip_t);
+    ys.push(clip_b);
+    for h in holes {
+        let ty = h.top.min(h.bottom).clamp(clip_t, clip_b);
+        let by = h.top.max(h.bottom).clamp(clip_t, clip_b);
+        ys.push(ty);
+        ys.push(by);
+    }
+    ys.sort_by(f32::total_cmp);
+    ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
+
+    let mut bands: Vec<(f32, f32)> = Vec::new();
+    for pair in ys.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if b - a <= 1e-3 {
+            continue;
+        }
+        let has_ellipse = holes.iter().any(|h| {
+            h.ellipse && {
+                let ty = h.top.min(h.bottom);
+                let by = h.top.max(h.bottom);
+                ty < b - 1e-3 && by > a + 1e-3
+            }
+        });
+        if !has_ellipse {
+            bands.push((a, b));
+        } else {
+            let steps = (((b - a) / 1.5).ceil().max(1.0) as usize).min(1200);
+            let dh = (b - a) / steps as f32;
+            for i in 0..steps {
+                let y0 = a + i as f32 * dh;
+                let y1 = if i + 1 == steps {
+                    b
+                } else {
+                    a + (i + 1) as f32 * dh
+                };
+                if y1 - y0 > 1e-3 {
+                    bands.push((y0, y1));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(bands.len() * 2);
+    let mut covered: Vec<(f32, f32)> = Vec::with_capacity(holes.len());
+    let mut merged: Vec<(f32, f32)> = Vec::with_capacity(holes.len());
+
+    for (y0, y1) in bands {
+        let ym = 0.5 * (y0 + y1);
+        covered.clear();
+        for h in holes {
+            let lx = h.left.min(h.right);
+            let rx = h.left.max(h.right);
+            let ty = h.top.min(h.bottom);
+            let by = h.top.max(h.bottom);
+            if ym < ty || ym > by || rx <= lx + 1e-3 || by <= ty + 1e-3 {
+                continue;
+            }
+            if h.ellipse {
+                let cx = 0.5 * (lx + rx);
+                let cy = 0.5 * (ty + by);
+                let rad_x = (0.5 * (rx - lx)).max(0.5);
+                let rad_y = (0.5 * (by - ty)).max(0.5);
+                let ny = (ym - cy) / rad_y;
+                if ny.abs() < 1.0 {
+                    let half = rad_x * (1.0 - ny * ny).sqrt();
+                    let ax = (cx - half).clamp(clip_l, clip_r);
+                    let bx = (cx + half).clamp(clip_l, clip_r);
+                    if bx > ax + 1e-3 {
+                        covered.push((ax, bx));
+                    }
+                }
+            } else {
+                let ax = lx.clamp(clip_l, clip_r);
+                let bx = rx.clamp(clip_l, clip_r);
+                if bx > ax + 1e-3 {
+                    covered.push((ax, bx));
+                }
+            }
+        }
+
+        if covered.is_empty() {
+            out.push(SpotlightVeilRect {
+                left: clip_l,
+                top: y0,
+                width: clip_r - clip_l,
+                height: y1 - y0,
+            });
+            continue;
+        }
+
+        covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        merged.clear();
+        for (ax, bx) in covered.iter().copied() {
+            if let Some(last) = merged.last_mut()
+                && ax <= last.1 + 1e-3
+            {
+                last.1 = last.1.max(bx);
+            } else {
+                merged.push((ax, bx));
+            }
+        }
+
+        let mut cursor = clip_l;
+        for &(ax, bx) in &merged {
+            if ax > cursor + 1e-3 {
+                out.push(SpotlightVeilRect {
+                    left: cursor,
+                    top: y0,
+                    width: ax - cursor,
+                    height: y1 - y0,
+                });
+            }
+            cursor = cursor.max(bx);
+        }
+        if clip_r > cursor + 1e-3 {
+            out.push(SpotlightVeilRect {
+                left: cursor,
+                top: y0,
+                width: clip_r - cursor,
+                height: y1 - y0,
+            });
+        }
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_magnifier(
     buf: &mut PixelBuffer,
@@ -1642,5 +1815,109 @@ mod tests {
             Some(500),
         );
         assert!(!stroke_blocks.is_empty());
+    }
+
+    #[test]
+    fn spotlight_veil_rects_exact_for_multiple_rects_and_ellipses() {
+        let covers = |rects: &[SpotlightVeilRect], x: f32, y: f32| -> usize {
+            rects
+                .iter()
+                .filter(|r| {
+                    x > r.left + 1e-4
+                        && x < r.left + r.width - 1e-4
+                        && y > r.top + 1e-4
+                        && y < r.top + r.height - 1e-4
+                })
+                .count()
+        };
+
+        // 2 separated rectangular spotlights inside clip [100..600, 50..450]
+        let holes_sep = [
+            SpotlightHole {
+                left: 150.0,
+                top: 100.0,
+                right: 250.0,
+                bottom: 200.0,
+                ellipse: false,
+            },
+            SpotlightHole {
+                left: 340.5,
+                top: 210.25,
+                right: 480.5,
+                bottom: 360.25,
+                ellipse: false,
+            },
+        ];
+        let veil = compute_spotlight_veil_rects(100.0, 50.0, 600.0, 450.0, &holes_sep);
+        let total_area: f32 = veil.iter().map(|r| r.width * r.height).sum();
+        let expected_area = 500.0 * 400.0 - (100.0 * 100.0) - (140.0 * 150.0);
+        assert!(
+            (total_area - expected_area).abs() < 1e-2,
+            "area mismatch: {total_area} vs {expected_area}"
+        );
+        // Zero overlap between any two veil rects
+        for (i, a) in veil.iter().enumerate() {
+            for b in &veil[i + 1..] {
+                let ix = (a.left + a.width).min(b.left + b.width) - a.left.max(b.left);
+                let iy = (a.top + a.height).min(b.top + b.height) - a.top.max(b.top);
+                assert!(
+                    ix <= 1e-3 || iy <= 1e-3,
+                    "overlapping veil quads: {a:?} vs {b:?}"
+                );
+            }
+        }
+        // Exact 0.01px edge verification on the 2nd spotlight!
+        assert_eq!(covers(&veil, 340.51, 210.26), 0);
+        assert_eq!(covers(&veil, 480.49, 360.24), 0);
+        assert_eq!(covers(&veil, 340.49, 250.0), 1);
+        assert_eq!(covers(&veil, 480.51, 250.0), 1);
+        assert_eq!(covers(&veil, 400.0, 210.24), 1);
+        assert_eq!(covers(&veil, 400.0, 360.26), 1);
+
+        // 2 overlapping rectangular spotlights: exact union subtracted, zero double-darkening
+        let holes_ov = [
+            SpotlightHole {
+                left: 10.0,
+                top: 10.0,
+                right: 60.0,
+                bottom: 60.0,
+                ellipse: false,
+            },
+            SpotlightHole {
+                left: 40.0,
+                top: 40.0,
+                right: 90.0,
+                bottom: 90.0,
+                ellipse: false,
+            },
+        ];
+        let veil_ov = compute_spotlight_veil_rects(0.0, 0.0, 100.0, 100.0, &holes_ov);
+        let ov_area: f32 = veil_ov.iter().map(|r| r.width * r.height).sum();
+        // Union of two 50x50 squares overlapping in 20x20 = 2500 + 2500 - 400 = 4600
+        assert!((ov_area - 5400.0).abs() < 1e-2, "ov_area={ov_area}");
+
+        // Mixed rectangular + elliptical spotlights
+        let holes_mix = [
+            SpotlightHole {
+                left: 20.0,
+                top: 20.0,
+                right: 60.0,
+                bottom: 60.0,
+                ellipse: false,
+            },
+            SpotlightHole {
+                left: 100.0,
+                top: 40.0,
+                right: 180.0,
+                bottom: 120.0,
+                ellipse: true,
+            },
+        ];
+        let veil_mix = compute_spotlight_veil_rects(0.0, 0.0, 200.0, 160.0, &holes_mix);
+        assert_eq!(covers(&veil_mix, 40.0, 40.0), 0);
+        assert_eq!(covers(&veil_mix, 140.0, 80.0), 0);
+        // Just outside top-left corner of ellipse bounding box (inside bbox, outside ellipse!)
+        assert_eq!(covers(&veil_mix, 102.0, 42.0), 1);
+        assert_eq!(covers(&veil_mix, 5.0, 5.0), 1);
     }
 }
