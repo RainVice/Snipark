@@ -10,7 +10,7 @@ use gpui::{App, Entity, KeyBinding, QuitMode, prelude::*};
 use snipark_application::ClipboardService;
 use snipark_capture::PixelBuffer;
 use snipark_domain::{CategoryFilter, EntryId, IngestOutcome};
-use snipark_i18n::{TextKey, resolve_locale, t, t_args};
+use snipark_i18n::{TextKey, resolve_locale, t};
 use snipark_platform::hotkey::GlobalHotkeyAction;
 use snipark_platform::{
     ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction, TrayStatus,
@@ -24,7 +24,9 @@ use crate::clipboard::workspace::{
     schedule_idle_memory_trim, schedule_preview_bubble_sync, spawn_idle_memory_trim,
 };
 use crate::settings::open_settings_window;
-use crate::shared::config_store::{AppConfigStore, ConfigHostCallbacks, DismissPanel};
+use crate::shared::config_store::{
+    AppConfigStore, ConfigHostCallbacks, DismissPanel, SettingsTab, format_hotkey_apply_error,
+};
 use crate::shared::event_wake::EventWake;
 use crate::shared::liquid_glass::GLASS_SHADOW_PAD;
 use crate::shared::translation::SharedTranslator;
@@ -185,7 +187,10 @@ impl SniparkAppController {
                     tr_consent.sync_settings(next_ts);
                 }),
                 on_open_settings: Rc::new(move |cx| {
-                    open_settings_window(cfg_settings.clone(), cx);
+                    let tab = cfg_settings
+                        .update(cx, |cfg, _| cfg.requested_settings_tab.take())
+                        .or(Some(SettingsTab::Translation));
+                    open_settings_window(cfg_settings.clone(), tab, cx);
                 }),
                 on_toast: Rc::new(move |msg, is_error, cx| {
                     ws_toast.update(cx, |ws, cx| {
@@ -296,8 +301,11 @@ impl SniparkAppController {
             let ws_close_for_shot = workspace.clone();
 
             ClipboardHostCallbacks {
-                on_open_settings: Some(Rc::new(move |cx| {
-                    open_settings_window(cfg_open.clone(), cx);
+                on_open_settings: Some(Rc::new(move |tab, cx| {
+                    let target = tab.or_else(|| {
+                        cfg_open.update(cx, |cfg, _| cfg.requested_settings_tab.take())
+                    });
+                    open_settings_window(cfg_open.clone(), target, cx);
                 })),
                 on_persist_settings: Some(Rc::new(move |next, apply_prune, cx| {
                     cfg_persist.update(cx, |cfg, cx| {
@@ -356,30 +364,36 @@ impl SniparkAppController {
         let hotkeys = Rc::new(RefCell::new(NativeHotkeyController::new_with_wake(
             event_wake.notifier(),
         )));
-        let init_hk_err = hotkeys.borrow_mut().apply_profile(&initial_bindings).err();
+
+        // Best-effort startup registration: a single OS-occupied chord NEVER rolls back or wipes
+        // out all other global hotkeys (e.g. TogglePanel / StartScreenshot / PinClipboard).
+        let startup_hotkey_err = {
+            let mut hk = hotkeys.borrow_mut();
+            let mut msgs: Vec<String> = Vec::new();
+            if let Some(init_err) = hk.init_error() {
+                tracing::warn!("global hotkey manager init failed: {init_err}");
+                msgs.push(init_err.to_string());
+            } else {
+                for err in hk.apply_profile_startup(&initial_bindings) {
+                    msgs.push(format_hotkey_apply_error(
+                        initial_locale,
+                        &initial_bindings,
+                        &err,
+                    ));
+                }
+            }
+            (!msgs.is_empty()).then(|| msgs.join(" · "))
+        };
 
         config_store.update(cx, |cfg, _| {
             cfg.hotkeys = Some(hotkeys.clone());
+            cfg.last_hotkey_error = startup_hotkey_err.clone();
             cfg.callbacks = config_callbacks;
         });
 
         workspace.update(cx, |ws, cx| {
             ws.host_callbacks = clipboard_callbacks;
-            if let Some(err) = init_hk_err {
-                let label = initial_bindings
-                    .primary_label(&err.command)
-                    .unwrap_or_else(|| "Ctrl+`".into());
-                let key = if err.unsupported {
-                    TextKey::ToastHotkeyUnsupported
-                } else {
-                    TextKey::ToastHotkeyRegFailed
-                };
-                tracing::warn!(
-                    "initial global hotkey apply failed for {:?} ({label}): {}",
-                    err.command,
-                    err.detail
-                );
-                let msg = t_args(ws.locale, key, &[("hotkey", &label)]);
+            if let Some(msg) = startup_hotkey_err {
                 ws.show_toast(msg, true, false, cx);
             }
         });
@@ -565,7 +579,7 @@ impl SniparkAppController {
                                     sync_after_pause_change(&cfg_poll, cx);
                                 }
                                 TrayAction::OpenSettings => {
-                                    open_settings_window(cfg_poll.clone(), cx);
+                                    open_settings_window(cfg_poll.clone(), None, cx);
                                 }
                                 TrayAction::Quit => {
                                     cap_poll.update(cx, |c, cx| {
@@ -698,8 +712,8 @@ fn sync_after_pause_change(config_store: &Entity<AppConfigStore>, cx: &mut App) 
     });
 }
 
-fn refresh_panel_if_open(ws_poll: &Entity<WorkspaceModel>, cx: &mut App) {
-    ws_poll.update(cx, |ws, cx| {
+fn refresh_panel_if_open(workspace: &Entity<WorkspaceModel>, cx: &mut App) {
+    workspace.update(cx, |ws, cx| {
         ws.last_read_error = false;
         if ws.panel_window.is_some() {
             ws.reload_data(true);

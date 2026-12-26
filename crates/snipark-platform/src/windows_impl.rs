@@ -12,15 +12,11 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
-    DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
+    DWMSBT_NONE, DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -33,8 +29,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+    SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, SafeArrayAccessData, SafeArrayDestroy,
@@ -55,7 +51,6 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationTextPattern, IUIAutomationTextPattern2, IUIAutomationTextRange,
     TextUnit_Character, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     SetActiveWindow, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_V,
@@ -65,14 +60,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MSG, OBJID_CARET, PostThreadMessageW, RegisterClassW, SW_MAXIMIZE,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed, MSG,
+    OBJID_CARET, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE,
     SW_NORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, TranslateMessage, USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, Interface, PWSTR, w};
 
@@ -86,9 +82,14 @@ use snipark_domain::{
     Representation, SourceApp, SourceConfidence, SourceMethod,
 };
 
+use crate::win_common::{
+    GdiDibCapture, disable_dwm_chrome, hwnd_from_raw, is_live_visible_window, read_global_bytes,
+    read_registered_utf8_format, sanitize_scale, scale_factor_for_monitor,
+    scale_factor_for_physical_point, set_dwm_attr, wrap_dib_as_bmp,
+};
 use crate::{
-    BackdropRgba, ListenerEvent, classify_target_input_kind, encode_hdrop_bytes,
-    encode_png_to_dib_and_dibv5,
+    BackdropRgba, ListenerEvent, TargetMetadata, classify_target_input_kind, encode_hdrop_bytes,
+    encode_png_to_dib_and_dibv5, png_header_dimensions,
 };
 
 const MAX_OPEN_RETRIES: usize = 5;
@@ -471,116 +472,53 @@ impl PlatformClipboardBridge for WindowsPlatformBridge {
     }
 }
 
-pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Option<BackdropRgba> {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
+pub fn prefers_reduced_motion() -> bool {
+    let mut anim_enabled = BOOL(1);
+    // SAFETY: Read-only Win32 system parameter query writing a single `BOOL` to `anim_enabled`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut anim_enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
     };
+    ok && !anim_enabled.as_bool()
+}
+
+pub fn capture_screen_region_rgba(logical_bounds: Rect, scale_factor: f32) -> Option<BackdropRgba> {
+    let scale = sanitize_scale(scale_factor);
     let phys_x = (logical_bounds.origin.x * scale).round() as i32;
     let phys_y = (logical_bounds.origin.y * scale).round() as i32;
     let phys_w = ((logical_bounds.size.width * scale).round() as i32).clamp(1, 2560);
     let phys_h = ((logical_bounds.size.height * scale).round() as i32).clamp(1, 2560);
 
-    // SAFETY: Acquires screen DC, allocates a top-down 32bpp DIB section, blits the exact
-    // virtual-screen region into it, copies out pixels, and unconditionally releases all GDI handles.
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return None;
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: phys_w,
-                biHeight: -phys_h, // Top-down DIB row order
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbitmap) =
-            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        };
-
-        if hbitmap.is_invalid() || bits_ptr.is_null() {
-            if !hbitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-            }
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-
-        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
-        let blit_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            phys_w,
-            phys_h,
-            Some(screen_dc),
-            phys_x,
-            phys_y,
-            SRCCOPY,
-        )
-        .is_ok();
-
-        let result = if blit_ok {
-            let pixel_count = (phys_w as usize) * (phys_h as usize);
-            let byte_len = pixel_count * 4;
-            let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len);
-            let mut rgba = vec![0u8; byte_len];
-            for (dst_px, src_px) in rgba
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0.iter())
-            {
-                dst_px[0] = src_px[2]; // R
-                dst_px[1] = src_px[1]; // G
-                dst_px[2] = src_px[0]; // B
-                dst_px[3] = 255;
-            }
-            Some(BackdropRgba {
-                width: phys_w as u32,
-                height: phys_h as u32,
-                rgba,
-            })
-        } else {
-            None
-        };
-
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        result
+    let capture = GdiDibCapture::capture(phys_x, phys_y, phys_w, phys_h)?;
+    let src = capture.pixels()?;
+    let mut rgba = vec![0u8; src.len()];
+    for (dst_px, src_px) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        dst_px[0] = src_px[2]; // R
+        dst_px[1] = src_px[1]; // G
+        dst_px[2] = src_px[0]; // B
+        dst_px[3] = 255;
     }
+    Some(BackdropRgba {
+        width: capture.width as u32,
+        height: capture.height as u32,
+        rgba,
+    })
 }
 
 pub fn capture_monitor_backdrop_rgba(work_area: Rect, scale_factor: f32) -> Option<BackdropRgba> {
     const MAX_MONITOR_CAPTURE_DIM: f32 = 960.0;
 
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let scale = sanitize_scale(scale_factor);
     let phys_x = (work_area.origin.x * scale).round() as i32;
     let phys_y = (work_area.origin.y * scale).round() as i32;
     let phys_w = ((work_area.size.width * scale).round() as i32).clamp(1, 7680);
@@ -607,17 +545,7 @@ pub fn capture_window_backdrop_downsampled(
     }
     let _gate = CAPTURE_GATE.lock().ok()?;
     let hwnd = HWND(window_token as *mut core::ffi::c_void);
-    let mut rc = RECT::default();
-    // SAFETY: Validates live non-minimized visible HWND before reading its virtual-screen bounds.
-    let valid = unsafe {
-        IsWindow(Some(hwnd)).as_bool()
-            && IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
-            && GetWindowRect(hwnd, &mut rc).is_ok()
-    };
-    if !valid {
-        return None;
-    }
+    let rc = is_live_visible_window(hwnd)?;
     let phys_w = rc.right - rc.left;
     let phys_h = rc.bottom - rc.top;
     if phys_w < 8 || phys_h < 8 {
@@ -640,28 +568,11 @@ pub fn capture_own_window_region_rgba(
     capture_excluded: bool,
     local_subrect: Option<Rect>,
 ) -> Option<BackdropRgba> {
-    let RawWindowHandle::Win32(handle) = raw else {
-        return None;
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let hwnd = hwnd_from_raw(raw)?;
+    let scale = sanitize_scale(scale_factor);
 
     let _gate = CAPTURE_GATE.lock().ok()?;
-    let mut rc = RECT::default();
-    // SAFETY: Validates live non-minimized visible HWND owned by this process before reading bounds.
-    let valid = unsafe {
-        IsWindow(Some(hwnd)).as_bool()
-            && IsWindowVisible(hwnd).as_bool()
-            && !IsIconic(hwnd).as_bool()
-            && GetWindowRect(hwnd, &mut rc).is_ok()
-    };
-    if !valid {
-        return None;
-    }
+    let rc = is_live_visible_window(hwnd)?;
 
     let (cap_x, cap_y, cap_w, cap_h) = if let Some(sub) = local_subrect {
         let sx = rc.left + (sub.origin.x * scale).round() as i32;
@@ -700,14 +611,14 @@ pub fn capture_own_window_region_rgba(
     let _restore = if capture_excluded {
         // SAFETY: Briefly switches same-process HWND to WDA_NONE for a single compositor frame
         // so BitBlt captures Snipark's actual rendered UI pixels (not the desktop behind it).
-        // The window stays 100% visible on the physical monitor, and RestoreAffinityGuard
-        // unconditionally re-applies WDA_EXCLUDEFROMCAPTURE on return.
-        let cleared = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE).is_ok() };
-        if cleared {
-            unsafe {
+        // RestoreAffinityGuard unconditionally re-applies WDA_EXCLUDEFROMCAPTURE on return.
+        let cleared = unsafe {
+            let ok = SetWindowDisplayAffinity(hwnd, WDA_NONE).is_ok();
+            if ok {
                 let _ = DwmFlush();
             }
-        }
+            ok
+        };
         RestoreAffinityGuard {
             hwnd,
             restore: cleared,
@@ -742,132 +653,51 @@ fn capture_physical_rect_downsampled_rgba(
     let dst_w = ((phys_w as f32 * down_ratio).round() as usize).max(1);
     let dst_h = ((phys_h as f32 * down_ratio).round() as usize).max(1);
 
-    // SAFETY: Acquires screen DC, performs a single BitBlt into a top-down 32bpp DIB section,
-    // box-downsamples directly out of `bits_ptr` into a compact RGBA buffer, and unconditionally
-    // frees every GDI handle before returning.
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return None;
+    let capture = GdiDibCapture::capture(phys_x, phys_y, phys_w, phys_h)?;
+    let src = capture.pixels()?;
+    let sw = capture.width;
+    let sh = capture.height;
+    let dst_len = dst_w.checked_mul(dst_h)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; dst_len];
+    for dy in 0..dst_h {
+        let sy0 = ((((dy as u64 * 4 + 1) * sh as u64) / (dst_h as u64 * 4)) as usize).min(sh - 1);
+        let sy1 = ((((dy as u64 * 4 + 3) * sh as u64) / (dst_h as u64 * 4)) as usize).min(sh - 1);
+        let r0 = sy0 * sw;
+        let r1 = sy1 * sw;
+        let dst_row = dy * dst_w;
+        for dx in 0..dst_w {
+            let sx0 =
+                ((((dx as u64 * 4 + 1) * sw as u64) / (dst_w as u64 * 4)) as usize).min(sw - 1);
+            let sx1 =
+                ((((dx as u64 * 4 + 3) * sw as u64) / (dst_w as u64 * 4)) as usize).min(sw - 1);
+            let i00 = (r0 + sx0) * 4;
+            let i10 = (r0 + sx1) * 4;
+            let i01 = (r1 + sx0) * 4;
+            let i11 = (r1 + sx1) * 4;
+            let out_i = (dst_row + dx) * 4;
+            rgba[out_i] = ((src[i00 + 2] as u16
+                + src[i10 + 2] as u16
+                + src[i01 + 2] as u16
+                + src[i11 + 2] as u16
+                + 2)
+                >> 2) as u8;
+            rgba[out_i + 1] = ((src[i00 + 1] as u16
+                + src[i10 + 1] as u16
+                + src[i01 + 1] as u16
+                + src[i11 + 1] as u16
+                + 2)
+                >> 2) as u8;
+            rgba[out_i + 2] =
+                ((src[i00] as u16 + src[i10] as u16 + src[i01] as u16 + src[i11] as u16 + 2) >> 2)
+                    as u8;
+            rgba[out_i + 3] = 255;
         }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: phys_w,
-                biHeight: -phys_h, // Top-down DIB row order
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbitmap) =
-            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        };
-
-        if hbitmap.is_invalid() || bits_ptr.is_null() {
-            if !hbitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-            }
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return None;
-        }
-
-        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
-        let blit_ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            phys_w,
-            phys_h,
-            Some(screen_dc),
-            phys_x,
-            phys_y,
-            SRCCOPY,
-        )
-        .is_ok();
-
-        let result = if blit_ok {
-            let sw = phys_w as usize;
-            let sh = phys_h as usize;
-            let src_bytes = sw.checked_mul(sh).and_then(|n| n.checked_mul(4));
-            let dst_bytes = dst_w.checked_mul(dst_h).and_then(|n| n.checked_mul(4));
-            if let (Some(src_len), Some(dst_len)) = (src_bytes, dst_bytes) {
-                let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), src_len);
-                let mut rgba = vec![0u8; dst_len];
-                for dy in 0..dst_h {
-                    let sy0 = ((((dy as u64 * 4 + 1) * sh as u64) / (dst_h as u64 * 4)) as usize)
-                        .min(sh - 1);
-                    let sy1 = ((((dy as u64 * 4 + 3) * sh as u64) / (dst_h as u64 * 4)) as usize)
-                        .min(sh - 1);
-                    let r0 = sy0 * sw;
-                    let r1 = sy1 * sw;
-                    let dst_row = dy * dst_w;
-                    for dx in 0..dst_w {
-                        let sx0 = ((((dx as u64 * 4 + 1) * sw as u64) / (dst_w as u64 * 4))
-                            as usize)
-                            .min(sw - 1);
-                        let sx1 = ((((dx as u64 * 4 + 3) * sw as u64) / (dst_w as u64 * 4))
-                            as usize)
-                            .min(sw - 1);
-                        let i00 = (r0 + sx0) * 4;
-                        let i10 = (r0 + sx1) * 4;
-                        let i01 = (r1 + sx0) * 4;
-                        let i11 = (r1 + sx1) * 4;
-                        let out_i = (dst_row + dx) * 4;
-                        rgba[out_i] = ((src[i00 + 2] as u16
-                            + src[i10 + 2] as u16
-                            + src[i01 + 2] as u16
-                            + src[i11 + 2] as u16
-                            + 2)
-                            >> 2) as u8;
-                        rgba[out_i + 1] = ((src[i00 + 1] as u16
-                            + src[i10 + 1] as u16
-                            + src[i01 + 1] as u16
-                            + src[i11 + 1] as u16
-                            + 2)
-                            >> 2) as u8;
-                        rgba[out_i + 2] = ((src[i00] as u16
-                            + src[i10] as u16
-                            + src[i01] as u16
-                            + src[i11] as u16
-                            + 2)
-                            >> 2) as u8;
-                        rgba[out_i + 3] = 255;
-                    }
-                }
-                Some(BackdropRgba {
-                    width: dst_w as u32,
-                    height: dst_h as u32,
-                    rgba,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        result
     }
+    Some(BackdropRgba {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        rgba,
+    })
 }
 
 fn read_window_class_name(hwnd: HWND) -> Option<String> {
@@ -892,16 +722,12 @@ fn detect_windows_target_input_kind_fast(
     let win_cls = read_window_class_name(top_hwnd);
     let child_cls = focus_child_hwnd.and_then(read_window_class_name);
 
-    classify_target_input_kind(
-        app_name,
-        win_cls.as_deref(),
-        child_cls.as_deref(),
-        None,
-        None,
-        None,
-        false,
-        false,
-    )
+    classify_target_input_kind(&TargetMetadata {
+        process_name: app_name,
+        window_class: win_cls.as_deref(),
+        focus_child_class: child_cls.as_deref(),
+        ..Default::default()
+    })
 }
 
 fn detect_windows_target_input_kind_uia(
@@ -912,16 +738,12 @@ fn detect_windows_target_input_kind_uia(
     let win_cls = read_window_class_name(top_hwnd);
     let child_cls = focus_child_hwnd.and_then(read_window_class_name);
 
-    let fast_check = classify_target_input_kind(
-        app_name,
-        win_cls.as_deref(),
-        child_cls.as_deref(),
-        None,
-        None,
-        None,
-        false,
-        false,
-    );
+    let fast_check = classify_target_input_kind(&TargetMetadata {
+        process_name: app_name,
+        window_class: win_cls.as_deref(),
+        focus_child_class: child_cls.as_deref(),
+        ..Default::default()
+    });
     if fast_check != TargetInputKind::RichOrUnknown {
         return fast_check;
     }
@@ -938,25 +760,29 @@ fn detect_windows_target_input_kind_uia(
     let mut has_value = false;
     let mut has_text = false;
 
-    // SAFETY: Read-only UIA query with tight 35ms COM timeouts.
-    if let Ok(automation) = unsafe {
-        CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-    } {
-        let _ = unsafe { automation.SetConnectionTimeout(35) };
-        let _ = unsafe { automation.SetTransactionTimeout(35) };
-        if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
-            uia_ctrl_type = unsafe { focused.CurrentControlType() }.ok().map(|id| id.0);
-            uia_cls = unsafe { focused.CurrentClassName() }
-                .ok()
-                .map(|b| String::from_utf16_lossy(&b))
-                .filter(|s| !s.is_empty());
-            uia_aria = unsafe { focused.CurrentAriaRole() }
-                .ok()
-                .map(|b| String::from_utf16_lossy(&b))
-                .filter(|s| !s.is_empty());
-            has_value = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.is_ok();
-            has_text = unsafe { focused.GetCurrentPattern(UIA_TextPatternId) }.is_ok()
-                || unsafe { focused.GetCurrentPattern(UIA_TextPattern2Id) }.is_ok();
+    // SAFETY: Read-only UIA query with tight 35ms COM timeouts against live focused element.
+    unsafe {
+        if let Ok(automation) =
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = automation.SetConnectionTimeout(35);
+            let _ = automation.SetTransactionTimeout(35);
+            if let Ok(focused) = automation.GetFocusedElement() {
+                uia_ctrl_type = focused.CurrentControlType().ok().map(|id| id.0);
+                uia_cls = focused
+                    .CurrentClassName()
+                    .ok()
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .filter(|s| !s.is_empty());
+                uia_aria = focused
+                    .CurrentAriaRole()
+                    .ok()
+                    .map(|b| String::from_utf16_lossy(&b))
+                    .filter(|s| !s.is_empty());
+                has_value = focused.GetCurrentPattern(UIA_ValuePatternId).is_ok();
+                has_text = focused.GetCurrentPattern(UIA_TextPatternId).is_ok()
+                    || focused.GetCurrentPattern(UIA_TextPattern2Id).is_ok();
+            }
         }
     }
 
@@ -965,16 +791,17 @@ fn detect_windows_target_input_kind_uia(
         unsafe { CoUninitialize() };
     }
 
-    classify_target_input_kind(
-        app_name,
-        win_cls.as_deref(),
-        child_cls.as_deref(),
-        uia_ctrl_type,
-        uia_cls.as_deref(),
-        uia_aria.as_deref(),
-        has_value,
-        has_text,
-    )
+    classify_target_input_kind(&TargetMetadata {
+        process_name: app_name,
+        window_class: win_cls.as_deref(),
+        focus_child_class: child_cls.as_deref(),
+        uia_control_type: uia_ctrl_type,
+        uia_class_name: uia_cls.as_deref(),
+        uia_aria_role: uia_aria.as_deref(),
+        uia_has_value_pattern: has_value,
+        uia_has_text_pattern: has_text,
+        ..Default::default()
+    })
 }
 
 fn apply_window_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
@@ -996,10 +823,9 @@ pub fn configure_floating_window(
     is_bubble: bool,
     glass: &GlassSettings,
 ) -> bool {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid Win32 HWND provided by GPUI; converts to borderless WS_POPUP + tool/topmost
     // window (with WS_EX_NOACTIVATE for preview bubbles so they never steal focus or perturb
     // Z-order) and disables DWM non-client chrome to eliminate any top white border line.
@@ -1016,28 +842,7 @@ pub fn configure_floating_window(
         }
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex_style as usize as isize);
 
-        let ncrp = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            (&raw const ncrp).cast(),
-            std::mem::size_of_val(&ncrp) as u32,
-        );
-        let corner_pref = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner_pref).cast(),
-            std::mem::size_of_val(&corner_pref) as u32,
-        );
-        let border_color = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border_color).cast(),
-            std::mem::size_of_val(&border_color) as u32,
-        );
-
+        disable_dwm_chrome(hwnd);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -1054,39 +859,25 @@ pub fn configure_floating_window(
 }
 
 pub fn prepare_cloaked_floating_window(raw: RawWindowHandle) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Cloaks the HWND from DWM composition while marking it visible so GPUI renders
     // Frame 1 into the transparent DirectComposition swapchain with zero white border flash.
     unsafe {
-        let cloak = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const cloak).cast(),
-            std::mem::size_of_val(&cloak) as u32,
-        );
+        set_dwm_attr(hwnd, DWMWA_CLOAK, &BOOL(1));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
 pub fn reveal_floating_window(raw: RawWindowHandle, activate: bool) -> bool {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Uncloaks the already-rendered transparent surface and optionally activates it.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let uncloak = BOOL(0);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const uncloak).cast(),
-            std::mem::size_of_val(&uncloak) as u32,
-        );
+        set_dwm_attr(hwnd, DWMWA_CLOAK, &BOOL(0));
     }
     if activate {
         force_activate_floating_window(raw)
@@ -1101,15 +892,13 @@ pub fn configure_settings_window(
     is_dark: bool,
     allow_screen_capture: bool,
 ) -> bool {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid Win32 HWND provided by GPUI. Removes native non-client border/caption/shadow
     // while keeping `WS_EX_APPWINDOW` (taskbar visibility, non-topmost) and `WS_SYSMENU |
     // WS_MINIMIZEBOX | WS_MAXIMIZEBOX` so GPUI's transparent DirectComposition swapchain paints
-    // smooth antialiased 18px rounded corners + soft outer shadow consistently on Windows 10 & 11
-    // in both Liquid Glass and Solid modes with zero DWM Acrylic drag lag.
+    // smooth antialiased 18px rounded corners + soft outer shadow consistently on Windows 10 & 11.
     unsafe {
         let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let next_style = (cur_style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0))
@@ -1119,41 +908,13 @@ pub fn configure_settings_window(
             | WS_MAXIMIZEBOX.0;
         let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next_style as usize as isize);
 
-        let dark = BOOL(i32::from(is_dark));
-        let _ = DwmSetWindowAttribute(
+        set_dwm_attr(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            std::mem::size_of_val(&dark) as u32,
+            &BOOL(i32::from(is_dark)),
         );
-        let ncrp = DWMNCRP_DISABLED;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            (&raw const ncrp).cast(),
-            std::mem::size_of_val(&ncrp) as u32,
-        );
-        let corner_pref = DWMWCP_DONOTROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corner_pref).cast(),
-            std::mem::size_of_val(&corner_pref) as u32,
-        );
-        let border_color = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border_color).cast(),
-            std::mem::size_of_val(&border_color) as u32,
-        );
-        let backdrop = DWMSBT_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&raw const backdrop).cast(),
-            std::mem::size_of_val(&backdrop) as u32,
-        );
+        disable_dwm_chrome(hwnd);
+        set_dwm_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
 
         let _ = SetWindowPos(
             hwnd,
@@ -1170,11 +931,20 @@ pub fn configure_settings_window(
     apply_window_capture_exclusion(hwnd, want_exclude)
 }
 
+pub fn activate_settings_window(raw: RawWindowHandle) {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
+        return;
+    };
+    // SAFETY: Brings our own Settings HWND to foreground cleanly without forcing topmost.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn toggle_window_maximize(raw: RawWindowHandle) -> bool {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Standard Win32 maximize/restore toggle on our own Settings window HWND.
     unsafe {
         if IsZoomed(hwnd).as_bool() {
@@ -1187,10 +957,9 @@ pub fn toggle_window_maximize(raw: RawWindowHandle) -> bool {
 }
 
 pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return false;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Promotes our floating panel to foreground. Detaches `AttachThreadInput` BEFORE
     // calling `SetFocus(hwnd)` so the previous foreground thread's own `hwndFocus` caret record
     // is never wiped when Snipark later restores focus on Esc/dismiss.
@@ -1234,10 +1003,7 @@ pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
 }
 
 pub fn native_window_token(raw: RawWindowHandle) -> Option<usize> {
-    let RawWindowHandle::Win32(handle) = raw else {
-        return None;
-    };
-    Some(handle.hwnd.get() as usize)
+    hwnd_from_raw(raw).map(|h| h.0 as usize)
 }
 
 pub fn is_any_floating_window_foreground(tokens: &[usize]) -> bool {
@@ -1298,15 +1064,10 @@ pub fn sample_floating_pointer_click(tokens: &[usize], shadow_pad_logical: f32) 
 }
 
 pub fn position_floating_window(raw: RawWindowHandle, logical_bounds: Rect, scale_factor: f32) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let scale = sanitize_scale(scale_factor);
     let x = (logical_bounds.origin.x * scale).round() as i32;
     let y = (logical_bounds.origin.y * scale).round() as i32;
     let w = (logical_bounds.size.width * scale).round().max(1.0) as i32;
@@ -1493,6 +1254,8 @@ fn run_win32_clipboard_loop(
     }
 }
 
+/// # Safety
+/// Invoked by Win32 `DispatchMessageW` with valid window message arguments for our listener HWND.
 unsafe extern "system" fn listener_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1532,12 +1295,13 @@ fn read_clipboard_snapshot(seq_before: u32) -> Result<Option<ClipboardSnapshot>,
             let fmt_png = RegisterClipboardFormatW(w!("PNG"));
             if fmt_png != 0
                 && IsClipboardFormatAvailable(fmt_png).is_ok()
-                && let Some(bytes) = read_global_bytes(fmt_png)
+                && let Some(bytes) = read_global_bytes(fmt_png, MAX_SINGLE_READ_BYTES)
             {
                 let (w, h) = png_header_dimensions(&bytes).unwrap_or((0, 0));
                 reps.push(Representation::image_bytes(bytes, w, h, "image/png"));
             } else if IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
-                && let Some(dib_bytes) = read_global_bytes(u32::from(CF_DIB.0))
+                && let Some(dib_bytes) =
+                    read_global_bytes(u32::from(CF_DIB.0), MAX_SINGLE_READ_BYTES)
                 && let Some((png, w, h)) = dib_to_png(&dib_bytes)
             {
                 reps.push(Representation::image_bytes(png, w, h, "image/png"));
@@ -1551,36 +1315,16 @@ fn read_clipboard_snapshot(seq_before: u32) -> Result<Option<ClipboardSnapshot>,
         {
             reps.push(Representation::plain_text(text));
 
-            let fmt_html = RegisterClipboardFormatW(w!("HTML Format"));
-            if fmt_html != 0
-                && IsClipboardFormatAvailable(fmt_html).is_ok()
-                && let Some(raw_html) = read_global_bytes(fmt_html)
+            if let Some(html_str) =
+                read_registered_utf8_format(w!("HTML Format"), MAX_SINGLE_READ_BYTES)
             {
-                let trimmed = raw_html
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map_or(raw_html.as_slice(), |end| &raw_html[..end]);
-                if let Ok(html_str) = std::str::from_utf8(trimmed)
-                    && !html_str.is_empty()
-                {
-                    reps.push(Representation::html(html_str.to_string()));
-                }
+                reps.push(Representation::html(html_str));
             }
 
-            let fmt_rtf = RegisterClipboardFormatW(w!("Rich Text Format"));
-            if fmt_rtf != 0
-                && IsClipboardFormatAvailable(fmt_rtf).is_ok()
-                && let Some(raw_rtf) = read_global_bytes(fmt_rtf)
+            if let Some(rtf_str) =
+                read_registered_utf8_format(w!("Rich Text Format"), MAX_SINGLE_READ_BYTES)
             {
-                let trimmed = raw_rtf
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map_or(raw_rtf.as_slice(), |end| &raw_rtf[..end]);
-                if let Ok(rtf_str) = std::str::from_utf8(trimmed)
-                    && !rtf_str.is_empty()
-                {
-                    reps.push(Representation::rtf(rtf_str.to_string()));
-                }
+                reps.push(Representation::rtf(rtf_str));
             }
         }
 
@@ -1644,20 +1388,22 @@ fn detect_source_app() -> (Option<SourceApp>, SourceMethod, SourceConfidence) {
 }
 
 /// P02: Uses `PROCESS_QUERY_LIMITED_INFORMATION` so elevated/Admin terminals are still identified.
-unsafe fn query_process_app(pid: u32) -> Option<SourceApp> {
-    // SAFETY: Opens process with minimal read-only query rights and closes handle immediately.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+fn query_process_app(pid: u32) -> Option<SourceApp> {
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: Opens process with minimal read-only query rights, reads image path into `buf`,
+    // and unconditionally closes the process handle before returning.
     let ok = unsafe {
-        QueryFullProcessImageNameW(
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let res = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buf.as_mut_ptr()),
             &mut len,
-        )
+        );
+        let _ = CloseHandle(handle);
+        res
     };
-    let _ = unsafe { CloseHandle(handle) };
     ok.ok()?;
 
     let full_path = OsString::from_wide(&buf[..len as usize])
@@ -1675,8 +1421,11 @@ unsafe fn query_process_app(pid: u32) -> Option<SourceApp> {
     })
 }
 
+/// # Safety
+/// Caller must hold an active `OpenClipboard` lock on the current thread.
 unsafe fn read_unicode_text() -> Option<String> {
-    let bytes = unsafe { read_global_bytes(u32::from(CF_UNICODETEXT.0)) }?;
+    // SAFETY: Caller holds the open clipboard lock on the current thread.
+    let bytes = unsafe { read_global_bytes(u32::from(CF_UNICODETEXT.0), MAX_SINGLE_READ_BYTES) }?;
     if bytes.len() < 2 {
         return None;
     }
@@ -1690,8 +1439,11 @@ unsafe fn read_unicode_text() -> Option<String> {
     Some(String::from_utf16_lossy(&u16_slice))
 }
 
+/// # Safety
+/// Caller must hold an active `OpenClipboard` lock on the current thread.
 unsafe fn read_dword_format(fmt: u32) -> Option<u32> {
-    let bytes = unsafe { read_global_bytes(fmt) }?;
+    // SAFETY: Caller holds the open clipboard lock on the current thread.
+    let bytes = unsafe { read_global_bytes(fmt, MAX_SINGLE_READ_BYTES) }?;
     if bytes.len() >= 4 {
         Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     } else {
@@ -1699,86 +1451,55 @@ unsafe fn read_dword_format(fmt: u32) -> Option<u32> {
     }
 }
 
-unsafe fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
-    let handle = unsafe { GetClipboardData(fmt) }.ok()?;
-    let hglobal = HGLOBAL(handle.0);
-    let size = unsafe { GlobalSize(hglobal) };
-    if size == 0 || size > MAX_SINGLE_READ_BYTES {
-        return None;
-    }
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `ptr` is locked for `size` bytes until `GlobalUnlock` immediately below.
-    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
-    let out = slice.to_vec();
-    let _ = unsafe { GlobalUnlock(hglobal) };
-    Some(out)
-}
-
+/// # Safety
+/// Caller must hold an active `OpenClipboard` lock on the current thread.
 unsafe fn read_hdrop_files() -> Option<Vec<FileRef>> {
-    let handle = unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }.ok()?;
-    let hdrop = HDROP(handle.0);
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-    let mut files = Vec::new();
-    for i in 0..count.min(256) {
-        let len = unsafe { DragQueryFileW(hdrop, i, None) };
-        if len == 0 {
-            continue;
+    // SAFETY: Caller holds the open clipboard lock; `DragQueryFileW` reads bounded UTF-16 paths
+    // out of the OS-owned `CF_HDROP` handle.
+    unsafe {
+        let handle = GetClipboardData(u32::from(CF_HDROP.0)).ok()?;
+        let hdrop = HDROP(handle.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        let mut files = Vec::new();
+        for i in 0..count.min(256) {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+            let path = String::from_utf16_lossy(&buf[..written as usize]);
+            let name = Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&path)
+                .to_string();
+            files.push(FileRef { path, name });
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let written = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
-        let path = String::from_utf16_lossy(&buf[..written as usize]);
-        let name = Path::new(&path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&path)
-            .to_string();
-        files.push(FileRef { path, name });
+        Some(files)
     }
-    Some(files)
 }
 
+/// # Safety
+/// Caller must transfer ownership of the returned `HGLOBAL` to `SetClipboardData` (or free it).
 unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
-    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
-        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-    let ptr = unsafe { GlobalLock(hmem) };
-    if ptr.is_null() {
-        return Err("GlobalLock returned null".into());
-    }
-    // SAFETY: `hmem` was allocated with `bytes.len()` bytes.
+    // SAFETY: Allocates movable global memory of `bytes.len()`, copies `bytes` into the locked
+    // region, and unlocks before transferring the handle to the caller.
     unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return Err("GlobalLock returned null".into());
+        }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
         let _ = GlobalUnlock(hmem);
+        Ok(hmem)
     }
-    Ok(hmem)
-}
-
-fn png_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if bytes.len() < 24 || bytes[..8] != PNG_SIG {
-        return None;
-    }
-    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
 fn dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
-    let file_size = 14u32.checked_add(dib.len() as u32)?;
-    let pixel_offset = 14u32.checked_add(header_size)?;
-    let mut bmp = Vec::with_capacity(file_size as usize);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&file_size.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
-    bmp.extend_from_slice(dib);
-
+    let bmp = wrap_dib_as_bmp(dib)?;
     let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
     let (w, h) = (decoded.width(), decoded.height());
     let mut png = Vec::new();
@@ -1825,28 +1546,6 @@ fn key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 
 fn format_hmonitor_id(hmonitor: HMONITOR) -> String {
     format!("hmonitor:{}", hmonitor.0 as usize as u64)
-}
-
-fn scale_factor_for_monitor(hmonitor: HMONITOR) -> f32 {
-    let mut dpi_x = 0u32;
-    let mut dpi_y = 0u32;
-    // SAFETY: Read-only per-monitor effective DPI query.
-    let ok = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
-    if ok.is_ok() && dpi_x > 0 {
-        dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32
-    } else {
-        1.0
-    }
-}
-
-fn scale_factor_for_physical_point(pt: POINT) -> f32 {
-    // SAFETY: Pure read-only monitor handle lookup for valid physical screen coordinates.
-    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    if hmon.is_invalid() {
-        1.0
-    } else {
-        scale_factor_for_monitor(hmon)
-    }
 }
 
 struct SafeArrayGuard(*mut SAFEARRAY);
@@ -2056,13 +1755,16 @@ fn query_uia_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
         }
     }
 
-    // SAFETY: Query optional `IUIAutomationTextPattern` selection on the focused element.
-    if let Ok(pattern) =
-        unsafe { focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
-        && let Ok(selection) = unsafe { pattern.GetSelection() }
-        && unsafe { selection.Length() }.unwrap_or(0) > 0
-        && let Ok(range) = unsafe { selection.GetElement(0) }
-    {
+    // SAFETY: Queries optional `IUIAutomationTextPattern` selection range on the live focused COM element.
+    let first_range = unsafe {
+        focused
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()
+            .and_then(|pattern| pattern.GetSelection().ok())
+            .filter(|selection| selection.Length().unwrap_or(0) > 0)
+            .and_then(|selection| selection.GetElement(0).ok())
+    };
+    if let Some(range) = first_range {
         return extract_uia_range_rect_physical(&range);
     }
 
@@ -2116,6 +1818,8 @@ fn query_gui_thread_caret_rect_physical() -> Option<(f32, f32, f32, f32)> {
     }
 }
 
+/// # Safety
+/// Invoked synchronously by Win32 `EnumDisplayMonitors`; `lparam` points to stack-local `Vec<DisplayWorkArea>`.
 unsafe extern "system" fn monitor_enum_proc(
     hmonitor: HMONITOR,
     _hdc: HDC,

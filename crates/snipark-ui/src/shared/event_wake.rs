@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Instant;
 
-use gpui::{App, Keystroke, RenderImage, Window};
+use gpui::{Keystroke, RenderImage};
 use snipark_domain::{KeyChord, Modifiers, normalize_key_name, unshift_key_symbol};
+
+pub use crate::shared::ui_kit::{drop_render_image, replace_render_image};
 
 /// Zero-dependency async wakeup primitive used so the background controller sleeps at 0 Hz
 /// when all windows are closed, while waking instantaneously on clipboard/hotkey/tray/capture events.
@@ -59,29 +61,6 @@ impl Future for EventWakeFuture {
             st.waker = Some(cx.waker().clone());
         }
         Poll::Pending
-    }
-}
-
-/// Immediately drops an optional `RenderImage` from GPUI's GPU/CPU sprite atlas.
-pub fn drop_render_image(
-    slot: &mut Option<Arc<RenderImage>>,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    if let Some(old) = slot.take() {
-        cx.drop_image(old, window);
-    }
-}
-
-/// Replaces an optional `RenderImage`, immediately freeing the previous atlas tile.
-pub fn replace_render_image(
-    slot: &mut Option<Arc<RenderImage>>,
-    next: Option<Arc<RenderImage>>,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    if let Some(old) = std::mem::replace(slot, next) {
-        cx.drop_image(old, window);
     }
 }
 

@@ -122,9 +122,6 @@ pub enum TranslationTargetLanguage {
     EnUs,
     JaJp,
     KoKr,
-    FrFr,
-    DeDe,
-    EsEs,
 }
 
 impl TranslationTargetLanguage {
@@ -138,9 +135,6 @@ impl TranslationTargetLanguage {
             Self::EnUs => "English",
             Self::JaJp => "Japanese",
             Self::KoKr => "Korean",
-            Self::FrFr => "French",
-            Self::DeDe => "German",
-            Self::EsEs => "Spanish",
         }
     }
 
@@ -151,9 +145,6 @@ impl TranslationTargetLanguage {
             Self::EnUs => "en-US",
             Self::JaJp => "ja-JP",
             Self::KoKr => "ko-KR",
-            Self::FrFr => "fr-FR",
-            Self::DeDe => "de-DE",
-            Self::EsEs => "es-ES",
         }
     }
 }
@@ -208,7 +199,6 @@ pub struct GlassSettings {
     /// Windows screenshot/recording compatibility mode (`false` = default real-time 20 FPS
     /// penetration via `WDA_EXCLUDEFROMCAPTURE`; `true` = `WDA_NONE` snapshot mode so PixPin/OBS
     /// can capture Snipark windows cleanly).
-    #[serde(default)]
     pub allow_screen_capture: bool,
 }
 
@@ -293,9 +283,7 @@ impl Default for CaptureSettings {
 pub struct AppSettings {
     pub language: LanguageSetting,
     pub theme: ThemeMode,
-    #[serde(default)]
     pub glass: GlassSettings,
-    #[serde(default)]
     pub capture: CaptureSettings,
     pub launch_at_login: bool,
     pub remember_last_category: bool,
@@ -331,7 +319,7 @@ impl Default for AppSettings {
             panel_width: 480.0,
             panel_height: 440.0,
             preview_width: 328.0,
-            row_height: 46.0,
+            row_height: 48.0,
             pinned_window: false,
             last_window_pos: None,
             onboarding_completed: false,

@@ -78,11 +78,12 @@ impl SourceConfidence {
         }
     }
 
-    pub fn parse_str(s: &str) -> Self {
+    pub fn parse_str(s: &str) -> Option<Self> {
         match s {
-            "exact" => Self::Exact,
-            "inferred" => Self::Inferred,
-            _ => Self::Unknown,
+            "exact" => Some(Self::Exact),
+            "inferred" => Some(Self::Inferred),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
         }
     }
 }
@@ -108,13 +109,14 @@ impl SourceMethod {
         }
     }
 
-    pub fn parse_str(s: &str) -> Self {
+    pub fn parse_str(s: &str) -> Option<Self> {
         match s {
-            "clipboard_owner" => Self::ClipboardOwner,
-            "pasteboard_declared" => Self::PasteboardDeclared,
-            "foreground_window" => Self::ForegroundWindow,
-            "internal_action" => Self::InternalAction,
-            _ => Self::Unknown,
+            "clipboard_owner" => Some(Self::ClipboardOwner),
+            "pasteboard_declared" => Some(Self::PasteboardDeclared),
+            "foreground_window" => Some(Self::ForegroundWindow),
+            "internal_action" => Some(Self::InternalAction),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
         }
     }
 }
@@ -266,7 +268,6 @@ pub struct Entry {
     pub representations: Vec<Representation>,
     pub occurrences: Vec<Occurrence>,
     pub category_ids: Vec<String>,
-    #[serde(default)]
     pub ocr_text: Option<String>,
 }
 
@@ -304,10 +305,6 @@ impl Entry {
             RepresentationPayload::FileList { files } => Some(files.as_slice()),
             _ => None,
         })
-    }
-
-    pub fn is_protected(&self) -> bool {
-        self.pinned || self.favorited || self.locked || !self.category_ids.is_empty()
     }
 
     pub fn latest_occurrence(&self) -> Option<&Occurrence> {

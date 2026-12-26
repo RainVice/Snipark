@@ -16,8 +16,6 @@ pub enum CaptureError {
     BudgetExceeded(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("capture cancelled")]
-    Cancelled,
     #[error("capture failed: {0}")]
     Internal(String),
 }
@@ -26,16 +24,6 @@ pub enum CaptureError {
 pub enum PermissionState {
     Granted,
     Denied,
-    NotDetermined,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CaptureMode {
-    #[default]
-    Region,
-    Window,
-    Fullscreen,
-    Scrolling,
 }
 
 /// Physical pixel rectangle using top-left origin.
@@ -255,29 +243,6 @@ impl PixelBuffer {
         out
     }
 
-    /// Creates a `PixelBuffer` from straight BGRA8 bytes.
-    pub fn from_bgra8(width: u32, height: u32, bgra: &[u8]) -> Result<Self, CaptureError> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|p| p.checked_mul(4))
-            .ok_or_else(|| CaptureError::BudgetExceeded("pixel dimensions overflow".into()))?;
-        if bgra.len() != expected {
-            return Err(CaptureError::InvalidImage(format!(
-                "expected {expected} BGRA bytes, got {}",
-                bgra.len()
-            )));
-        }
-        let mut rgba = Vec::with_capacity(expected);
-        for px in bgra.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-        Ok(Self {
-            width,
-            height,
-            rgba,
-        })
-    }
-
     #[inline]
     pub fn sample_rgba(&self, x: i32, y: i32) -> [u8; 4] {
         if self.width == 0 || self.height == 0 {
@@ -292,16 +257,6 @@ impl PixelBuffer {
             self.rgba[idx + 2],
             self.rgba[idx + 3],
         ]
-    }
-
-    pub fn sample_hex(&self, x: i32, y: i32) -> String {
-        let [r, g, b, _] = self.sample_rgba(x, y);
-        format!("#{r:02X}{g:02X}{b:02X}")
-    }
-
-    pub fn sample_rgb_label(&self, x: i32, y: i32) -> String {
-        let [r, g, b, _] = self.sample_rgba(x, y);
-        format!("{r}, {g}, {b}")
     }
 
     /// Downscales the buffer with area averaging to fit within `max_dim` on its longest edge.
@@ -473,17 +428,15 @@ mod tests {
         let idx = (4 + 2) * 4;
         buf.rgba[idx..idx + 4].copy_from_slice(&[0xEF, 0x44, 0x44, 0xFF]);
 
-        assert_eq!(buf.sample_hex(2, 1), "#EF4444");
-        assert_eq!(buf.sample_rgb_label(2, 1), "239, 68, 68");
+        assert_eq!(buf.sample_rgba(2, 1), [0xEF, 0x44, 0x44, 0xFF]);
 
         let cropped = buf.crop(PixelRect::new(2, 1, 10, 10)).unwrap();
         assert_eq!(cropped.width, 2);
         assert_eq!(cropped.height, 2);
-        assert_eq!(cropped.sample_hex(0, 0), "#EF4444");
+        assert_eq!(cropped.sample_rgba(0, 0), [0xEF, 0x44, 0x44, 0xFF]);
 
         let bgra = cropped.to_bgra8();
-        let restored = PixelBuffer::from_bgra8(cropped.width, cropped.height, &bgra).unwrap();
-        assert_eq!(restored, cropped);
+        assert_eq!(&bgra[0..4], &[0x44, 0x44, 0xEF, 0xFF]);
 
         let png = cropped.to_png().unwrap();
         let decoded = PixelBuffer::from_encoded_bytes(&png).unwrap();

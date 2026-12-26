@@ -96,7 +96,8 @@ impl NativeTrayController {
                     t(locale, TextKey::AppName),
                     status_label(locale, status)
                 ))
-                .with_menu(Box::new(menu));
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false);
             if let Some(ic) = icon {
                 builder = builder.with_icon(ic);
             }

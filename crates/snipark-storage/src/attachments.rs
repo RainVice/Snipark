@@ -72,10 +72,10 @@ impl AttachmentStore {
         let (resolved_w, resolved_h) = if width > 0 && height > 0 {
             (width, height)
         } else {
-            image::guess_format(bytes)
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
                 .ok()
-                .and_then(|_| image::load_from_memory(bytes).ok())
-                .map(|img| (img.width(), img.height()))
+                .and_then(|reader| reader.into_dimensions().ok())
                 .unwrap_or((width, height))
         };
 

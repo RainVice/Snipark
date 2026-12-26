@@ -1,19 +1,23 @@
 use std::collections::VecDeque;
-use std::ffi::{CStr, c_void};
-use std::os::raw::c_char;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use objc2::MainThreadMarker;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSavePanel,
-    NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
+    NSApplication, NSApplicationActivationOptions, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
+    NSRunningApplication, NSSavePanel, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowSharingType, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGEvent, CGEventTapLocation, CGImage, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess, CGScrollEventUnit, CGWindowListOption, kCGNullWindowID,
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGEvent, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGScrollEventUnit, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSData, NSPoint, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::RawWindowHandle;
 use snipark_capture::{
     CaptureError, DisplaySnapshot, PermissionState, PinClipboardContent, PixelBuffer, PixelRect,
@@ -21,100 +25,88 @@ use snipark_capture::{
 };
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct FfiCgPoint {
-    x: f64,
-    y: f64,
-}
+use crate::macos_common::{
+    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+    AXValueGetValue, CFArrayGetCount, CFArrayGetValueAtIndex, CFDataGetBytePtr, CFDataGetLength,
+    CFRetain, CfRef, CgPoint, CgRect, CgSize, K_AX_ERROR_SUCCESS, K_AX_VALUE_CGPOINT_TYPE,
+    K_AX_VALUE_CGSIZE_TYPE, cf_str, list_active_displays_cg, position_nswindow_logical,
+    with_nswindow_and_view,
+};
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct FfiCgSize {
-    width: f64,
-    height: f64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FfiCgRect {
-    origin: FfiCgPoint,
-    size: FfiCgSize,
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFArrayGetCount(array: *const c_void) -> isize;
-    fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
-    fn CFDataGetLength(data: *const c_void) -> isize;
-    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
-    fn CFStringCreateWithCString(
-        alloc: *const c_void,
-        c_str: *const c_char,
-        encoding: u32,
-    ) -> *const c_void;
-    fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFRelease(cf: *const c_void);
-}
-
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
-    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
-    fn AXUIElementCopyAttributeValue(
-        element: *const c_void,
-        attribute: *const c_void,
-        value: *mut *const c_void,
-    ) -> i32;
-    fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
-}
-
+// SAFETY: Standard macOS CoreGraphics screen capture and window-list C API symbols.
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGMainDisplayID() -> CGDirectDisplayID;
-    fn CGDisplayBounds(display: CGDirectDisplayID) -> FfiCgRect;
-    fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
-    fn CGDisplayCreateImage(display_id: CGDirectDisplayID) -> *const CGImage;
-    fn CGDisplayCreateImageForRect(
-        display_id: CGDirectDisplayID,
-        rect: FfiCgRect,
-    ) -> *const CGImage;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGDisplayCreateImage(display_id: u32) -> *const CGImage;
+    fn CGDisplayCreateImageForRect(display_id: u32, rect: CgRect) -> *const CGImage;
+    fn CGImageRelease(image: *const CGImage);
     fn CGImageGetDataProvider(image: *const CGImage) -> *const c_void;
     fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
-    fn CGWarpMouseCursorPosition(new_cursor_position: FfiCgPoint) -> i32;
 }
 
-const K_AX_ERROR_SUCCESS: i32 = 0;
-const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
-const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
-const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+/// ScreenSaver window level: floats above menu bar (24), status bar (25), Dock (20), popups (101),
+/// and fullscreen Spaces while staying below system IME candidate popups and Force Quit dialogs.
+const CAPTURE_OVERLAY_WINDOW_LEVEL: isize = 1000;
+const SCROLL_FRAME_WINDOW_LEVEL: isize = 999;
+const SCROLL_HUD_WINDOW_LEVEL: isize = 1000;
+const SCROLL_TOOLBAR_RAISED_LEVEL: isize = 1001;
+const PIN_WINDOW_LEVEL: isize = 25;
+/// Keeps `NSSavePanel` above level-25 pinned windows so saving from a Pin never hides behind it.
+const SAVE_PANEL_WINDOW_LEVEL: isize = 26;
 
-struct CfOwned(*const c_void);
+struct CgImageGuard(*const CGImage);
 
-impl Drop for CfOwned {
+impl Drop for CgImageGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: Exclusively owns a retained non-null CoreFoundation object.
-            unsafe { CFRelease(self.0) };
+            // SAFETY: Releases the retained `CGImageRef` owned by this guard.
+            unsafe { CGImageRelease(self.0) };
         }
     }
 }
 
-fn cf_str(cstr: &CStr) -> Option<CfOwned> {
-    // SAFETY: `cstr` is a valid NUL-terminated UTF-8 static literal.
-    let ptr = unsafe {
-        CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8)
-    };
-    (!ptr.is_null()).then_some(CfOwned(ptr))
+pub fn has_screen_recording_permission() -> bool {
+    // SAFETY: Pure read-only TCC preflight query for Screen Recording permission.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn request_screen_recording_permission() -> bool {
+    // SAFETY: Triggers macOS TCC Screen Recording registration/prompt so Snipark appears in
+    // System Settings -> Privacy & Security -> Screen & System Audio Recording.
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+pub fn open_screen_recording_settings() {
+    let url = NSString::from_str(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    );
+    if let Some(ns_url) = NSURL::URLWithString(&url) {
+        let _ = NSWorkspace::sharedWorkspace().openURL(&ns_url);
+    }
+}
+
+fn current_cursor_logical_cg() -> Option<Point> {
+    let evt = CGEvent::new(None)?;
+    let loc = CGEvent::location(Some(&evt));
+    if loc.x.is_finite() && loc.y.is_finite() {
+        Some(Point {
+            x: loc.x as f32,
+            y: loc.y as f32,
+        })
+    } else {
+        None
+    }
 }
 
 pub struct PlatformScreenCapture;
 
 impl ScreenCapturePort for PlatformScreenCapture {
     fn permission_state(&self) -> PermissionState {
-        if CGPreflightScreenCaptureAccess() {
+        if has_screen_recording_permission() {
             PermissionState::Granted
         } else {
             PermissionState::Denied
@@ -122,184 +114,219 @@ impl ScreenCapturePort for PlatformScreenCapture {
     }
 
     fn open_permission_settings(&self) {
-        let _ = std::process::Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-            .spawn();
+        // Request once so macOS inserts Snipark into the Screen Recording list before opening settings.
+        let _ = request_screen_recording_permission();
+        open_screen_recording_settings();
     }
 
     fn capture_all_displays(
         &self,
         _exclude_window_tokens: &[usize],
     ) -> Result<Vec<DisplaySnapshot>, CaptureError> {
-        if !CGPreflightScreenCaptureAccess() {
-            let granted = CGRequestScreenCaptureAccess();
-            if !granted {
-                return Err(CaptureError::PermissionDenied);
-            }
+        if !has_screen_recording_permission() {
+            let _ = request_screen_recording_permission();
+            return Err(CaptureError::PermissionDenied);
         }
 
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Err(CaptureError::Internal(
-                "macOS display capture must start on the main thread".into(),
-            ));
-        };
-        let screens = NSScreen::screens(mtm);
-        if screens.is_empty() {
-            return Err(CaptureError::Internal("no NSScreen instances found".into()));
+        // Uses thread-safe CoreGraphics display enumeration (zero `NSScreen`/`MainThreadMarker`
+        // requirement), so both main-thread initial capture and D34 background Live Refresh work!
+        let displays = list_active_displays_cg();
+        if displays.is_empty() {
+            return Err(CaptureError::Internal("no active macOS displays".into()));
         }
-        let primary_height = screens
-            .firstObject()
-            .map(|s| s.frame().size.height)
-            .unwrap_or(900.0);
 
-        let mut snapshots = Vec::with_capacity(screens.len());
-        for (idx, screen) in screens.iter().enumerate() {
-            let frame = screen.frame();
-            let top_y = primary_height - (frame.origin.y + frame.size.height);
-            let logical_bounds = Rect::new(
-                frame.origin.x as f32,
-                top_y as f32,
-                frame.size.width as f32,
-                frame.size.height as f32,
-            );
-            let raw_scale = screen.backingScaleFactor() as f32;
-            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
-                raw_scale
-            } else {
-                1.0
-            };
-            let desc = screen.deviceDescription();
-            let key = NSString::from_str("NSScreenNumber");
-            // SAFETY: Reads the CGDirectDisplayID NSNumber associated with this NSScreen.
-            let display_id: CGDirectDisplayID = unsafe {
-                let ptr: *mut objc2::runtime::AnyObject =
-                    objc2::msg_send![&*desc, objectForKey: &*key];
-                if ptr.is_null() {
-                    0
-                } else {
-                    objc2::msg_send![ptr, unsignedIntValue]
-                }
-            };
-            if display_id == 0 {
+        let cursor_logical = current_cursor_logical_cg();
+        let mut snapshots = Vec::with_capacity(displays.len());
+
+        for disp in displays {
+            // SAFETY: `CGDisplayCreateImage` returns a retained `CGImageRef` released by `CgImageGuard`.
+            let raw_img = unsafe { CGDisplayCreateImage(disp.display_id) };
+            if raw_img.is_null() {
                 continue;
             }
-            // SAFETY: Caller owns the returned CGImage and releases it via `CfOwned`.
-            let raw_img = unsafe { CGDisplayCreateImage(display_id) };
-            if raw_img.is_null() {
-                return Err(CaptureError::PermissionDenied);
-            }
-            let _img_guard = CfOwned(raw_img.cast());
+            let _guard = CgImageGuard(raw_img);
             let image = cg_image_to_pixel_buffer(raw_img)?;
+            let scale_factor =
+                (image.width as f32 / disp.logical_bounds.size.width.max(1.0)).clamp(1.0, 4.0);
             let physical_bounds = PixelRect::new(
-                (logical_bounds.origin.x * scale).round() as i32,
-                (logical_bounds.origin.y * scale).round() as i32,
+                disp.physical_bounds.x,
+                disp.physical_bounds.y,
                 image.width,
                 image.height,
             );
             snapshots.push(DisplaySnapshot {
-                id: format!("cgdisplay:{display_id}"),
-                logical_bounds,
+                id: format!("cgdisplay:{}", disp.display_id),
+                logical_bounds: disp.logical_bounds,
                 physical_bounds,
-                scale_factor: scale,
-                is_primary: idx == 0,
+                scale_factor,
+                is_primary: disp.is_primary,
                 image,
             });
         }
 
         if snapshots.is_empty() {
-            return Err(CaptureError::Internal("failed to capture displays".into()));
+            return Err(CaptureError::PermissionDenied);
         }
+
+        // Prioritize the display containing the active cursor at index 0 (matches Windows).
+        if let Some(cur) = cursor_logical
+            && let Some(idx) = snapshots
+                .iter()
+                .position(|d| d.logical_bounds.contains_point(cur))
+            && idx != 0
+        {
+            snapshots.swap(0, idx);
+        }
+
         Ok(snapshots)
     }
 
     fn capture_screen_pixel_rect(&self, rect: PixelRect) -> Result<PixelBuffer, CaptureError> {
-        // SAFETY: Standard CoreGraphics display rect capture; CGImage freed via `CfOwned`.
-        unsafe {
-            let display_id = CGMainDisplayID();
-            let db = CGDisplayBounds(display_id);
-            let px_w = CGDisplayPixelsWide(display_id).max(1) as f64;
-            let scale = (px_w / db.size.width.max(1.0)).max(1.0);
-            let cg_rect = FfiCgRect {
-                origin: FfiCgPoint {
-                    x: rect.x as f64 / scale,
-                    y: rect.y as f64 / scale,
-                },
-                size: FfiCgSize {
-                    width: rect.width as f64 / scale,
-                    height: rect.height as f64 / scale,
-                },
-            };
-            let raw_img = CGDisplayCreateImageForRect(display_id, cg_rect);
-            if raw_img.is_null() {
-                return Err(CaptureError::PermissionDenied);
-            }
-            let _img_guard = CfOwned(raw_img.cast());
-            cg_image_to_pixel_buffer(raw_img)
+        if rect.is_empty() {
+            return Err(CaptureError::InvalidImage("empty rect".into()));
+        }
+        let displays = list_active_displays_cg();
+        if displays.is_empty() {
+            return Err(CaptureError::Internal("no active macOS displays".into()));
+        }
+
+        // Locate the active display intersecting `rect` (supports both primary and secondary
+        // displays at true Retina backing scale from `CGDisplayCopyDisplayMode`!).
+        let center_x = rect.x + (rect.width as i32) / 2;
+        let center_y = rect.y + (rect.height as i32) / 2;
+        let target = displays
+            .iter()
+            .find(|d| d.physical_bounds.contains_point(center_x, center_y))
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.physical_bounds.intersection(rect).is_some())
+            })
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first())
+            .copied()
+            .ok_or_else(|| CaptureError::Internal("no matching macOS display".into()))?;
+
+        let vis = rect.intersection(target.physical_bounds).unwrap_or(rect);
+        let scale = f64::from(target.scale_factor.max(1.0));
+        let rel_x_px = (vis.x - target.physical_bounds.x).max(0);
+        let rel_y_px = (vis.y - target.physical_bounds.y).max(0);
+        let rel_right_px = rel_x_px + vis.width as i32;
+        let rel_bottom_px = rel_y_px + vis.height as i32;
+
+        // Align capture rectangle outward to integral display-local logical points, then crop
+        // exact backing pixels so odd-pixel Retina coordinates never drift or shear during stitch.
+        let pt_x0 = (f64::from(rel_x_px) / scale).floor();
+        let pt_y0 = (f64::from(rel_y_px) / scale).floor();
+        let pt_x1 = (f64::from(rel_right_px) / scale).ceil().max(pt_x0 + 1.0);
+        let pt_y1 = (f64::from(rel_bottom_px) / scale).ceil().max(pt_y0 + 1.0);
+
+        let cg_rect = CgRect {
+            origin: CgPoint { x: pt_x0, y: pt_y0 },
+            size: CgSize {
+                width: pt_x1 - pt_x0,
+                height: pt_y1 - pt_y0,
+            },
+        };
+
+        // SAFETY: `CGDisplayCreateImageForRect` takes display-local logical points and returns a
+        // retained `CGImageRef` owned and released by `CgImageGuard`.
+        let raw_img = unsafe { CGDisplayCreateImageForRect(target.display_id, cg_rect) };
+        if raw_img.is_null() {
+            return Err(CaptureError::PermissionDenied);
+        }
+        let _guard = CgImageGuard(raw_img);
+        let buf = cg_image_to_pixel_buffer(raw_img)?;
+
+        let crop_x = (rel_x_px - (pt_x0 * scale).round() as i32).max(0);
+        let crop_y = (rel_y_px - (pt_y0 * scale).round() as i32).max(0);
+        if crop_x == 0 && crop_y == 0 && buf.width == vis.width && buf.height == vis.height {
+            Ok(buf)
+        } else {
+            buf.crop(PixelRect::new(crop_x, crop_y, vis.width, vis.height))
         }
     }
 
-    fn list_visible_windows(&self, exclude_pid: u32) -> Vec<WindowSnapRect> {
-        let opts =
-            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-        // SAFETY: Caller owns the returned CFArray and releases it via `CfOwned`.
-        let list = unsafe { CGWindowListCopyWindowInfo(opts.bits(), kCGNullWindowID) };
-        if list.is_null() {
-            return Vec::new();
-        }
-        let _list_guard = CfOwned(list);
+    fn current_cursor_physical_pos(&self) -> Option<(i32, i32)> {
+        let cur = current_cursor_logical_cg()?;
+        let displays = list_active_displays_cg();
+        let disp = displays
+            .iter()
+            .find(|d| d.logical_bounds.contains_point(cur))
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first())?;
+        let px_x = disp.physical_bounds.x
+            + ((cur.x - disp.logical_bounds.origin.x) * disp.scale_factor).round() as i32;
+        let px_y = disp.physical_bounds.y
+            + ((cur.y - disp.logical_bounds.origin.y) * disp.scale_factor).round() as i32;
+        Some((px_x, px_y))
+    }
 
-        let mut windows = Vec::new();
-        let mut ax_seeds: Vec<(i32, u64, i32, Rect)> = Vec::new();
-        // SAFETY: Iterates NSDictionary entries returned by `CGWindowListCopyWindowInfo`.
-        unsafe {
-            let count = CFArrayGetCount(list);
-            let mut z_order = 0i32;
+    fn list_visible_windows(&self, exclude_pid: u32) -> Vec<WindowSnapRect> {
+        autoreleasepool(|_| {
+            let mut out = Vec::new();
+            let mut ax_seeds: Vec<(i32, u64, i32, Rect)> = Vec::new();
+            // SAFETY: `CGWindowListCopyWindowInfo` returns a retained CFArray of window dictionaries
+            // released cleanly via `CfRef`.
+            let list_ptr = unsafe {
+                CGWindowListCopyWindowInfo(
+                    K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                        | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                    0,
+                )
+            };
+            if list_ptr.is_null() {
+                return out;
+            }
+            let list = CfRef(list_ptr);
+            // SAFETY: `list.0` is a valid non-null CFArray returned by `CGWindowListCopyWindowInfo`.
+            let count = unsafe { CFArrayGetCount(list.0) };
+            let mut z = 0i32;
             for i in 0..count {
-                let raw_dict = CFArrayGetValueAtIndex(list, i);
-                if raw_dict.is_null() {
+                // SAFETY: `i` is in `0..count` on the live CFArray `list.0`.
+                let dict = unsafe { CFArrayGetValueAtIndex(list.0, i) };
+                if dict.is_null() {
                     continue;
                 }
-                let pid = ns_dict_i64(raw_dict, "kCGWindowOwnerPID").unwrap_or(-1);
+                // SAFETY: Each array entry is a live CoreGraphics window info NSDictionary.
+                let pid = unsafe { ns_dict_i64(dict, "kCGWindowOwnerPID") }.unwrap_or(0);
                 if pid <= 0 || pid as u32 == exclude_pid {
                     continue;
                 }
-                let layer = ns_dict_i64(raw_dict, "kCGWindowLayer").unwrap_or(0);
+                // SAFETY: `dict` is a live CoreGraphics window info NSDictionary.
+                let layer = unsafe { ns_dict_i64(dict, "kCGWindowLayer") }.unwrap_or(0);
                 if layer != 0 {
                     continue;
                 }
-                let alpha = ns_dict_f64(raw_dict, "kCGWindowAlpha").unwrap_or(1.0);
-                if alpha <= 0.01 {
+                // SAFETY: `dict` is a live CoreGraphics window info NSDictionary.
+                let wid = unsafe { ns_dict_i64(dict, "kCGWindowNumber") }.unwrap_or(0) as u64;
+                // SAFETY: `dict` is a live CoreGraphics window info NSDictionary.
+                let Some(rect) = (unsafe { ns_dict_bounds(dict) }) else {
+                    continue;
+                };
+                if rect.size.width < 16.0 || rect.size.height < 16.0 {
                     continue;
                 }
-                let wid = ns_dict_i64(raw_dict, "kCGWindowNumber").unwrap_or(0) as u64;
-                if let Some(bounds_rect) = ns_dict_rect(raw_dict, "kCGWindowBounds")
-                    && bounds_rect.size.width >= 16.0
-                    && bounds_rect.size.height >= 16.0
-                {
-                    windows.push(WindowSnapRect {
-                        window_id: wid,
-                        parent_window_id: None,
-                        depth: 0,
-                        logical_bounds: bounds_rect,
-                        physical_bounds: None,
-                        z_order,
-                        title: None,
-                    });
-                    if ax_seeds.len() < 4 && !ax_seeds.iter().any(|s| s.0 == pid as i32) {
-                        ax_seeds.push((pid as i32, wid, z_order, bounds_rect));
-                    }
-                    z_order += 1;
+                out.push(WindowSnapRect {
+                    window_id: wid,
+                    parent_window_id: None,
+                    depth: 0,
+                    logical_bounds: rect,
+                    physical_bounds: None,
+                    z_order: z,
+                    title: None,
+                });
+                if ax_seeds.len() < 4 {
+                    ax_seeds.push((pid as i32, wid, z, rect));
                 }
+                z += 1;
             }
-        }
 
-        // Optional bounded Accessibility pass when user already granted Accessibility trust
-        // (zero extra prompt; adds PixPin-style UI element snapping on macOS).
-        if !ax_seeds.is_empty() && unsafe { AXIsProcessTrusted() } {
-            windows.extend(collect_ax_snap_elements(&ax_seeds));
-        }
-
-        windows
+            if !ax_seeds.is_empty() {
+                out.extend(collect_ax_snap_elements(&ax_seeds));
+            }
+            out
+        })
     }
 
     fn send_scroll_wheel_at(
@@ -308,29 +335,23 @@ impl ScreenCapturePort for PlatformScreenCapture {
         logical_pt: Point,
         delta_lines: i32,
         direction: ScrollDirection,
-        allow_send_input_fallback: bool,
+        _allow_send_input_fallback: bool,
     ) -> Result<(), CaptureError> {
         if delta_lines == 0 {
             return Ok(());
         }
-        if allow_send_input_fallback {
-            // SAFETY: Only warp cursor as an explicit fallback when location-tagged event had no effect.
-            unsafe {
-                let _ = CGWarpMouseCursorPosition(FfiCgPoint {
-                    x: logical_pt.x as f64,
-                    y: logical_pt.y as f64,
-                });
-            }
-        }
-        // macOS CoreGraphics wheel convention:
-        // - Vertical (wheel1): negative scrolls DOWN (forward).
-        // - Horizontal (wheel2): negative scrolls RIGHT (forward).
+        // macOS wheel sign convention:
+        // - Vertical wheel1: negative scrolls DOWN (forward).
+        // - Horizontal wheel2: negative scrolls RIGHT (forward).
         let (wheel_count, wheel1, wheel2) = match direction {
-            ScrollDirection::Vertical => (1u32, -delta_lines, 0i32),
-            ScrollDirection::Horizontal => (2u32, 0i32, -delta_lines),
+            ScrollDirection::Vertical => (1, -delta_lines, 0),
+            ScrollDirection::Horizontal => (2, 0, -delta_lines),
         };
+        // Use an isolated private `CGEventSource` with empty flags so physically held modifiers
+        // (Shift/Option/Cmd) never turn vertical scrolls into horizontal scrolls or zoom gestures.
+        let source = CGEventSource::new(CGEventSourceStateID::Private);
         let Some(evt) = CGEvent::new_scroll_wheel_event2(
-            None,
+            source.as_deref(),
             CGScrollEventUnit::Line,
             wheel_count,
             wheel1,
@@ -338,41 +359,44 @@ impl ScreenCapturePort for PlatformScreenCapture {
             0,
         ) else {
             return Err(CaptureError::Internal(
-                "CGEvent::new_scroll_wheel_event2 failed".into(),
+                "CGEventCreateScrollWheelEvent2 failed".into(),
             ));
         };
+        CGEvent::set_flags(Some(&evt), CGEventFlags::empty());
         CGEvent::set_location(
             Some(&evt),
-            NSPoint::new(logical_pt.x as f64, logical_pt.y as f64),
+            NSPoint::new(f64::from(logical_pt.x), f64::from(logical_pt.y)),
         );
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&evt));
         Ok(())
     }
 
     fn read_os_clipboard_for_pin(&self) -> Result<Option<PinClipboardContent>, CaptureError> {
-        let pb = NSPasteboard::generalPasteboard();
-        // SAFETY: Reads static AppKit pasteboard type constants.
-        unsafe {
-            if let Some(png) = pb.dataForType(NSPasteboardTypePNG) {
-                let bytes = png.to_vec();
-                if let Ok(buf) = PixelBuffer::from_encoded_bytes(&bytes) {
-                    return Ok(Some(PinClipboardContent::Image(buf)));
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            // SAFETY: Static AppKit pasteboard type constants.
+            unsafe {
+                if let Some(png_data) = pb.dataForType(NSPasteboardTypePNG) {
+                    let bytes = png_data.to_vec();
+                    if let Ok(buf) = PixelBuffer::from_encoded_bytes(&bytes) {
+                        return Ok(Some(PinClipboardContent::Image(buf)));
+                    }
+                }
+                if let Some(tiff_data) = pb.dataForType(NSPasteboardTypeTIFF) {
+                    let bytes = tiff_data.to_vec();
+                    if let Ok(buf) = PixelBuffer::from_encoded_bytes(&bytes) {
+                        return Ok(Some(PinClipboardContent::Image(buf)));
+                    }
+                }
+                if let Some(text) = pb.stringForType(NSPasteboardTypeString) {
+                    let s = text.to_string();
+                    if !s.trim().is_empty() {
+                        return Ok(Some(PinClipboardContent::Text(s)));
+                    }
                 }
             }
-            if let Some(tiff) = pb.dataForType(NSPasteboardTypeTIFF) {
-                let bytes = tiff.to_vec();
-                if let Ok(buf) = PixelBuffer::from_encoded_bytes(&bytes) {
-                    return Ok(Some(PinClipboardContent::Image(buf)));
-                }
-            }
-            if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
-                let text = s.to_string();
-                if !text.trim().is_empty() {
-                    return Ok(Some(PinClipboardContent::Text(text)));
-                }
-            }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 }
 
@@ -386,121 +410,181 @@ impl SaveFileDialogPort for PlatformSaveFileDialog {
         initial_dir: Option<&str>,
     ) -> Option<PathBuf> {
         let mtm = MainThreadMarker::new()?;
-        let panel = NSSavePanel::savePanel(mtm);
-        let name = NSString::from_str(&format!("{suggested_name}.{}", format.extension()));
-        panel.setNameFieldStringValue(&name);
-        if let Some(dir) = initial_dir.filter(|s| !s.trim().is_empty()) {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(dir));
-            panel.setDirectoryURL(Some(&url));
-        }
-        if panel.runModal() == 1 {
-            panel
-                .URL()
-                .and_then(|u| u.path())
-                .map(|p| PathBuf::from(p.to_string()))
-        } else {
-            None
-        }
+        autoreleasepool(|_| {
+            let panel = NSSavePanel::savePanel(mtm);
+            let name = NSString::from_str(&format!("{suggested_name}.{}", format.extension()));
+            panel.setNameFieldStringValue(&name);
+            if let Some(dir) = initial_dir.filter(|s| !s.trim().is_empty()) {
+                let ns_dir = NSString::from_str(dir);
+                let url = NSURL::fileURLWithPath(&ns_dir);
+                panel.setDirectoryURL(Some(&url));
+            }
+
+            // Activate our Accessory app and raise NSSavePanel above level-25 Pins so saving
+            // directly from a Pin window never hides the Save dialog underneath it.
+            panel.setLevel(SAVE_PANEL_WINDOW_LEVEL);
+            panel.orderFrontRegardless();
+            let current = NSRunningApplication::currentApplication();
+            #[allow(deprecated)]
+            let _ = current
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            let app = NSApplication::sharedApplication(mtm);
+            // SAFETY: `app` is the live shared `NSApplication` on the main thread.
+            let responds_activate: Bool =
+                unsafe { msg_send![&*app, respondsToSelector: sel!(activate)] };
+            if responds_activate == Bool::YES {
+                app.activate();
+            } else {
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+
+            let resp = panel.runModal();
+            if resp == 1 {
+                panel
+                    .URL()
+                    .and_then(|u| u.path())
+                    .map(|p| PathBuf::from(p.to_string()))
+            } else {
+                None
+            }
+        })
     }
 }
 
+/// Converts GPUI's `WindowKind::PopUp` (`NSWindowStyleMask::Titled | FullSizeContentView |
+/// NonactivatingPanel`) into a true borderless fullscreen capture overlay (`NSWindowStyleMask::Borderless`)
+/// so AppKit's `constrainFrameRect:toScreen:` NEVER clamps the overlay 24-38pt below the menu bar
+/// or MacBook notch, disables AppKit's utility pop animation, excludes the window from screen
+/// capture (enabling D34 Live Refresh), and restores GPUI's `NSView` as first responder so every
+/// keyboard shortcut reaches `CaptureOverlayView` immediately.
 pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
-    let RawWindowHandle::AppKit(handle) = raw else {
-        return;
-    };
-    // SAFETY: Configures our own AppKit overlay NSWindow to float above menus/fullscreen spaces
-    // and excludes it from CoreGraphics capture so Refresh Capture recaptures live pixels behind it.
-    unsafe {
-        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
-        if let Some(win) = view.window() {
-            win.setLevel(1000);
-            win.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
-            );
-            win.setSharingType(NSWindowSharingType::None);
-            win.orderFrontRegardless();
-        }
-    }
+    let _ = with_nswindow_and_view(raw, |win, view| {
+        win.setStyleMask(NSWindowStyleMask::Borderless);
+        win.setLevel(CAPTURE_OVERLAY_WINDOW_LEVEL);
+        win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        win.setHasShadow(false);
+        win.setHidesOnDeactivate(false);
+        win.setSharingType(NSWindowSharingType::None);
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        // Changing `styleMask` resigns first responder in AppKit; restore GPUI's view immediately.
+        let _ = win.makeFirstResponder(Some(view));
+    });
 }
 
-pub fn position_capture_overlay_window_physical(_raw: RawWindowHandle, _phys_rect: PixelRect) {}
-
-pub fn configure_pin_window(raw: RawWindowHandle, opacity: f32, click_through: bool) {
-    let RawWindowHandle::AppKit(handle) = raw else {
+/// Positions a macOS fullscreen capture overlay 1:1 over the target monitor's exact full screen
+/// frame (including menu bar, notch, and Dock) in AppKit global coordinates while hidden.
+pub fn position_capture_overlay_window_physical(raw: RawWindowHandle, phys_rect: PixelRect) {
+    let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    // SAFETY: Configures our own pinned NSWindow opacity, level, and mouse-event passthrough.
-    unsafe {
-        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
-        if let Some(win) = view.window() {
-            let win: &NSWindow = &win;
-            win.setLevel(25);
-            win.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
-            );
-            win.setAlphaValue(opacity.clamp(0.15, 1.0) as f64);
-            win.setIgnoresMouseEvents(click_through);
-            win.orderFrontRegardless();
+    let displays = list_active_displays_cg();
+    let logical_bounds = displays
+        .iter()
+        .find(|d| {
+            d.physical_bounds.x == phys_rect.x
+                && d.physical_bounds.y == phys_rect.y
+                && d.physical_bounds.width == phys_rect.width
+                && d.physical_bounds.height == phys_rect.height
+        })
+        .or_else(|| {
+            let cx = phys_rect.x + (phys_rect.width as i32) / 2;
+            let cy = phys_rect.y + (phys_rect.height as i32) / 2;
+            displays
+                .iter()
+                .find(|d| d.physical_bounds.contains_point(cx, cy))
+        })
+        .map(|d| d.logical_bounds)
+        .unwrap_or_else(|| {
+            let scale = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .map(|d| d.scale_factor)
+                .unwrap_or(2.0)
+                .max(1.0);
+            Rect::new(
+                phys_rect.x as f32 / scale,
+                phys_rect.y as f32 / scale,
+                phys_rect.width as f32 / scale,
+                phys_rect.height as f32 / scale,
+            )
+        });
+
+    let _ = with_nswindow_and_view(raw, |win, view| {
+        position_nswindow_logical(win, logical_bounds, mtm);
+        let _ = win.makeFirstResponder(Some(view));
+    });
+}
+
+/// Configures an always-on-top Pin window on macOS:
+/// - Strips `NonactivatingPanel` when interactive (`!click_through`) and restores GPUI's `NSView`
+///   as first responder so clicking/typing/shortcuts (`Esc`, `Cmd+C`, `Cmd+S`, `Cmd+Z`) work cleanly.
+/// - Keeps native `alphaValue = 1.0` so GPUI `.opacity()` is the sole opacity authority (eliminates
+///   the `alpha²` double-opacity dimming bug!).
+pub fn configure_pin_window(raw: RawWindowHandle, _opacity: f32, click_through: bool) {
+    let _ = with_nswindow_and_view(raw, |win, view| {
+        if !click_through {
+            let mut mask = win.styleMask();
+            if mask.contains(NSWindowStyleMask::NonactivatingPanel) {
+                mask.remove(NSWindowStyleMask::NonactivatingPanel);
+                win.setStyleMask(mask);
+                let _ = win.makeFirstResponder(Some(view));
+            }
         }
-    }
+        win.setLevel(PIN_WINDOW_LEVEL);
+        win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        win.setHidesOnDeactivate(false);
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        win.setAlphaValue(1.0);
+        win.setIgnoresMouseEvents(click_through);
+    });
 }
 
 pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
-    let RawWindowHandle::AppKit(handle) = raw else {
-        return;
-    };
-    // SAFETY: Keeps floating Scroll HUD on top and excluded from CoreGraphics capture.
-    unsafe {
-        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
-        if let Some(win) = view.window() {
-            let win: &NSWindow = &win;
-            win.setLevel(1000);
-            win.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
-            );
-            win.setSharingType(NSWindowSharingType::None);
-            win.orderFrontRegardless();
-        }
-    }
+    let _ = with_nswindow_and_view(raw, |win, _view| {
+        win.setLevel(SCROLL_HUD_WINDOW_LEVEL);
+        win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        win.setHidesOnDeactivate(false);
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        win.setSharingType(NSWindowSharingType::None);
+    });
 }
 
 pub fn raise_floating_window(raw: RawWindowHandle) {
-    let RawWindowHandle::AppKit(handle) = raw else {
-        return;
-    };
-    // SAFETY: Raises our own floating AppKit toolbar above sibling HUD windows without stealing focus.
-    unsafe {
-        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
-        if let Some(win) = view.window() {
-            let win: &NSWindow = &win;
-            win.setLevel(1001);
-            win.orderFrontRegardless();
-        }
-    }
+    let _ = with_nswindow_and_view(raw, |win, _view| {
+        win.setLevel(SCROLL_TOOLBAR_RAISED_LEVEL);
+        win.orderFrontRegardless();
+    });
 }
 
 pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
-    let RawWindowHandle::AppKit(handle) = raw else {
-        return;
-    };
-    // SAFETY: Makes scroll capture border click-through and excluded from screen capture.
-    unsafe {
-        let view = &*(handle.ns_view.as_ptr().cast::<NSView>());
-        if let Some(win) = view.window() {
-            let win: &NSWindow = &win;
-            win.setLevel(999);
-            win.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary,
-            );
-            win.setSharingType(NSWindowSharingType::None);
-            win.setIgnoresMouseEvents(true);
-            win.orderFrontRegardless();
-        }
-    }
+    let _ = with_nswindow_and_view(raw, |win, _view| {
+        win.setLevel(SCROLL_FRAME_WINDOW_LEVEL);
+        win.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        win.setHidesOnDeactivate(false);
+        win.setHasShadow(false);
+        win.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        win.setSharingType(NSWindowSharingType::None);
+        win.setIgnoresMouseEvents(true);
+    });
 }
 
 fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRect> {
@@ -527,31 +611,32 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
         if Instant::now() >= deadline || out.len() >= MAX_TOTAL {
             break;
         }
-        // SAFETY: Caller owns the returned AXUIElementRef and frees it via `CfOwned`.
+        // SAFETY: Caller owns the returned `AXUIElementRef` and frees it via `CfRef`.
         let app_ptr = unsafe { AXUIElementCreateApplication(pid) };
         if app_ptr.is_null() {
             continue;
         }
-        let app_ax = CfOwned(app_ptr);
-        // SAFETY: Sets tight 25ms IPC timeout on live AXUIElementRef.
+        let app_ax = CfRef(app_ptr);
+        // SAFETY: Sets tight 25ms IPC timeout on live `AXUIElementRef`.
         unsafe {
             let _ = AXUIElementSetMessagingTimeout(app_ax.0, 0.025);
         }
 
         let mut wins_ptr: *const c_void = std::ptr::null();
-        // SAFETY: Reads `AXWindows` array owned by caller via `CfOwned`.
+        // SAFETY: Reads `AXWindows` array owned by caller via `CfRef`.
         if unsafe { AXUIElementCopyAttributeValue(app_ax.0, attr_windows.0, &mut wins_ptr) }
             != K_AX_ERROR_SUCCESS
             || wins_ptr.is_null()
         {
             continue;
         }
-        let wins_arr = CfOwned(wins_ptr);
+        let wins_arr = CfRef(wins_ptr);
 
-        let mut queue: VecDeque<(CfOwned, u16)> = VecDeque::new();
-        // SAFETY: Iterates `AXWindows` CFArray and retains first matching window.
+        let mut queue: VecDeque<(CfRef, u16)> = VecDeque::new();
+        // SAFETY: `wins_arr.0` is a valid non-null CFArray of `AXUIElementRef`.
         let win_count = unsafe { CFArrayGetCount(wins_arr.0) }.min(4);
         for i in 0..win_count {
+            // SAFETY: `i` is in `0..win_count` on `wins_arr.0`.
             let w_ptr = unsafe { CFArrayGetValueAtIndex(wins_arr.0, i) };
             if w_ptr.is_null() {
                 continue;
@@ -560,9 +645,10 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
                 && (wr.origin.x - parent_rect.origin.x).abs() <= 24.0
                 && (wr.origin.y - parent_rect.origin.y).abs() <= 24.0
             {
+                // SAFETY: Retains borrowed element from `wins_arr` for owned storage in `CfRef`.
                 let retained = unsafe { CFRetain(w_ptr) };
                 if !retained.is_null() {
-                    queue.push_back((CfOwned(retained), 0));
+                    queue.push_back((CfRef(retained), 0));
                     break;
                 }
             }
@@ -573,19 +659,21 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
                 continue;
             }
             let mut kids_ptr: *const c_void = std::ptr::null();
-            // SAFETY: Reads `AXChildren` CFArray owned via `CfOwned`.
+            // SAFETY: Reads `AXChildren` CFArray owned via `CfRef`.
             if unsafe { AXUIElementCopyAttributeValue(elem.0, attr_children.0, &mut kids_ptr) }
                 != K_AX_ERROR_SUCCESS
                 || kids_ptr.is_null()
             {
                 continue;
             }
-            let kids_arr = CfOwned(kids_ptr);
+            let kids_arr = CfRef(kids_ptr);
+            // SAFETY: `kids_arr.0` is a valid non-null CFArray of `AXUIElementRef`.
             let kcount = unsafe { CFArrayGetCount(kids_arr.0) }.min(28);
             for i in 0..kcount {
                 if Instant::now() >= deadline || out.len() >= MAX_TOTAL {
                     break;
                 }
+                // SAFETY: `i` is in `0..kcount` on `kids_arr.0`.
                 let kid = unsafe { CFArrayGetValueAtIndex(kids_arr.0, i) };
                 if kid.is_null() {
                     continue;
@@ -603,9 +691,10 @@ fn collect_ax_snap_elements(seeds: &[(i32, u64, i32, Rect)]) -> Vec<WindowSnapRe
                         && (y1 - parent_rect.bottom()).abs() <= 3.0;
                     if w >= 12.0 && h >= 12.0 {
                         if depth + 1 < MAX_DEPTH && queue.len() < 100 {
+                            // SAFETY: Retains borrowed child element for owned storage in `CfRef`.
                             let retained = unsafe { CFRetain(kid) };
                             if !retained.is_null() {
-                                queue.push_back((CfOwned(retained), depth + 1));
+                                queue.push_back((CfRef(retained), depth + 1));
                             }
                         }
                         if !same_as_parent {
@@ -643,16 +732,16 @@ fn ax_element_rect(
         {
             return None;
         }
-        let pos_ref = CfOwned(pos_ptr);
+        let pos_ref = CfRef(pos_ptr);
         if AXUIElementCopyAttributeValue(elem, attr_size, &mut size_ptr) != K_AX_ERROR_SUCCESS
             || size_ptr.is_null()
         {
             return None;
         }
-        let size_ref = CfOwned(size_ptr);
+        let size_ref = CfRef(size_ptr);
 
-        let mut pt = FfiCgPoint::default();
-        let mut sz = FfiCgSize::default();
+        let mut pt = CgPoint::default();
+        let mut sz = CgSize::default();
         if !AXValueGetValue(
             pos_ref.0,
             K_AX_VALUE_CGPOINT_TYPE,
@@ -678,128 +767,202 @@ fn ax_element_rect(
 }
 
 pub fn write_png_to_os_clipboard(png: &[u8]) -> Result<(), String> {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-    let data = NSData::with_bytes(png);
-    // SAFETY: Standard AppKit PNG pasteboard write.
-    let ok = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
-    if ok {
-        Ok(())
-    } else {
-        Err("NSPasteboard setData failed".into())
-    }
+    // Encode TIFF sibling beforehand so native macOS apps (Notes, Preview, Mail, Keynote) accept
+    // direct image paste alongside PNG-capable apps.
+    let tiff_bytes = image::load_from_memory(png).ok().and_then(|img| {
+        let mut tiff = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut tiff),
+            image::ImageFormat::Tiff,
+        )
+        .ok()
+        .map(|()| tiff)
+    });
+
+    autoreleasepool(|_| {
+        let item = NSPasteboardItem::new();
+        let png_data = NSData::with_bytes(png);
+        // SAFETY: `NSPasteboardTypePNG` is a valid static AppKit pasteboard type.
+        let _ = unsafe { item.setData_forType(&png_data, NSPasteboardTypePNG) };
+        if let Some(tiff) = tiff_bytes.as_deref() {
+            let tiff_data = NSData::with_bytes(tiff);
+            // SAFETY: `NSPasteboardTypeTIFF` is a valid static AppKit pasteboard type.
+            let _ = unsafe { item.setData_forType(&tiff_data, NSPasteboardTypeTIFF) };
+        }
+        let writers: [Retained<ProtocolObject<dyn NSPasteboardWriting>>; 1] =
+            [ProtocolObject::from_retained(item)];
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let arr = NSArray::from_retained_slice(&writers);
+        if pb.writeObjects(&arr) {
+            Ok(())
+        } else {
+            Err("NSPasteboard writeObjects failed".into())
+        }
+    })
 }
 
 pub fn write_text_to_os_clipboard(text: &str) -> Result<(), String> {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-    let ns = NSString::from_str(text);
-    // SAFETY: Standard AppKit UTF-8 string pasteboard write.
-    let ok = unsafe { pb.setString_forType(&ns, NSPasteboardTypeString) };
-    if ok {
-        Ok(())
-    } else {
-        Err("NSPasteboard setString failed".into())
-    }
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns = NSString::from_str(text);
+        // SAFETY: Standard AppKit UTF-8 string pasteboard write.
+        let ok = unsafe { pb.setString_forType(&ns, NSPasteboardTypeString) };
+        if ok {
+            Ok(())
+        } else {
+            Err("NSPasteboard setString failed".into())
+        }
+    })
 }
 
 fn cg_image_to_pixel_buffer(raw_img: *const CGImage) -> Result<PixelBuffer, CaptureError> {
-    // SAFETY: `raw_img` is a valid retained CGImage owned by the caller.
+    // SAFETY: `raw_img` is a valid retained `CGImage` owned by the caller for this synchronous call.
     unsafe {
         let img = &*raw_img;
         let w = CGImage::width(Some(img)) as u32;
         let h = CGImage::height(Some(img)) as u32;
-        let bpr = CGImage::bytes_per_row(Some(img));
-        let provider = CGImageGetDataProvider(raw_img);
-        if provider.is_null() {
+        if w == 0 || h == 0 {
             return Err(CaptureError::InvalidImage(
-                "CGImage has no data provider".into(),
+                "empty CGImage dimensions".into(),
             ));
         }
-        let data = CGDataProviderCopyData(provider);
-        if data.is_null() {
-            return Err(CaptureError::InvalidImage(
-                "CGDataProviderCopyData returned null".into(),
-            ));
-        }
-        let _data_guard = CfOwned(data);
-        let len = CFDataGetLength(data).max(0) as usize;
-        let ptr = CFDataGetBytePtr(data);
-        if ptr.is_null() || len == 0 {
-            return Err(CaptureError::InvalidImage("empty CGImage buffer".into()));
-        }
-        let bytes = std::slice::from_raw_parts(ptr, len);
 
+        let bpp = CGImage::bits_per_pixel(Some(img));
+        let alpha_info = CGImage::alpha_info(Some(img));
+        let byte_order = CGImage::byte_order_info(Some(img));
+        let is_bgra8_le = bpp == 32
+            && byte_order == CGImageByteOrderInfo::Order32Little
+            && matches!(
+                alpha_info,
+                CGImageAlphaInfo::PremultipliedFirst
+                    | CGImageAlphaInfo::NoneSkipFirst
+                    | CGImageAlphaInfo::First
+            );
+
+        if is_bgra8_le {
+            let bpr = CGImage::bytes_per_row(Some(img));
+            let provider = CGImageGetDataProvider(raw_img);
+            if !provider.is_null() {
+                let data = CGDataProviderCopyData(provider);
+                if !data.is_null() {
+                    let _data_guard = CfRef(data);
+                    let len = CFDataGetLength(data).max(0) as usize;
+                    let ptr = CFDataGetBytePtr(data);
+                    let row_bytes = (w as usize) * 4;
+                    if !ptr.is_null() && len >= row_bytes {
+                        let bytes = std::slice::from_raw_parts(ptr, len);
+                        let mut rgba = vec![0u8; row_bytes * (h as usize)];
+                        for y in 0..h as usize {
+                            let src_start = y * bpr;
+                            if src_start + row_bytes > bytes.len() {
+                                break;
+                            }
+                            let dst_start = y * row_bytes;
+                            for (dst_px, src_px) in rgba[dst_start..dst_start + row_bytes]
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(
+                                    bytes[src_start..src_start + row_bytes]
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter(),
+                                )
+                            {
+                                dst_px[0] = src_px[2];
+                                dst_px[1] = src_px[1];
+                                dst_px[2] = src_px[0];
+                                dst_px[3] = 255;
+                            }
+                        }
+                        return PixelBuffer::new(w, h, rgba);
+                    }
+                }
+            }
+        }
+
+        // Fallback for 10-bit/16-bit HDR XDR displays or non-BGRA layouts: normalize directly
+        // into an 8-bit sRGB RGBA8 `CGBitmapContext`.
         let row_bytes = (w as usize) * 4;
         let mut rgba = vec![0u8; row_bytes * (h as usize)];
-        for y in 0..h as usize {
-            let src_start = y * bpr;
-            if src_start + row_bytes > bytes.len() {
-                break;
-            }
-            let dst_start = y * row_bytes;
-            for (dst_px, src_px) in rgba[dst_start..dst_start + row_bytes]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(
-                    bytes[src_start..src_start + row_bytes]
-                        .as_chunks::<4>()
-                        .0
-                        .iter(),
-                )
-            {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = 255;
-            }
+        let srgb_space =
+            CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).or_else(CGColorSpace::new_device_rgb);
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::OrderDefault.0;
+        let ctx = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            w as usize,
+            h as usize,
+            8,
+            row_bytes,
+            srgb_space.as_deref(),
+            bitmap_info,
+        )
+        .ok_or_else(|| CaptureError::InvalidImage("CGBitmapContextCreate failed".into()))?;
+
+        CGContext::draw_image(
+            Some(&ctx),
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(f64::from(w), f64::from(h)),
+            ),
+            Some(img),
+        );
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
         }
         PixelBuffer::new(w, h, rgba)
     }
 }
 
+/// # Safety
+/// `dict` must be a valid non-null `NSDictionary` pointer from CoreGraphics window list.
 unsafe fn ns_dict_i64(dict: *const c_void, key: &str) -> Option<i64> {
     let ns_key = NSString::from_str(key);
     // SAFETY: Caller passes a valid NSDictionary pointer from CoreGraphics window list.
     unsafe {
-        let val: *mut objc2::runtime::AnyObject =
-            objc2::msg_send![dict.cast::<objc2::runtime::AnyObject>(), objectForKey: &*ns_key];
-        if val.is_null() {
+        let obj: *mut AnyObject = msg_send![dict.cast::<AnyObject>(), objectForKey: &*ns_key];
+        if obj.is_null() {
             return None;
         }
-        let out: i64 = objc2::msg_send![val, longLongValue];
-        Some(out)
+        let val: i64 = msg_send![obj, longLongValue];
+        Some(val)
     }
 }
 
-unsafe fn ns_dict_rect(dict: *const c_void, key: &str) -> Option<Rect> {
-    let ns_key = NSString::from_str(key);
-    // SAFETY: Parses CoreGraphics window bounds sub-dictionary (`X`, `Y`, `Width`, `Height`).
-    unsafe {
-        let sub: *mut objc2::runtime::AnyObject =
-            objc2::msg_send![dict.cast::<objc2::runtime::AnyObject>(), objectForKey: &*ns_key];
-        if sub.is_null() {
-            return None;
-        }
-        let x = ns_dict_f64(sub.cast(), "X")?;
-        let y = ns_dict_f64(sub.cast(), "Y")?;
-        let w = ns_dict_f64(sub.cast(), "Width")?;
-        let h = ns_dict_f64(sub.cast(), "Height")?;
-        Some(Rect::new(x as f32, y as f32, w as f32, h as f32))
-    }
-}
-
+/// # Safety
+/// `dict` must be a valid non-null `NSDictionary` pointer from CoreGraphics window bounds.
 unsafe fn ns_dict_f64(dict: *const c_void, key: &str) -> Option<f64> {
     let ns_key = NSString::from_str(key);
-    // SAFETY: Queries standard numeric key from window bounds dictionary.
+    // SAFETY: Caller passes a valid NSDictionary pointer from CoreGraphics window bounds.
     unsafe {
-        let val: *mut objc2::runtime::AnyObject =
-            objc2::msg_send![dict.cast::<objc2::runtime::AnyObject>(), objectForKey: &*ns_key];
-        if val.is_null() {
+        let obj: *mut AnyObject = msg_send![dict.cast::<AnyObject>(), objectForKey: &*ns_key];
+        if obj.is_null() {
             return None;
         }
-        let out: f64 = objc2::msg_send![val, doubleValue];
-        Some(out)
+        let val: f64 = msg_send![obj, doubleValue];
+        Some(val)
+    }
+}
+
+/// # Safety
+/// `dict` must be a valid non-null `NSDictionary` pointer from CoreGraphics window list.
+unsafe fn ns_dict_bounds(dict: *const c_void) -> Option<Rect> {
+    let ns_key = NSString::from_str("kCGWindowBounds");
+    // SAFETY: Caller passes a valid NSDictionary pointer from CoreGraphics window list.
+    unsafe {
+        let bounds_dict: *mut AnyObject =
+            msg_send![dict.cast::<AnyObject>(), objectForKey: &*ns_key];
+        if bounds_dict.is_null() {
+            return None;
+        }
+        let ptr = bounds_dict.cast::<c_void>();
+        let x = ns_dict_f64(ptr, "X")? as f32;
+        let y = ns_dict_f64(ptr, "Y")? as f32;
+        let w = ns_dict_f64(ptr, "Width")? as f32;
+        let h = ns_dict_f64(ptr, "Height")? as f32;
+        Some(Rect::new(x, y, w, h))
     }
 }

@@ -88,13 +88,15 @@ pub fn flatten_annotations(
             } => {
                 apply_magnifier(
                     &mut out,
-                    *x0,
-                    *y0,
-                    *x1,
-                    *y1,
-                    *zoom,
-                    item.color,
-                    item.stroke_width,
+                    MagnifierSpec {
+                        x0: *x0,
+                        y0: *y0,
+                        x1: *x1,
+                        y1: *y1,
+                        zoom: *zoom,
+                        border_color: item.color,
+                        stroke: item.stroke_width,
+                    },
                 );
             }
             AnnotationKind::Rect {
@@ -119,13 +121,15 @@ pub fn flatten_annotations(
             } => {
                 draw_ellipse(
                     &mut out,
-                    *x0,
-                    *y0,
-                    *x1,
-                    *y1,
-                    item.stroke_width,
-                    *filled,
-                    item.color,
+                    EllipseSpec {
+                        x0: *x0,
+                        y0: *y0,
+                        x1: *x1,
+                        y1: *y1,
+                        stroke: item.stroke_width,
+                        filled: *filled,
+                        color: item.color,
+                    },
                 );
             }
             AnnotationKind::Line { x0, y0, x1, y1 } => {
@@ -332,34 +336,6 @@ pub fn apply_export_style(src: &PixelBuffer, style: CaptureExportStyle) -> Pixel
     out
 }
 
-/// Extracts a `(2*radius + 1) x (2*radius + 1)` pixel patch centered on `(cx, cy)` for the magnifier loupe.
-pub fn extract_magnifier_patch(
-    src: &PixelBuffer,
-    cx: i32,
-    cy: i32,
-    radius: i32,
-) -> (PixelBuffer, RgbaColor) {
-    let r = radius.clamp(2, 24);
-    let side = (r * 2 + 1) as u32;
-    let mut patch = PixelBuffer::solid(side, side, 16, 18, 24, 255);
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let sx = cx + dx;
-            let sy = cy + dy;
-            if sx >= 0 && sy >= 0 && sx < src.width as i32 && sy < src.height as i32 {
-                let px = src.sample_rgba(sx, sy);
-                let di = (((dy + r) as u32) * side + ((dx + r) as u32)) as usize * 4;
-                patch.rgba[di..di + 4].copy_from_slice(&px);
-            }
-        }
-    }
-    let center = src.sample_rgba(cx, cy);
-    (
-        patch,
-        RgbaColor::rgba(center[0], center[1], center[2], center[3]),
-    )
-}
-
 /// Extracts a `(2*radius + 1) x (2*radius + 1)` pixel patch across all connected monitors in
 /// OS virtual physical coordinates so the cursor loupe stays seamless right across display edges.
 pub fn extract_virtual_magnifier_patch(
@@ -447,9 +423,8 @@ fn stroke_rect(
     draw_thick_line(buf, lx, by, lx, ty, stroke, color);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_ellipse(
-    buf: &mut PixelBuffer,
+#[derive(Clone, Copy)]
+struct EllipseSpec {
     x0: f32,
     y0: f32,
     x1: f32,
@@ -457,7 +432,18 @@ fn draw_ellipse(
     stroke: f32,
     filled: bool,
     color: RgbaColor,
-) {
+}
+
+fn draw_ellipse(buf: &mut PixelBuffer, spec: EllipseSpec) {
+    let EllipseSpec {
+        x0,
+        y0,
+        x1,
+        y1,
+        stroke,
+        filled,
+        color,
+    } = spec;
     let rx = ((x1 - x0).abs() * 0.5).max(1.0);
     let ry = ((y1 - y0).abs() * 0.5).max(1.0);
     let cx = (x0 + x1) * 0.5;
@@ -1055,7 +1041,18 @@ fn apply_spotlights(
     for &(x0, y0, x1, y1, ellipse, color, stroke) in spotlights {
         let s = stroke.clamp(1.5, 6.0);
         if ellipse {
-            draw_ellipse(buf, x0, y0, x1, y1, s, false, color);
+            draw_ellipse(
+                buf,
+                EllipseSpec {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    stroke: s,
+                    filled: false,
+                    color,
+                },
+            );
         } else {
             stroke_rect(buf, x0, y0, x1, y1, s, color);
         }
@@ -1235,9 +1232,8 @@ pub fn compute_spotlight_veil_rects(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_magnifier(
-    buf: &mut PixelBuffer,
+#[derive(Clone, Copy)]
+struct MagnifierSpec {
     x0: f32,
     y0: f32,
     x1: f32,
@@ -1245,7 +1241,18 @@ fn apply_magnifier(
     zoom: f32,
     border_color: RgbaColor,
     stroke: f32,
-) {
+}
+
+fn apply_magnifier(buf: &mut PixelBuffer, spec: MagnifierSpec) {
+    let MagnifierSpec {
+        x0,
+        y0,
+        x1,
+        y1,
+        zoom,
+        border_color,
+        stroke,
+    } = spec;
     let cx = (x0 + x1) * 0.5;
     let cy = (y0 + y1) * 0.5;
     let radius = ((x1 - x0).abs().min((y1 - y0).abs()) * 0.5).max(8.0);
@@ -1275,23 +1282,27 @@ fn apply_magnifier(
     let sw = stroke.clamp(2.0, 8.0);
     draw_ellipse(
         buf,
-        cx - radius - 1.5,
-        cy - radius - 1.5,
-        cx + radius + 1.5,
-        cy + radius + 1.5,
-        sw + 2.0,
-        false,
-        RgbaColor::rgb(255, 255, 255),
+        EllipseSpec {
+            x0: cx - radius - 1.5,
+            y0: cy - radius - 1.5,
+            x1: cx + radius + 1.5,
+            y1: cy + radius + 1.5,
+            stroke: sw + 2.0,
+            filled: false,
+            color: RgbaColor::rgb(255, 255, 255),
+        },
     );
     draw_ellipse(
         buf,
-        cx - radius,
-        cy - radius,
-        cx + radius,
-        cy + radius,
-        sw,
-        false,
-        border_color,
+        EllipseSpec {
+            x0: cx - radius,
+            y0: cy - radius,
+            x1: cx + radius,
+            y1: cy + radius,
+            stroke: sw,
+            filled: false,
+            color: border_color,
+        },
     );
 }
 
@@ -1771,7 +1782,11 @@ mod tests {
         // Arrow head tip near (50, 25) must be blue
         assert!(flat.sample_rgba(48, 24)[2] > 180);
 
-        let (patch, center) = extract_magnifier_patch(&flat, 80, 20, 4);
+        let displays = vec![(
+            crate::model::PixelRect::new(0, 0, flat.width, flat.height),
+            Arc::new(flat),
+        )];
+        let (patch, center) = extract_virtual_magnifier_patch(&displays, 80, 20, 4);
         assert_eq!(patch.width, 9);
         assert_eq!(patch.height, 9);
         assert_eq!(center, RgbaColor::rgb(17, 24, 39));

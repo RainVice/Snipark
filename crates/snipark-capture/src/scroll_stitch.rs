@@ -38,7 +38,6 @@ impl Default for StitchConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StitchStepOutcome {
-    Initial,
     ExtendedForward {
         delta: u32,
         total_width: u32,
@@ -143,11 +142,13 @@ impl ScrollStitcher {
         self.frame_count
     }
 
-    pub fn leading_static_band(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn leading_static_band(&self) -> u32 {
         self.leading_band
     }
 
-    pub fn trailing_static_band(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn trailing_static_band(&self) -> u32 {
         self.trailing_band
     }
 
@@ -155,11 +156,13 @@ impl ScrollStitcher {
         (self.canvas_w, self.canvas_h)
     }
 
-    pub fn current_width(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn current_width(&self) -> u32 {
         self.canvas_w
     }
 
-    pub fn current_height(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn current_height(&self) -> u32 {
         self.canvas_h
     }
 
@@ -265,18 +268,20 @@ impl ScrollStitcher {
         // `[-(view_len - min_overlap) ..= content_len - min_overlap]` around `viewport_offset`.
         let match_res = locate_frame_on_canvas(
             self.canvas_as_view(),
-            &self.last_frame,
             next,
-            dir,
-            self.leading_band,
-            content_len,
-            interior_start,
-            view_len,
-            self.viewport_offset,
-            self.last_delta,
-            self.config.min_shift,
-            max_step,
-            min_overlap,
+            CanvasMatchWindow {
+                dir,
+                content_start: self.leading_band,
+                content_len,
+                interior_start,
+                view_len,
+            },
+            MatchSearchBounds {
+                viewport_offset: self.viewport_offset,
+                min_shift: self.config.min_shift,
+                max_step,
+                min_overlap,
+            },
         );
 
         let Some(matched) = match_res else {
@@ -713,14 +718,6 @@ impl ScrollStitcher {
         }
     }
 
-    pub fn current_image(&self) -> PixelBuffer {
-        PixelBuffer {
-            width: self.canvas_w,
-            height: self.canvas_h,
-            rgba: self.canvas_rgba.clone(),
-        }
-    }
-
     pub fn finalize(self) -> PixelBuffer {
         PixelBuffer {
             width: self.canvas_w,
@@ -1117,20 +1114,32 @@ fn overlap_2d_score(
     trimmed_slice_mean(&mut diffs)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn canvas_overlap_2d_score(
-    canvas: CanvasView<'_>,
-    next: &PixelBuffer,
+#[derive(Clone, Copy)]
+struct CanvasMatchWindow {
     dir: ScrollDirection,
     content_start: u32,
     content_len: u32,
     interior_start: u32,
     view_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MatchSearchBounds {
+    viewport_offset: u32,
+    min_shift: u32,
+    max_step: u32,
+    min_overlap: u32,
+}
+
+fn canvas_overlap_2d_score(
+    canvas: CanvasView<'_>,
+    next: &PixelBuffer,
+    win: CanvasMatchWindow,
     pos: i32,
     cross_step: usize,
 ) -> Option<(f32, u32)> {
     let c_start = pos.max(0) as u32;
-    let c_end = (pos + view_len as i32).min(content_len as i32);
+    let c_end = (pos + win.view_len as i32).min(win.content_len as i32);
     if c_end <= c_start as i32 {
         return None;
     }
@@ -1148,9 +1157,9 @@ fn canvas_overlap_2d_score(
         diffs.push(slice_mean_abs_diff_view(
             canvas,
             next_view,
-            dir,
-            content_start + c_start + i,
-            interior_start + n_start + i,
+            win.dir,
+            win.content_start + c_start + i,
+            win.interior_start + n_start + i,
             cross_step,
         ));
         i += step_axis;
@@ -1169,22 +1178,25 @@ struct CanvasMatch {
     second_best_sad: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn locate_frame_on_canvas(
     canvas: CanvasView<'_>,
-    _last_frame: &PixelBuffer,
     next: &PixelBuffer,
-    dir: ScrollDirection,
-    content_start: u32,
-    content_len: u32,
-    interior_start: u32,
-    view_len: u32,
-    viewport_offset: u32,
-    _last_delta: i32,
-    min_shift: u32,
-    max_step: u32,
-    min_overlap: u32,
+    win: CanvasMatchWindow,
+    bounds: MatchSearchBounds,
 ) -> Option<CanvasMatch> {
+    let CanvasMatchWindow {
+        dir,
+        content_start,
+        content_len,
+        interior_start,
+        view_len,
+    } = win;
+    let MatchSearchBounds {
+        viewport_offset,
+        min_shift,
+        max_step,
+        min_overlap,
+    } = bounds;
     if view_len <= min_shift + 4 || content_len < view_len {
         return None;
     }
@@ -1293,19 +1305,9 @@ fn locate_frame_on_canvas(
     let coarse_step = (cross_len / 96).max(1) as usize;
     let fine_step = (cross_len / 180).max(1) as usize;
 
-    let anchor_sad = canvas_overlap_2d_score(
-        canvas,
-        next,
-        dir,
-        content_start,
-        content_len,
-        interior_start,
-        view_len,
-        anchor,
-        coarse_step,
-    )
-    .map(|(s, _)| s)
-    .unwrap_or(f32::MAX);
+    let anchor_sad = canvas_overlap_2d_score(canvas, next, win, anchor, coarse_step)
+        .map(|(s, _)| s)
+        .unwrap_or(f32::MAX);
 
     let effective_cost = |pos: i32, sad: f32, overlap: u32| -> f32 {
         let ratio = (overlap as f32 / view_len as f32).clamp(0.0, 1.0);
@@ -1315,17 +1317,8 @@ fn locate_frame_on_canvas(
     // Stage 2: Exact 2D verification on top forward and reverse candidates.
     let mut verified: Vec<(i32, f32, f32)> = Vec::new(); // (pos, raw_sad, eff_cost)
     for &(cand, _) in rev_cands.iter().take(12).chain(fwd_cands.iter().take(12)) {
-        if let Some((sad, overlap)) = canvas_overlap_2d_score(
-            canvas,
-            next,
-            dir,
-            content_start,
-            content_len,
-            interior_start,
-            view_len,
-            cand,
-            coarse_step,
-        ) {
+        if let Some((sad, overlap)) = canvas_overlap_2d_score(canvas, next, win, cand, coarse_step)
+        {
             if overlap < min_overlap {
                 continue;
             }
@@ -1345,17 +1338,7 @@ fn locate_frame_on_canvas(
         if (cand - anchor).unsigned_abs() < min_shift {
             continue;
         }
-        if let Some((sad, overlap)) = canvas_overlap_2d_score(
-            canvas,
-            next,
-            dir,
-            content_start,
-            content_len,
-            interior_start,
-            view_len,
-            cand,
-            fine_step,
-        ) {
+        if let Some((sad, overlap)) = canvas_overlap_2d_score(canvas, next, win, cand, fine_step) {
             if overlap < min_overlap {
                 continue;
             }

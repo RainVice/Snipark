@@ -14,7 +14,7 @@ Rust 单仓库，先按模块划分。只在实际独立构建、隔离系统依
 | **capture** | 像素缓冲、选区/窗口吸附、原图坐标矢量标注、扁平光栅化（含马赛克与实色遮盖）、滚动长截图拼接、OCR 阅读顺序与框选、贴图模型 | 引入剪贴板服务、SQLite、GPUI 或平台句柄 | 
 | **desktop** | 依赖装配、生命周期、后台任务退出 | 复制业务逻辑 | 
 
-依赖朝向领域和应用用例。**剪贴板、截图/贴图与设置三大 UI 模块严格三向零互引**：`snipark-application`（`ClipboardService`）不依赖 `snipark-capture`，`snipark-capture` 不依赖 `snipark-application`/`snipark-storage`；`snipark-ui` 按 `shared/`、`clipboard/`、`capture/`、`settings/` 拆分，公共配置/热键/设置窗状态收敛到中立 `shared/config_store.rs`（`AppConfigStore`），公共翻译收敛到 `shared/translation.rs`（`SharedTranslator`），`clipboard/`、`capture/`、`settings/` 彼此零互相引用，仅通过顶层装配层 `app_controller.rs`（`SniparkAppController`）以窄回调连接。禁止全局可变服务定位器、万能事件总线和一功能一套复制逻辑。所有面向用户的文案（主面板、设置页、托盘菜单、截图工具栏、贴图菜单、错误提示、权限引导）统一经 `i18n` 键解析，禁止在业务代码或 UI 组件中硬编码自然语言字符串。
+依赖朝向领域和应用用例。**剪贴板、截图/贴图与设置三大 UI 模块严格三向零互引**：`snipark-application`（`ClipboardService`）不依赖 `snipark-capture`，`snipark-capture` 不依赖 `snipark-application`/`snipark-storage`；`snipark-ui` 按 `shared/`（含 `config_store`、`translation`、`ui_kit`、`glass_controls`、`liquid_glass/`、`theme`、`icons`、`rich_text`、`text_input`）、`clipboard/`（含 `panel_view/`）、`capture/`（含 `overlay_view/`、`shared_annotation`、`scroll_runner`）、`settings/`（含 `settings_view/`）拆分，`snipark-platform` 将两端公共 FFI 与几何收口至 `macos_common` / `win_common`。公共配置/热键/设置窗状态收敛到中立 `shared/config_store.rs`（`AppConfigStore`），公共翻译收敛到 `shared/translation.rs`（`SharedTranslator`），`clipboard/`、`capture/`、`settings/` 彼此零互相引用，仅通过顶层装配层 `app_controller.rs`（`SniparkAppController`）以窄回调连接。禁止全局可变服务定位器、万能事件总线和一功能一套复制逻辑。所有面向用户的文案（主面板、设置页、托盘菜单、截图工具栏、贴图菜单、错误提示、权限引导）统一经 `i18n` 键解析，禁止在业务代码或 UI 组件中硬编码自然语言字符串。
 
 ### 数据流
 
@@ -24,16 +24,16 @@ Rust 单仓库，先按模块划分。只在实际独立构建、隔离系统依
 
 3. 单一入库用例 `ingest` 接受内容、时间、来源、`is_sensitive` 及可选本次操作标识。文本与富文本表示保留，文件为引用，图像转自有像素或受控附件。内容去重按类型与有效载荷摘要，保留原始换行与格式。来源事件与内容分开保存。索引与关系同事务提交。
 
-4. 记录、来源事件、分类、分类关系、附件与派生 `ocr_results` 分开建模。稳定 ID 不用行号。图片临时写入后原子发布，事务失败回收孤儿。删除时验证引用并级联清理 `ocr_results`。清理先排除固定记录。搜索覆盖中英文、文件名及已附加的 OCR 文本。
+4. 记录、来源事件、分类、分类关系、附件与派生 `ocr_results` 分开建模（当前 SQLite 架构版本 `schema_version = "2"`，统一由 `search_index` 表支撑单字/双字中日韩与英文子串搜索，不维护冗余 FTS 影子表；拒绝旧版/未知版本且不修改原库一字节，对损坏枚举或时间戳严格 fail-fast 报错）。稳定 ID 不用行号。图片临时写入后原子发布，事务失败回收孤儿。删除时验证引用并级联清理 `ocr_results`。清理先排除固定记录。搜索覆盖中英文、文件名及已附加的 OCR 文本。
 
 5. 自身写回优先匹配操作标识与系统版本。缺少标识时只在证据充分时抑制，禁止按固定时间吞掉所有复制。队列有界，满载有统计，不静默丢弃。日志不得带原文和摘要。
 
 ### 截图与贴图解耦契约
 
-* `snipark-capture` 仅通过窄接口 `ScreenCapturePort`、`OcrEnginePort`、`SaveFileDialogPort` 访问 `snipark-platform` 的截图/窗口枚举/滚轮模拟/本地原生 OCR/另存为能力；`Ctrl+2` 贴剪贴板直接由平台适配层读取系统剪贴板（支持图片、文本、HEX/RGB 色值卡片），不调用 `ClipboardService`。
+* `snipark-capture` 仅通过窄接口 `ScreenCapturePort`、`OcrEnginePort`、`SaveFileDialogPort` 访问 `snipark-platform` 的截图/窗口枚举/滚轮模拟/本地原生 OCR/另存为能力；全局贴剪贴板直接由平台适配层读取系统剪贴板（支持图片、文本、HEX/RGB 色值卡片），不调用 `ClipboardService`。
 
 * 截图模块产出最终 `PixelBuffer` 后经 `CaptureHostCallbacks` 上报给 `app_controller.rs`；仅由装配层调用 `ClipboardService::ingest_internal_image`（走单一 `ingest` 路径，`SourceMethod::InternalAction`）。用户选择复制时写入系统剪贴板并复用自身写回抑制（只产生一条历史）；仅保存文件时不改写系统剪贴板。
 
-* OCR 按 `(entry_id, content_version)` 写入 `ocr_results` 并更新 FTS 搜索索引，既不替换原图也不新建重复文本记录。结果晚到时若条目已删除或版本不匹配，事务内静默丢弃。
+* OCR 按 `(entry_id, content_version)` 写入 `ocr_results` 并同步更新 `search_index` 检索文本，既不替换原图也不新建重复文本记录。结果晚到时若条目已删除或版本不匹配，事务内静默丢弃。
 
 * 剪贴板历史菜单（贴图/重新标注/OCR）通过 `ClipboardHostCallbacks` 上报给 `app_controller.rs`，再读取附件字节交给 `CaptureCoordinator`，保持两端零耦合。未触发截图时不得请求录屏权限。

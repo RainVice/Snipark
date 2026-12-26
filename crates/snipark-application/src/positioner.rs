@@ -25,13 +25,17 @@ pub fn is_valid_caret_rect(rect: Rect) -> bool {
     rect.size.width >= 1.0 || rect.size.height >= 1.0
 }
 
-/// Converts a physical-pixel point into GPUI logical DIPs using the monitor's DPI scale factor.
-pub fn physical_point_to_logical(x: f32, y: f32, scale_factor: f32) -> Point {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+fn sanitize_scale(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
     } else {
         1.0
-    };
+    }
+}
+
+/// Converts a physical-pixel point into GPUI logical DIPs using the monitor's DPI scale factor.
+pub fn physical_point_to_logical(x: f32, y: f32, scale_factor: f32) -> Point {
+    let scale = sanitize_scale(scale_factor);
     Point {
         x: x / scale,
         y: y / scale,
@@ -47,11 +51,7 @@ pub fn physical_rect_to_logical(
     bottom: f32,
     scale_factor: f32,
 ) -> Rect {
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    };
+    let scale = sanitize_scale(scale_factor);
     Rect::new(
         left / scale,
         top / scale,
@@ -60,7 +60,10 @@ pub fn physical_rect_to_logical(
     )
 }
 
-fn find_display_for_point(displays: &[DisplayWorkArea], point: Option<Point>) -> DisplayWorkArea {
+pub fn find_display_for_point(
+    displays: &[DisplayWorkArea],
+    point: Option<Point>,
+) -> DisplayWorkArea {
     if let Some(p) = point
         && let Some(found) = displays.iter().find(|d| d.work_area.contains_point(p))
     {

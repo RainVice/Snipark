@@ -12,7 +12,6 @@ chrono.workspace = true
 directories.workspace = true
 image.workspace = true
 raw-window-handle.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 snipark-i18n.workspace = true
@@ -24,7 +23,7 @@ windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-app-kit.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSPasteboardItem", "NSGraphics"] }
 objc2-core-graphics.workspace = true
 objc2-foundation.workspace = true
 

@@ -6,6 +6,9 @@ use gpui::{
 };
 
 const MAX_RICH_TEXT_CHARS: usize = 12_000;
+const WCAG_MIN_CONTRAST: f32 = 4.5;
+const GLASS_SURFACE_LUMA_LIGHT: f32 = 0.78;
+const GLASS_SURFACE_LUMA_DARK: f32 = 0.05;
 
 #[derive(Debug, Clone)]
 pub struct ParsedRichText {
@@ -128,25 +131,14 @@ impl RichBuilder {
         }
 
         if let Some(hl) = style.to_highlight() {
-            if let Some((prev_range, prev_hl)) = self.highlights.last_mut()
-                && prev_range.end == start
-                && *prev_hl == hl
-            {
-                prev_range.end = end;
-            } else {
-                self.highlights.push((start..end, hl));
-            }
+            push_merged_span(&mut self.highlights, start..end, hl);
         }
         if style.monospace {
-            let family = SharedString::from("monospace");
-            if let Some((prev_range, prev_fam)) = self.font_families.last_mut()
-                && prev_range.end == start
-                && *prev_fam == family
-            {
-                prev_range.end = end;
-            } else {
-                self.font_families.push((start..end, family));
-            }
+            push_merged_span(
+                &mut self.font_families,
+                start..end,
+                SharedString::from("monospace"),
+            );
         }
     }
 
@@ -171,41 +163,9 @@ impl RichBuilder {
         let leading = self.text.len() - self.text.trim_start_matches('\n').len();
         if leading > 0 {
             self.text.drain(..leading);
-            self.highlights = self
-                .highlights
-                .into_iter()
-                .filter_map(|(r, hl)| {
-                    let s = r.start.saturating_sub(leading);
-                    let e = r.end.saturating_sub(leading).min(self.text.len());
-                    (s < e && self.text.is_char_boundary(s) && self.text.is_char_boundary(e))
-                        .then_some((s..e, hl))
-                })
-                .collect();
-            self.font_families = self
-                .font_families
-                .into_iter()
-                .filter_map(|(r, fam)| {
-                    let s = r.start.saturating_sub(leading);
-                    let e = r.end.saturating_sub(leading).min(self.text.len());
-                    (s < e && self.text.is_char_boundary(s) && self.text.is_char_boundary(e))
-                        .then_some((s..e, fam))
-                })
-                .collect();
-        } else {
-            let len = self.text.len();
-            self.highlights.retain_mut(|(r, _)| {
-                r.end = r.end.min(len);
-                r.start < r.end
-                    && self.text.is_char_boundary(r.start)
-                    && self.text.is_char_boundary(r.end)
-            });
-            self.font_families.retain_mut(|(r, _)| {
-                r.end = r.end.min(len);
-                r.start < r.end
-                    && self.text.is_char_boundary(r.start)
-                    && self.text.is_char_boundary(r.end)
-            });
         }
+        remap_ranges(&mut self.highlights, leading, &self.text);
+        remap_ranges(&mut self.font_families, leading, &self.text);
 
         if self.highlights.is_empty() && self.font_families.is_empty() {
             return None;
@@ -217,6 +177,30 @@ impl RichBuilder {
             font_families: self.font_families,
         })
     }
+}
+
+fn push_merged_span<T: PartialEq>(
+    spans: &mut Vec<(Range<usize>, T)>,
+    range: Range<usize>,
+    value: T,
+) {
+    if let Some((prev_range, prev_val)) = spans.last_mut()
+        && prev_range.end == range.start
+        && *prev_val == value
+    {
+        prev_range.end = range.end;
+    } else {
+        spans.push((range, value));
+    }
+}
+
+fn remap_ranges<T>(spans: &mut Vec<(Range<usize>, T)>, leading: usize, text: &str) {
+    let len = text.len();
+    spans.retain_mut(|(r, _)| {
+        r.start = r.start.saturating_sub(leading);
+        r.end = r.end.saturating_sub(leading).min(len);
+        r.start < r.end && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+    });
 }
 
 fn extract_html_fragment(raw: &str) -> &str {
@@ -502,7 +486,7 @@ fn apply_inline_css(style: &mut ActiveStyle, css: &str, is_dark: bool) {
 }
 
 /// Parses hex, rgb/rgba, and common CSS named colors, adapting unreadable near-black/near-white
-/// foregrounds and skipping neutral opaque page backgrounds so Liquid Glass remains pristine.
+/// foregrounds to WCAG AA (`>= 4.5:1`) and skipping neutral opaque page backgrounds so Liquid Glass remains pristine.
 fn parse_css_color(raw: &str, is_dark: bool, is_bg: bool) -> Option<Hsla> {
     let val = raw
         .trim()
@@ -573,19 +557,41 @@ fn parse_css_color(raw: &str, is_dark: bool, is_bg: bool) -> Option<Hsla> {
         }
     };
 
+    adapt_rgba_color(r, g, b, a, is_dark, is_bg)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn wcag_relative_luminance(rgb: gpui::Rgba) -> f32 {
+    0.2126 * srgb_to_linear(rgb.r) + 0.7152 * srgb_to_linear(rgb.g) + 0.0722 * srgb_to_linear(rgb.b)
+}
+
+fn wcag_contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn adapt_rgba_color(r: u8, g: u8, b: u8, a: f32, is_dark: bool, is_bg: bool) -> Option<Hsla> {
     if a < 0.05 {
         return None;
     }
 
     let luma = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0;
     let sat = ((r.max(g).max(b) - r.min(g).min(b)) as f32) / 255.0;
+    let packed = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
 
     if is_bg {
         // Ignore plain white / dark-editor page canvas backgrounds so Liquid Glass shines through!
         if sat < 0.14 && (luma > 0.88 || luma < 0.22) {
             return None;
         }
-        let hsla: Hsla = rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32).into();
+        let hsla: Hsla = rgb(packed).into();
         return Some(hsla.opacity(if is_dark { 0.34 } else { 0.45 }));
     }
 
@@ -597,13 +603,38 @@ fn parse_css_color(raw: &str, is_dark: bool, is_bg: bool) -> Option<Hsla> {
         return None; // Let default crisp dark glass ink handle near-white text on light glass
     }
 
-    let mut hsla: Hsla = rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32).into();
-    // Gently lift very dark colored tokens on dark glass or darken overly pale tokens on light glass
-    if is_dark && hsla.l < 0.56 {
-        hsla.l = (hsla.l + 0.28).min(0.78);
-    } else if !is_dark && hsla.l > 0.62 {
-        hsla.l = (hsla.l - 0.24).max(0.32);
+    let surface_luma = if is_dark {
+        GLASS_SURFACE_LUMA_DARK
+    } else {
+        GLASS_SURFACE_LUMA_LIGHT
+    };
+    let mut hsla: Hsla = rgb(packed).into();
+    if wcag_contrast_ratio(wcag_relative_luminance(hsla.to_rgb()), surface_luma)
+        >= WCAG_MIN_CONTRAST
+    {
+        return Some(hsla);
     }
+
+    // Binary-search lightness toward higher contrast while preserving the original hue/saturation
+    let mut lo = if is_dark { hsla.l } else { 0.0 };
+    let mut hi = if is_dark { 1.0 } else { hsla.l };
+    for _ in 0..12 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = Hsla { l: mid, ..hsla };
+        let ratio = wcag_contrast_ratio(wcag_relative_luminance(candidate.to_rgb()), surface_luma);
+        if is_dark {
+            if ratio >= WCAG_MIN_CONTRAST {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        } else if ratio >= WCAG_MIN_CONTRAST {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hsla.l = if is_dark { hi } else { lo };
     Some(hsla)
 }
 
@@ -801,18 +832,20 @@ fn parse_rtf_rich_text(raw: &str, is_dark: bool) -> Option<ParsedRichText> {
                                 }
                                 "u" => {
                                     if let Some(code) = param {
-                                        let u = if code < 0 {
+                                        let cp = if code < 0 {
                                             (code + 65536) as u32
                                         } else {
                                             code as u32
                                         };
-                                        if let Some(c) = char::from_u32(u) {
+                                        if let Some(c) = char::from_u32(cp) {
                                             let mut buf = [0u8; 4];
                                             let cur = st.clone();
                                             builder.push_text(c.encode_utf8(&mut buf), &cur);
                                         }
-                                        // Skip replacement char (typically '?')
-                                        if i < bytes.len() && bytes[i] == b'?' {
+                                        // Skip the RTF ANSI fallback character (`?`) right after `\uN`
+                                        if i < bytes.len()
+                                            && !matches!(bytes[i], b'\\' | b'{' | b'}')
+                                        {
                                             i += 1;
                                         }
                                     }
@@ -831,11 +864,9 @@ fn parse_rtf_rich_text(raw: &str, is_dark: bool) -> Option<ParsedRichText> {
                 while i < bytes.len() && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r' | b'\n') {
                     i += 1;
                 }
-                if skip_depth.is_none()
-                    && let Ok(chunk) = std::str::from_utf8(&bytes[start..i])
-                {
+                if skip_depth.is_none() {
                     let st = stack.last().cloned().unwrap_or_default();
-                    builder.push_text(chunk, &st);
+                    builder.push_text(&raw[start..i], &st);
                 }
             }
         }
@@ -859,7 +890,7 @@ fn parse_rtf_color_table(raw: &str, is_dark: bool) -> Vec<Option<Hsla>> {
             let r = extract_rtf_channel(entry, "\\red")?;
             let g = extract_rtf_channel(entry, "\\green")?;
             let b = extract_rtf_channel(entry, "\\blue")?;
-            parse_css_color(&format!("rgb({r},{g},{b})"), is_dark, false)
+            adapt_rgba_color(r, g, b, 1.0, is_dark, false)
         })
         .collect()
 }
@@ -922,5 +953,30 @@ mod tests {
     fn plain_unstyled_html_returns_none() {
         let html = "<div>Just plain text without formatting</div>";
         assert!(parse_rich_entry(Some(html), None, false, rgb(0x2563EB).into()).is_none());
+    }
+
+    #[test]
+    fn clamps_low_contrast_yellow_and_dark_blue_to_wcag_aa() {
+        let yellow_light =
+            parse_css_color("#facc15", false, false).expect("yellow should adapt on light glass");
+        let light_ratio = wcag_contrast_ratio(
+            wcag_relative_luminance(yellow_light.to_rgb()),
+            GLASS_SURFACE_LUMA_LIGHT,
+        );
+        assert!(
+            light_ratio >= WCAG_MIN_CONTRAST - 0.05,
+            "yellow on light glass should clamp to >= 4.5 contrast, got {light_ratio:.2}"
+        );
+
+        let dark_blue_dark =
+            parse_css_color("#1e3a8a", true, false).expect("dark blue should adapt on dark glass");
+        let dark_ratio = wcag_contrast_ratio(
+            wcag_relative_luminance(dark_blue_dark.to_rgb()),
+            GLASS_SURFACE_LUMA_DARK,
+        );
+        assert!(
+            dark_ratio >= WCAG_MIN_CONTRAST - 0.05,
+            "dark blue on dark glass should clamp to >= 4.5 contrast, got {dark_ratio:.2}"
+        );
     }
 }

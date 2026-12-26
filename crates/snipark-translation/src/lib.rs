@@ -224,14 +224,7 @@ impl OpenAiCompatibleTranslator {
             return Err(TranslationError::NotConfigured);
         }
 
-        let req = TranslationRequest {
-            request_id: Uuid::new_v4().to_string(),
-            text: "Hello, Snipark!".to_string(),
-            target_lang_name: settings.target_language.resolve_name(ui_locale).to_string(),
-            target_lang_code: settings.target_language.code(ui_locale).to_string(),
-            is_sensitive: false,
-            sensitive_confirmed: true,
-        };
+        let req = TranslationRequest::new("Hello, Snipark!", settings, ui_locale, false, true);
         self.send_request(settings, api_key, &req)
     }
 
@@ -324,8 +317,9 @@ impl OpenAiCompatibleTranslator {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpListener};
+    use std::thread::{self, JoinHandle};
 
     use super::*;
 
@@ -363,15 +357,15 @@ mod tests {
         );
     }
 
-    async fn spawn_mock_http_server(
+    fn spawn_mock_http_server(
         status_line: &'static str,
         content_type: &'static str,
         body: &'static str,
-    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
             // Drain full HTTP headers + Content-Length body before responding/closing
             // so Windows Winsock never emits TCP RST (WSAECONNABORTED / os error 10053)
             // due to unread request body bytes remaining in the receive buffer.
@@ -380,7 +374,7 @@ mod tests {
             let mut header_end: Option<usize> = None;
             let mut content_length: usize = 0;
             loop {
-                let n = match sock.read(&mut chunk).await {
+                let n = match sock.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
@@ -410,21 +404,20 @@ mod tests {
                 "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.flush().await;
-            let _ = sock.shutdown().await;
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+            let _ = sock.shutdown(Shutdown::Both);
         });
         (addr, server)
     }
 
-    #[tokio::test]
-    async fn translates_against_local_mock_openai_endpoint() {
+    #[test]
+    fn translates_against_local_mock_openai_endpoint() {
         let (addr, server) = spawn_mock_http_server(
             "200 OK",
             "application/json",
             r#"{"choices":[{"message":{"content":"你好，Snipark"}}]}"#,
-        )
-        .await;
+        );
 
         let translator = OpenAiCompatibleTranslator::new();
         let settings = TranslationSettings {
@@ -442,21 +435,18 @@ mod tests {
             false,
         );
         let expected_id = req.request_id.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            translator.translate(&settings, Some("sk-local"), &req)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let res = translator
+            .translate(&settings, Some("sk-local"), &req)
+            .unwrap();
         assert_eq!(res.translated_text, "你好，Snipark");
         assert_eq!(res.request_id, expected_id);
-        let _ = server.await;
+        let _ = server.join();
     }
 
-    #[tokio::test]
-    async fn maps_http_error_statuses_correctly() {
-        async fn serve_status(status_line: &'static str, body: &'static str) -> TranslationError {
-            let (addr, server) = spawn_mock_http_server(status_line, "text/plain", body).await;
+    #[test]
+    fn maps_http_error_statuses_correctly() {
+        fn serve_status(status_line: &'static str, body: &'static str) -> TranslationError {
+            let (addr, server) = spawn_mock_http_server(status_line, "text/plain", body);
 
             let translator = OpenAiCompatibleTranslator::new();
             let settings = TranslationSettings {
@@ -468,26 +458,23 @@ mod tests {
             };
             let req =
                 TranslationRequest::new("hello", &settings, ResolvedLocale::EnUs, false, false);
-            let err = tokio::task::spawn_blocking(move || {
-                translator.translate(&settings, Some("sk-local"), &req)
-            })
-            .await
-            .unwrap()
-            .unwrap_err();
-            let _ = server.await;
+            let err = translator
+                .translate(&settings, Some("sk-local"), &req)
+                .unwrap_err();
+            let _ = server.join();
             err
         }
 
         assert_eq!(
-            serve_status("401 Unauthorized", "bad key").await,
+            serve_status("401 Unauthorized", "bad key"),
             TranslationError::AuthFailed
         );
         assert_eq!(
-            serve_status("429 Too Many Requests", "slow down").await,
+            serve_status("429 Too Many Requests", "slow down"),
             TranslationError::RateLimited
         );
         assert_eq!(
-            serve_status("500 Internal Server Error", "upstream boom").await,
+            serve_status("500 Internal Server Error", "upstream boom"),
             TranslationError::ProviderError {
                 status: 500,
                 detail: "upstream boom".to_string()

@@ -2,9 +2,7 @@ use std::sync::Arc;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::mpsc::{Receiver, sync_channel};
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use snipark_domain::BindingScope;
-use snipark_domain::{CommandId, KeyChord, KeybindingProfile, normalize_key_name};
+use snipark_domain::{BindingScope, CommandId, KeyChord, KeybindingProfile, normalize_key_name};
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::collections::HashMap;
@@ -34,6 +32,8 @@ pub struct NativeHotkeyController {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     manager: Option<GlobalHotKeyManager>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
+    init_error: Option<String>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     registered: HashMap<u32, (HotKey, GlobalHotkeyAction)>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     event_rx: Receiver<u32>,
@@ -55,9 +55,13 @@ impl NativeHotkeyController {
                     wake();
                 }
             }));
-            let manager = GlobalHotKeyManager::new().ok();
+            let (manager, init_error) = match GlobalHotKeyManager::new() {
+                Ok(m) => (Some(m), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
             Self {
                 manager,
+                init_error,
                 registered: HashMap::new(),
                 event_rx: rx,
             }
@@ -69,7 +73,19 @@ impl NativeHotkeyController {
         }
     }
 
-    /// Checks whether a global chord uses a key supported on both Windows and macOS backends.
+    /// Returns the OS initialization error if `GlobalHotKeyManager::new()` failed at startup.
+    pub fn init_error(&self) -> Option<&str> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.init_error.as_deref()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    /// Checks whether a global chord uses a key supported on the active OS hotkey backend.
     pub fn is_supported_chord(chord: &KeyChord) -> bool {
         is_supported_global_key_name(&chord.key)
     }
@@ -87,16 +103,99 @@ impl NativeHotkeyController {
         }
     }
 
-    /// Transactionally applies all global bindings from `profile`.
-    /// On registration failure, rolls back to the previous set so the existing binding stays active.
+    /// Best-effort startup registration of all global bindings in `profile`.
+    /// Unlike [`Self::apply_profile`], an OS conflict on one binding (for example macOS Mission
+    /// Control holding a shortcut) NEVER rolls back or wipes out all other valid global hotkeys;
+    /// every failing binding is collected and returned so the UI can surface a clear notice.
+    pub fn apply_profile_startup(&mut self, profile: &KeybindingProfile) -> Vec<HotkeyApplyError> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let Some(manager) = &self.manager else {
+                let detail = self
+                    .init_error
+                    .clone()
+                    .unwrap_or_else(|| "global hotkey manager unavailable".into());
+                return vec![HotkeyApplyError {
+                    command: CommandId::TogglePanel,
+                    unsupported: false,
+                    detail,
+                }];
+            };
+
+            let previous: Vec<HotKey> = self.registered.values().map(|(hk, _)| *hk).collect();
+            for hk in previous {
+                let _ = manager.unregister(hk);
+            }
+            self.registered.clear();
+
+            let mut errors = Vec::new();
+            for binding in &profile.bindings {
+                if binding.scope != BindingScope::Global {
+                    continue;
+                }
+                let Some(action) = command_to_global_action(&binding.command) else {
+                    continue;
+                };
+                for chord in &binding.chords {
+                    let Some(hk) = chord_to_hotkey(chord) else {
+                        errors.push(HotkeyApplyError {
+                            command: binding.command.clone(),
+                            unsupported: true,
+                            detail: format!("unsupported key chord: {}", chord.key),
+                        });
+                        continue;
+                    };
+                    match manager.register(hk) {
+                        Ok(()) => {
+                            self.registered.insert(hk.id(), (hk, action.clone()));
+                        }
+                        Err(err) => {
+                            errors.push(HotkeyApplyError {
+                                command: binding.command.clone(),
+                                unsupported: false,
+                                detail: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            errors
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let mut errors = Vec::new();
+            for binding in &profile.bindings {
+                if binding.scope != BindingScope::Global {
+                    continue;
+                }
+                for chord in &binding.chords {
+                    if !Self::is_supported_chord(chord) {
+                        errors.push(HotkeyApplyError {
+                            command: binding.command.clone(),
+                            unsupported: true,
+                            detail: format!("unsupported key chord: {}", chord.key),
+                        });
+                    }
+                }
+            }
+            errors
+        }
+    }
+
+    /// Transactionally applies all global bindings from `profile` (used by Settings edits).
+    /// On registration failure, rolls back to the previous set so existing bindings stay active.
     pub fn apply_profile(&mut self, profile: &KeybindingProfile) -> Result<(), HotkeyApplyError> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let Some(manager) = &self.manager else {
+                let detail = self
+                    .init_error
+                    .clone()
+                    .unwrap_or_else(|| "global hotkey manager unavailable".into());
                 return Err(HotkeyApplyError {
                     command: CommandId::TogglePanel,
                     unsupported: false,
-                    detail: "global hotkey manager unavailable".into(),
+                    detail,
                 });
             };
 
@@ -105,14 +204,8 @@ impl NativeHotkeyController {
                 if binding.scope != BindingScope::Global {
                     continue;
                 }
-                let action = match &binding.command {
-                    CommandId::TogglePanel => GlobalHotkeyAction::TogglePanel,
-                    CommandId::StartScreenshot => GlobalHotkeyAction::StartScreenshot,
-                    CommandId::PinClipboard => GlobalHotkeyAction::PinClipboard,
-                    CommandId::OpenCategory { category_id } => {
-                        GlobalHotkeyAction::OpenCategory(category_id.clone())
-                    }
-                    _ => continue,
+                let Some(action) = command_to_global_action(&binding.command) else {
+                    continue;
                 };
                 for chord in &binding.chords {
                     let hk = chord_to_hotkey(chord).ok_or_else(|| HotkeyApplyError {
@@ -160,7 +253,7 @@ impl NativeHotkeyController {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             for binding in &profile.bindings {
-                if binding.scope != snipark_domain::BindingScope::Global {
+                if binding.scope != BindingScope::Global {
                     continue;
                 }
                 for chord in &binding.chords {
@@ -195,11 +288,38 @@ impl NativeHotkeyController {
     }
 }
 
-/// Shared key whitelist supported cleanly on both Windows (`VK_*`) and macOS (`HIToolbox`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn command_to_global_action(command: &CommandId) -> Option<GlobalHotkeyAction> {
+    match command {
+        CommandId::TogglePanel => Some(GlobalHotkeyAction::TogglePanel),
+        CommandId::StartScreenshot => Some(GlobalHotkeyAction::StartScreenshot),
+        CommandId::PinClipboard => Some(GlobalHotkeyAction::PinClipboard),
+        CommandId::OpenCategory { category_id } => {
+            Some(GlobalHotkeyAction::OpenCategory(category_id.clone()))
+        }
+        _ => None,
+    }
+}
+
+const MAX_GLOBAL_FN_KEY: u8 = if cfg!(target_os = "macos") { 20 } else { 24 };
+
+/// Key whitelist supported cleanly on the active OS backend (`VK_*` up to `F24` on Windows,
+/// `HIToolbox` up to `F20` on macOS matching `global-hotkey`'s macOS `key_to_scancode`).
 pub fn is_supported_global_key_name(raw: &str) -> bool {
     let canonical = normalize_key_name(raw);
+    let s = canonical.as_str();
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        return b.is_ascii_uppercase() || b.is_ascii_digit();
+    }
+    if let Some(rest) = s.strip_prefix('F')
+        && let Ok(n) = rest.parse::<u8>()
+        && (1..=MAX_GLOBAL_FN_KEY).contains(&n)
+    {
+        return true;
+    }
     matches!(
-        canonical.as_str(),
+        s,
         "Backquote"
             | "Space"
             | "Enter"
@@ -226,71 +346,15 @@ pub fn is_supported_global_key_name(raw: &str) -> bool {
             | "BracketLeft"
             | "BracketRight"
             | "Backslash"
-            | "A"
-            | "B"
-            | "C"
-            | "D"
-            | "E"
-            | "F"
-            | "G"
-            | "H"
-            | "I"
-            | "J"
-            | "K"
-            | "L"
-            | "M"
-            | "N"
-            | "O"
-            | "P"
-            | "Q"
-            | "R"
-            | "S"
-            | "T"
-            | "U"
-            | "V"
-            | "W"
-            | "X"
-            | "Y"
-            | "Z"
-            | "0"
-            | "1"
-            | "2"
-            | "3"
-            | "4"
-            | "5"
-            | "6"
-            | "7"
-            | "8"
-            | "9"
-            | "F1"
-            | "F2"
-            | "F3"
-            | "F4"
-            | "F5"
-            | "F6"
-            | "F7"
-            | "F8"
-            | "F9"
-            | "F10"
-            | "F11"
-            | "F12"
-            | "F13"
-            | "F14"
-            | "F15"
-            | "F16"
-            | "F17"
-            | "F18"
-            | "F19"
-            | "F20"
-            | "F21"
-            | "F22"
-            | "F23"
-            | "F24"
     )
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn chord_to_hotkey(chord: &KeyChord) -> Option<HotKey> {
+    if !is_supported_global_key_name(&chord.key) {
+        return None;
+    }
+
     let mut mods = Modifiers::empty();
     if chord.modifiers.ctrl {
         mods |= Modifiers::CONTROL;
@@ -411,7 +475,7 @@ mod tests {
             "`",
             "F1",
             "f12",
-            "F24",
+            "F20",
             "Delete",
             "Backspace",
             "Tab",
@@ -444,6 +508,15 @@ mod tests {
                 "expected {key} to be supported"
             );
         }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!is_supported_global_key_name("F21"));
+            assert!(!is_supported_global_key_name("F24"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(is_supported_global_key_name("F24"));
+        }
         assert!(!is_supported_global_key_name("F25"));
         assert!(!is_supported_global_key_name("PrintScreenUnsupported"));
     }
@@ -454,6 +527,7 @@ mod tests {
         use snipark_domain::{BindingScope, KeyBindingEntry, Modifiers};
 
         let mut ctrl = NativeHotkeyController::default();
+        assert!(ctrl.init_error().is_none());
         let profile = KeybindingProfile {
             platform: "linux".into(),
             format_version: snipark_domain::KEYBINDING_FORMAT_VERSION,
@@ -466,5 +540,38 @@ mod tests {
         let err = ctrl.apply_profile(&profile).unwrap_err();
         assert_eq!(err.command, CommandId::TogglePanel);
         assert!(err.unsupported);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    fn startup_apply_collects_errors_without_aborting_remaining_bindings() {
+        use snipark_domain::{BindingScope, KeyBindingEntry, Modifiers};
+
+        let mut ctrl = NativeHotkeyController::default();
+        let profile = KeybindingProfile {
+            platform: "linux".into(),
+            format_version: snipark_domain::KEYBINDING_FORMAT_VERSION,
+            bindings: vec![
+                KeyBindingEntry {
+                    command: CommandId::TogglePanel,
+                    scope: BindingScope::Global,
+                    chords: vec![KeyChord::new(Modifiers::ctrl(), "Backquote")],
+                },
+                KeyBindingEntry {
+                    command: CommandId::StartScreenshot,
+                    scope: BindingScope::Global,
+                    chords: vec![KeyChord::new(Modifiers::ctrl(), "F25")],
+                },
+                KeyBindingEntry {
+                    command: CommandId::PinClipboard,
+                    scope: BindingScope::Global,
+                    chords: vec![KeyChord::new(Modifiers::ctrl(), "F26")],
+                },
+            ],
+        };
+        let errs = ctrl.apply_profile_startup(&profile);
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].command, CommandId::StartScreenshot);
+        assert_eq!(errs[1].command, CommandId::PinClipboard);
     }
 }

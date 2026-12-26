@@ -178,10 +178,20 @@ jobs:
             <string>AppIcon</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.productivity</string>
             <key>LSUIElement</key>
             <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
             <key>NSHighResolutionCapable</key>
             <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+            <key>NSAccessibilityUsageDescription</key>
+            <string>Snipark uses Accessibility permission to detect the text caret position, assist auto-scrolling capture, and paste selected clipboard items into the active application.</string>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>Snipark uses Screen Recording permission to capture screenshots, scrolling screenshots, and extract text with on-device OCR.</string>
           </dict>
           </plist>
           EOF

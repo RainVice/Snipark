@@ -171,13 +171,6 @@ impl TranslationSession {
         }
         true
     }
-
-    pub fn translated_text_for_paste(&self) -> Option<&str> {
-        match &self.state {
-            TranslationViewState::Translated { text, .. } => Some(text.as_str()),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -211,6 +204,5 @@ mod tests {
             "stale response for previous entry must be discarded"
         );
         assert_eq!(session.state(), &TranslationViewState::Idle);
-        assert!(session.translated_text_for_paste().is_none());
     }
 }

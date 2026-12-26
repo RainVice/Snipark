@@ -7,3 +7,4 @@ pub mod rich_text;
 pub mod text_input;
 pub mod theme;
 pub mod translation;
+pub mod ui_kit;

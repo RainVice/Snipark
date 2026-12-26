@@ -1152,14 +1152,6 @@ impl AnnotationDocument {
         }
     }
 
-    /// Adjusts the active size/thickness/intensity/font-size/zoom of the currently selected
-    /// annotation via mouse wheel (`step` > 0 increases, `step` < 0 decreases).
-    pub fn adjust_selected_size(&mut self, step: i32) -> bool {
-        self.selected_id
-            .and_then(|id| self.adjust_item_size(id, step, 1.0))
-            .is_some()
-    }
-
     pub fn set_selected_color(&mut self, color: RgbaColor) -> bool {
         let Some(id) = self.selected_id else {
             return false;
@@ -1327,7 +1319,7 @@ mod tests {
         assert_eq!(doc.items[0].color, DEFAULT_PALETTE[4]);
 
         // Wheel size adjustment works on selected Text, Blur, Mosaic, Counter, and Magnifier
-        assert!(doc.adjust_selected_size(2));
+        assert!(doc.adjust_item_size(tid, 2, 1.0).is_some());
         assert!(matches!(
             doc.items[0].kind,
             AnnotationKind::Text { font_size, .. } if (font_size - 32.0).abs() < 0.01
@@ -1358,7 +1350,7 @@ mod tests {
             },
         );
         assert_eq!(doc.selected_id, Some(bid));
-        assert!(doc.adjust_selected_size(1));
+        assert!(doc.adjust_item_size(bid, 1, 1.0).is_some());
         assert!(matches!(
             doc.items[0].kind,
             AnnotationKind::Blur { radius: 12, .. }
@@ -1376,7 +1368,7 @@ mod tests {
             },
         );
         assert_eq!(doc.selected_id, Some(mid));
-        assert!(doc.adjust_selected_size(1));
+        assert!(doc.adjust_item_size(mid, 1, 1.0).is_some());
         assert!(matches!(
             doc.items[1].kind,
             AnnotationKind::Magnifier { zoom, .. } if (zoom - 3.0).abs() < 0.01

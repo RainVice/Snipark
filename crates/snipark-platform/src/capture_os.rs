@@ -40,8 +40,8 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
     backend::configure_capture_overlay_window(raw);
 }
 
-/// Positions a fullscreen capture overlay directly at exact virtual-screen physical pixel bounds
-/// on Windows (bypassing work-area `SetWindowPlacement` drift and covering taskbars 1:1).
+/// Positions a fullscreen capture overlay directly at exact monitor bounds on Windows (physical
+/// pixels covering taskbars 1:1) and macOS (AppKit full screen frame covering menu bar & notch).
 pub fn position_capture_overlay_window_physical(
     raw: RawWindowHandle,
     phys_rect: snipark_capture::PixelRect,

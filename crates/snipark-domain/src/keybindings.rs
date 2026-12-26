@@ -243,6 +243,25 @@ impl KeyChord {
     }
 }
 
+/// Returns `true` when `canonical_key` is a function key (`F1`..=`F24`).
+pub fn is_function_key(canonical_key: &str) -> bool {
+    canonical_key
+        .strip_prefix('F')
+        .and_then(|rest| rest.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n))
+}
+
+/// Returns `true` for macOS system-reserved `Cmd+<key>` shortcuts that should never be bound as
+/// global hotkeys (`Cmd+Space`, `Cmd+Tab`, `Cmd+Q`, `Cmd+H`, `Cmd+M`, `Cmd+W`).
+pub fn is_macos_reserved_chord(chord: &KeyChord) -> bool {
+    if !chord.modifiers.meta || chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.shift
+    {
+        return false;
+    }
+    let norm = normalize_key_name(&chord.key);
+    matches!(norm.as_str(), "Space" | "Tab" | "Q" | "H" | "M" | "W")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyBindingEntry {
     pub command: CommandId,
@@ -261,6 +280,19 @@ impl KeybindingProfile {
     pub fn default_for_platform(platform: &str) -> Self {
         let is_macos = platform == "macos";
         let primary = Modifiers::primary(is_macos);
+        let delete_key = if is_macos { "Backspace" } else { "Delete" };
+        // On macOS, Ctrl+1/Ctrl+2 collide with Mission Control ("Switch to Desktop 1/2"),
+        // so default M7 capture hotkeys use Ctrl+Shift+1/2 while Windows keeps Ctrl+1/2.
+        let capture_mods = if is_macos {
+            Modifiers {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: false,
+            }
+        } else {
+            Modifiers::ctrl()
+        };
         let mut bindings = vec![
             // D01: Control + Backquote on both Windows and macOS
             KeyBindingEntry {
@@ -268,16 +300,16 @@ impl KeybindingProfile {
                 scope: BindingScope::Global,
                 chords: vec![KeyChord::new(Modifiers::ctrl(), "Backquote")],
             },
-            // M7 / D26: Ctrl+1 Screenshot, Ctrl+2 Pin Clipboard on both Windows and macOS
+            // M7: Ctrl+1 / Ctrl+2 on Windows, Ctrl+Shift+1 / Ctrl+Shift+2 on macOS
             KeyBindingEntry {
                 command: CommandId::StartScreenshot,
                 scope: BindingScope::Global,
-                chords: vec![KeyChord::new(Modifiers::ctrl(), "1")],
+                chords: vec![KeyChord::new(capture_mods, "1")],
             },
             KeyBindingEntry {
                 command: CommandId::PinClipboard,
                 scope: BindingScope::Global,
-                chords: vec![KeyChord::new(Modifiers::ctrl(), "2")],
+                chords: vec![KeyChord::new(capture_mods, "2")],
             },
             KeyBindingEntry {
                 command: CommandId::PasteSelected,
@@ -337,7 +369,7 @@ impl KeybindingProfile {
             KeyBindingEntry {
                 command: CommandId::DeleteEntry,
                 scope: BindingScope::Panel,
-                chords: vec![KeyChord::new(Modifiers::none(), "Delete")],
+                chords: vec![KeyChord::new(Modifiers::none(), delete_key)],
             },
             KeyBindingEntry {
                 command: CommandId::UndoDelete,
@@ -372,10 +404,27 @@ impl KeybindingProfile {
             });
         }
 
+        let is_macos = expected_platform == "macos";
         for (i, a) in self.bindings.iter().enumerate() {
             for chord in &a.chords {
                 if chord.key.trim().is_empty() {
                     return Err(DomainError::InvalidKeyChord("empty key".into()));
+                }
+                if a.scope == BindingScope::Global {
+                    let norm = normalize_key_name(&chord.key);
+                    let has_non_shift_mod =
+                        chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta;
+                    if !has_non_shift_mod && !is_function_key(&norm) {
+                        return Err(DomainError::GlobalHotkeyRequiresModifier {
+                            command: a.command.clone(),
+                        });
+                    }
+                    if is_macos && is_macos_reserved_chord(chord) {
+                        return Err(DomainError::ReservedSystemShortcut {
+                            command: a.command.clone(),
+                            shortcut: chord.display_label(true),
+                        });
+                    }
                 }
             }
             for b in self.bindings.iter().skip(i + 1) {
@@ -388,8 +437,8 @@ impl KeybindingProfile {
                         bc.modifiers == chord.modifiers && normalize_key_name(&bc.key) == norm_a
                     }) {
                         return Err(DomainError::KeybindingConflict {
-                            existing: format!("{:?}", a.command),
-                            incoming: format!("{:?}", b.command),
+                            existing: a.command.clone(),
+                            incoming: b.command.clone(),
                         });
                     }
                 }
@@ -424,6 +473,37 @@ impl KeybindingProfile {
         }
     }
 
+    pub fn clear_command_chords(&mut self, cmd: &CommandId) {
+        self.bindings.retain(|b| &b.command != cmd);
+    }
+
+    pub fn reset_command_to_default(&mut self, cmd: &CommandId) {
+        let defaults = Self::default_for_platform(&self.platform);
+        if let Some(default_entry) = defaults.bindings.into_iter().find(|b| &b.command == cmd) {
+            if let Some(existing) = self.bindings.iter_mut().find(|b| &b.command == cmd) {
+                *existing = default_entry;
+            } else {
+                self.bindings.push(default_entry);
+            }
+        } else {
+            self.clear_command_chords(cmd);
+        }
+    }
+
+    pub fn global_bindings_equal(&self, other: &Self) -> bool {
+        let mine: Vec<&KeyBindingEntry> = self
+            .bindings
+            .iter()
+            .filter(|b| b.scope == BindingScope::Global)
+            .collect();
+        let theirs: Vec<&KeyBindingEntry> = other
+            .bindings
+            .iter()
+            .filter(|b| b.scope == BindingScope::Global)
+            .collect();
+        mine == theirs
+    }
+
     pub fn primary_label(&self, cmd: &CommandId) -> Option<String> {
         let is_macos = self.platform == "macos";
         self.bindings
@@ -452,12 +532,36 @@ mod tests {
             win.primary_label(&CommandId::TogglePanel).as_deref(),
             Some("Ctrl+`")
         );
+        assert_eq!(
+            win.primary_label(&CommandId::StartScreenshot).as_deref(),
+            Some("Ctrl+1")
+        );
+        assert_eq!(
+            win.primary_label(&CommandId::PinClipboard).as_deref(),
+            Some("Ctrl+2")
+        );
+        assert_eq!(
+            win.primary_label(&CommandId::DeleteEntry).as_deref(),
+            Some("Del")
+        );
 
         let mac = KeybindingProfile::default_for_platform("macos");
         assert!(mac.validate("macos").is_ok());
         assert_eq!(
             mac.primary_label(&CommandId::TogglePanel).as_deref(),
             Some("⌃`")
+        );
+        assert_eq!(
+            mac.primary_label(&CommandId::StartScreenshot).as_deref(),
+            Some("⌃⇧1")
+        );
+        assert_eq!(
+            mac.primary_label(&CommandId::PinClipboard).as_deref(),
+            Some("⌃⇧2")
+        );
+        assert_eq!(
+            mac.primary_label(&CommandId::DeleteEntry).as_deref(),
+            Some("Backspace")
         );
     }
 
@@ -473,8 +577,58 @@ mod tests {
         });
         assert!(matches!(
             win.validate("windows"),
-            Err(DomainError::KeybindingConflict { .. })
+            Err(DomainError::KeybindingConflict {
+                existing: CommandId::TranslateToggle,
+                incoming: CommandId::ToggleLock,
+            })
         ));
+    }
+
+    #[test]
+    fn validates_global_modifier_and_macos_reserved_chords() {
+        let mut mac = KeybindingProfile::default_for_platform("macos");
+        let original = mac.clone();
+
+        // Plain letter without Ctrl/Alt/Meta is rejected for Global scope
+        mac.replace_command_chord(
+            CommandId::TogglePanel,
+            BindingScope::Global,
+            KeyChord::new(Modifiers::shift(), "A"),
+        );
+        assert!(matches!(
+            mac.validate("macos"),
+            Err(DomainError::GlobalHotkeyRequiresModifier {
+                command: CommandId::TogglePanel
+            })
+        ));
+
+        // Standalone function key IS allowed for Global scope
+        mac.replace_command_chord(
+            CommandId::TogglePanel,
+            BindingScope::Global,
+            KeyChord::new(Modifiers::none(), "F9"),
+        );
+        assert!(mac.validate("macos").is_ok());
+        assert!(!mac.global_bindings_equal(&original));
+
+        // macOS reserved system chords are rejected for Global scope
+        for key in ["Space", "Tab", "Q", "H", "M", "W"] {
+            let reserved = KeyChord::new(Modifiers::primary(true), key);
+            assert!(is_macos_reserved_chord(&reserved));
+            mac.replace_command_chord(CommandId::TogglePanel, BindingScope::Global, reserved);
+            assert!(matches!(
+                mac.validate("macos"),
+                Err(DomainError::ReservedSystemShortcut {
+                    command: CommandId::TogglePanel,
+                    ..
+                })
+            ));
+        }
+
+        // Reset restores default cleanly
+        mac.reset_command_to_default(&CommandId::TogglePanel);
+        assert!(mac.global_bindings_equal(&original));
+        assert!(mac.validate("macos").is_ok());
     }
 
     #[test]
@@ -541,6 +695,11 @@ mod tests {
         assert_eq!(
             win.match_command(BindingScope::Panel, Modifiers::ctrl(), "l"),
             Some(CommandId::ToggleLock)
+        );
+        win.clear_command_chords(&CommandId::ToggleLock);
+        assert_eq!(
+            win.match_command(BindingScope::Panel, Modifiers::ctrl(), "l"),
+            None
         );
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -9,11 +9,11 @@ use uuid::Uuid;
 use snipark_domain::{
     AppSettings, Category, ClipboardSnapshot, ContentKind, Entry, EntryId, FileRef, IngestOutcome,
     KeybindingProfile, Representation, RepresentationPayload, ResolvedLocale, RetentionLimits,
-    SourceApp, SourceConfidence, SourceMethod, build_summary, classify_representations,
-    compute_payload_hash, current_platform_tag,
+    SourceApp, SourceConfidence, SourceMethod, TranslationSettings, build_summary,
+    classify_representations, compute_payload_hash, current_platform_tag,
 };
 use snipark_storage::{
-    ClearRange, EntryQuery, SecretStore, SourceFacet, Storage, StorageStats,
+    ClearRange, EntryQuery, NewCapturedEntry, SecretStore, SourceFacet, Storage, StorageStats,
     secrets::TRANSLATION_API_KEY_ACCOUNT,
 };
 use snipark_translation::{OpenAiCompatibleTranslator, TranslationRequest, TranslationResponse};
@@ -106,6 +106,19 @@ impl ClipboardService {
             last_deleted: Mutex::new(None),
             metrics: Mutex::new(CaptureMetrics::default()),
         })
+    }
+
+    fn storage(&self) -> Result<MutexGuard<'_, Storage>, AppError> {
+        self.storage.lock().map_err(|_| AppError::LockPoisoned)
+    }
+
+    fn translation_api_key(&self) -> Option<String> {
+        self.secrets
+            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn platform(&self) -> &Arc<dyn PlatformClipboardBridge> {
@@ -202,24 +215,27 @@ impl ClipboardService {
             return Ok(IngestOutcome::SkippedEmpty);
         }
 
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        let (entry_id, deduplicated) = storage.store_captured_entry(
+        let mut storage = self.storage()?;
+        let (entry_id, deduplicated) = storage.store_captured_entry(NewCapturedEntry {
             kind,
-            &payload_hash,
-            &summary,
+            payload_hash: &payload_hash,
+            summary: &summary,
             char_count,
             line_count,
-            total_bytes,
-            snapshot.is_sensitive,
-            snapshot.captured_at,
-            snapshot.representations,
-            snapshot.source_app.as_ref(),
-            snapshot.source_method,
-            snapshot.source_confidence,
-            settings.deduplicate,
-        )?;
+            byte_size: total_bytes,
+            is_sensitive: snapshot.is_sensitive,
+            captured_at: snapshot.captured_at,
+            representations: snapshot.representations,
+            source_app: snapshot.source_app.as_ref(),
+            source_method: snapshot.source_method,
+            source_confidence: snapshot.source_confidence,
+            deduplicate: settings.deduplicate,
+        })?;
 
-        let _ = storage.apply_retention_limits(&settings.retention, snapshot.captured_at);
+        if let Err(err) = storage.apply_retention_limits(&settings.retention, snapshot.captured_at)
+        {
+            tracing::warn!("post-ingest retention prune failed: {err}");
+        }
         drop(storage);
 
         if deduplicated {
@@ -296,28 +312,19 @@ impl ClipboardService {
     }
 
     pub fn query(&self, query: &EntryQuery) -> Result<Vec<Entry>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.query_entries(query)?)
+        Ok(self.storage()?.query_entries(query)?)
     }
 
     pub fn get_entry(&self, id: &EntryId) -> Result<Option<Entry>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.get_entry(id)?)
-    }
-
-    pub fn read_image_bytes(&self, rel_path: &str) -> Result<Vec<u8>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.attachments().read_bytes(rel_path)?)
+        Ok(self.storage()?.get_entry(id)?)
     }
 
     pub fn source_facets(&self) -> Result<Vec<SourceFacet>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.list_source_facets()?)
+        Ok(self.storage()?.list_source_facets()?)
     }
 
     pub fn list_custom_categories(&self) -> Result<Vec<Category>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.list_custom_categories()?)
+        Ok(self.storage()?.list_custom_categories()?)
     }
 
     pub fn create_category(
@@ -326,17 +333,17 @@ impl ClipboardService {
         color_hex: &str,
         icon_name: &str,
     ) -> Result<Category, AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.create_custom_category(name, color_hex, icon_name)?)
+        Ok(self
+            .storage()?
+            .create_custom_category(name, color_hex, icon_name)?)
     }
 
     pub fn rename_category(&self, id: &str, new_name: &str) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.rename_custom_category(id, new_name)?)
+        Ok(self.storage()?.rename_custom_category(id, new_name)?)
     }
 
     pub fn delete_category(&self, id: &str) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+        let mut storage = self.storage()?;
         storage.delete_custom_category(id)?;
         // Also remove any category-specific hotkey binding (C08)
         let platform = current_platform_tag();
@@ -347,33 +354,31 @@ impl ClipboardService {
     }
 
     pub fn assign_category(&self, entry_id: &EntryId, category_id: &str) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.add_entry_to_category(entry_id, category_id)?)
+        Ok(self
+            .storage()?
+            .add_entry_to_category(entry_id, category_id)?)
     }
 
     pub fn remove_category(&self, entry_id: &EntryId, category_id: &str) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.remove_entry_from_category(entry_id, category_id)?)
+        Ok(self
+            .storage()?
+            .remove_entry_from_category(entry_id, category_id)?)
     }
 
     pub fn set_pin(&self, id: &EntryId, pinned: bool) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.set_pin(id, pinned)?)
+        Ok(self.storage()?.set_pin(id, pinned)?)
     }
 
     pub fn set_favorite(&self, id: &EntryId, favorited: bool) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.set_favorite(id, favorited)?)
+        Ok(self.storage()?.set_favorite(id, favorited)?)
     }
 
     pub fn set_lock(&self, id: &EntryId, locked: bool) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.set_lock(id, locked)?)
+        Ok(self.storage()?.set_lock(id, locked)?)
     }
 
     pub fn reclassify(&self, id: &EntryId, kind: ContentKind) -> Result<(), AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.reclassify_entry(id, kind)?)
+        Ok(self.storage()?.reclassify_entry(id, kind)?)
     }
 
     /// Saves edited text as a brand-new entry without impersonating the original source app.
@@ -395,7 +400,7 @@ impl ClipboardService {
     }
 
     pub fn delete_entry_with_undo(&self, id: &EntryId) -> Result<Entry, AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+        let mut storage = self.storage()?;
         let deleted = storage.delete_entry(id, false)?;
         drop(storage);
         if let Ok(mut slot) = self.last_deleted.lock() {
@@ -413,16 +418,8 @@ impl ClipboardService {
             slot.take().ok_or(AppError::NothingToUndo)?
         };
         let id = entry.id.clone();
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        storage.restore_entry(&entry)?;
+        self.storage()?.restore_entry(&entry)?;
         Ok(id)
-    }
-
-    pub fn has_undoable_delete(&self) -> bool {
-        self.last_deleted
-            .lock()
-            .map(|s| s.is_some())
-            .unwrap_or(false)
     }
 
     /// Copies an entry to the OS clipboard (with echo suppression) and optionally triggers paste.
@@ -443,7 +440,7 @@ impl ClipboardService {
         target: Option<&TargetWindowContext>,
     ) -> Result<PasteResult, AppError> {
         let (entry, image_bytes, image_disk_path) = {
-            let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+            let storage = self.storage()?;
             let Some(entry) = storage.get_entry(id)? else {
                 return Err(AppError::ClipboardFailed("entry not found".into()));
             };
@@ -692,7 +689,7 @@ impl ClipboardService {
         &self,
         id: &EntryId,
     ) -> Result<Option<EntryImagePayload>, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+        let storage = self.storage()?;
         let Some(entry) = storage.get_entry(id)? else {
             return Ok(None);
         };
@@ -717,15 +714,17 @@ impl ClipboardService {
         text: &str,
         engine_id: &str,
     ) -> Result<bool, AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.save_ocr_result(entry_id, expected_version, text, engine_id)?)
+        Ok(self
+            .storage()?
+            .save_ocr_result(entry_id, expected_version, text, engine_id)?)
     }
 
     // ---- Settings, Retention, Blacklist, Pause ----
 
     pub fn preview_retention_prune(&self, limits: &RetentionLimits) -> Result<usize, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.preview_retention_prune(limits, Utc::now())?)
+        Ok(self
+            .storage()?
+            .preview_retention_prune(limits, Utc::now())?)
     }
 
     pub fn update_settings(
@@ -735,13 +734,13 @@ impl ClipboardService {
     ) -> Result<RetentionApplyResult, AppError> {
         let old = self.settings();
         if old.launch_at_login != new_settings.launch_at_login {
-            let _ = self
-                .platform
-                .apply_launch_at_login(new_settings.launch_at_login);
+            self.platform
+                .apply_launch_at_login(new_settings.launch_at_login)
+                .map_err(AppError::Platform)?;
         }
 
         let pruned_count = {
-            let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
+            let mut storage = self.storage()?;
             storage.save_settings(&new_settings)?;
             if apply_prune {
                 storage.apply_retention_limits(&new_settings.retention, Utc::now())?
@@ -799,58 +798,72 @@ impl ClipboardService {
     }
 
     pub fn preview_clear_range(&self, range: ClearRange) -> Result<usize, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.preview_clear_range(range, Utc::now())?)
+        Ok(self.storage()?.preview_clear_range(range, Utc::now())?)
     }
 
     pub fn clear_range(&self, range: ClearRange) -> Result<usize, AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.clear_range(range, Utc::now())?)
+        Ok(self.storage()?.clear_range(range, Utc::now())?)
     }
 
     // ---- Keybindings ----
 
     pub fn load_keybindings(&self) -> Result<KeybindingProfile, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.load_keybindings(current_platform_tag())?)
+        Ok(self.storage()?.load_keybindings(current_platform_tag())?)
     }
 
     pub fn save_keybindings(&self, profile: &KeybindingProfile) -> Result<(), AppError> {
         profile.validate(current_platform_tag())?;
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.save_keybindings(profile)?)
+        Ok(self.storage()?.save_keybindings(profile)?)
     }
 
     // ---- Secrets & Translation ----
 
     pub fn save_translation_api_key(&self, api_key: &str) -> Result<(), AppError> {
         if api_key.trim().is_empty() {
-            self.secrets.delete_secret(TRANSLATION_API_KEY_ACCOUNT)?;
+            self.clear_translation_api_key()
         } else {
             self.secrets
                 .set_secret(TRANSLATION_API_KEY_ACCOUNT, api_key.trim())?;
+            Ok(())
         }
+    }
+
+    pub fn clear_translation_api_key(&self) -> Result<(), AppError> {
+        self.secrets.delete_secret(TRANSLATION_API_KEY_ACCOUNT)?;
         Ok(())
     }
 
     pub fn has_translation_api_key(&self) -> bool {
-        self.secrets
-            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.trim().is_empty())
+        self.translation_api_key().is_some()
     }
 
     pub fn translate_text(&self, req: TranslationRequest) -> Result<TranslationResponse, AppError> {
         let settings = self.settings().translation;
-        let api_key = self
-            .secrets
-            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
-            .ok()
-            .flatten();
+        let api_key = self.translation_api_key();
         let resp = self
             .translator
             .translate(&settings, api_key.as_deref(), &req)?;
+        Ok(resp)
+    }
+
+    /// Tests connectivity against live unsaved `draft` translation settings, falling back to the
+    /// stored OS secret when `api_key_override` is `None` or blank.
+    pub fn test_translation_connection_draft(
+        &self,
+        draft: &TranslationSettings,
+        api_key_override: Option<&str>,
+        ui_locale: ResolvedLocale,
+    ) -> Result<TranslationResponse, AppError> {
+        let trimmed_override = api_key_override.map(str::trim).filter(|k| !k.is_empty());
+        let stored = if trimmed_override.is_none() {
+            self.translation_api_key()
+        } else {
+            None
+        };
+        let effective_key = trimmed_override.or(stored.as_deref());
+        let resp = self
+            .translator
+            .test_connection(draft, effective_key, ui_locale)?;
         Ok(resp)
     }
 
@@ -859,27 +872,17 @@ impl ClipboardService {
         ui_locale: ResolvedLocale,
     ) -> Result<TranslationResponse, AppError> {
         let settings = self.settings().translation;
-        let api_key = self
-            .secrets
-            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
-            .ok()
-            .flatten();
-        let resp = self
-            .translator
-            .test_connection(&settings, api_key.as_deref(), ui_locale)?;
-        Ok(resp)
+        self.test_translation_connection_draft(&settings, None, ui_locale)
     }
 
     // ---- Storage Maintenance & Content-Free Diagnostics ----
 
     pub fn storage_stats(&self) -> Result<StorageStats, AppError> {
-        let storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.storage_stats()?)
+        Ok(self.storage()?.storage_stats()?)
     }
 
     pub fn vacuum_and_clean(&self) -> Result<u64, AppError> {
-        let mut storage = self.storage.lock().map_err(|_| AppError::LockPoisoned)?;
-        Ok(storage.vacuum_and_clean()?)
+        Ok(self.storage()?.vacuum_and_clean()?)
     }
 
     pub fn release_idle_memory(&self) {
@@ -887,14 +890,18 @@ impl ClipboardService {
             *last_deleted = None;
         }
         self.translator.release_idle_memory();
-        if let Ok(storage) = self.storage.lock() {
-            let _ = storage.release_idle_memory();
+        if let Ok(storage) = self.storage.lock()
+            && let Err(err) = storage.release_idle_memory()
+        {
+            tracing::warn!("idle storage memory trim failed: {err}");
         }
     }
 
     pub fn shutdown_checkpoint(&self) {
-        if let Ok(storage) = self.storage.lock() {
-            let _ = storage.checkpoint_on_shutdown();
+        if let Ok(storage) = self.storage.lock()
+            && let Err(err) = storage.checkpoint_on_shutdown()
+        {
+            tracing::warn!("shutdown WAL checkpoint failed: {err}");
         }
     }
 
@@ -1451,5 +1458,45 @@ mod tests {
             Some("C:\\Temp\\demo.pdf")
         );
         assert!(writes[5].0.file_paths.is_none());
+    }
+
+    #[test]
+    fn clear_api_key_and_draft_connection_gates_work() {
+        let (_dir, svc) = make_service();
+        assert!(!svc.has_translation_api_key());
+
+        svc.save_translation_api_key("  sk-demo-key  ").unwrap();
+        assert!(svc.has_translation_api_key());
+
+        svc.clear_translation_api_key().unwrap();
+        assert!(!svc.has_translation_api_key());
+
+        let offline_draft = TranslationSettings {
+            offline_only: true,
+            endpoint_url: "https://api.example.com/v1".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            svc.test_translation_connection_draft(
+                &offline_draft,
+                Some("sk-draft"),
+                ResolvedLocale::ZhCn
+            ),
+            Err(AppError::Translation(
+                snipark_translation::TranslationError::OfflineModeBlocked
+            ))
+        ));
+
+        let empty_draft = TranslationSettings {
+            offline_only: false,
+            endpoint_url: String::new(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            svc.test_translation_connection_draft(&empty_draft, None, ResolvedLocale::EnUs),
+            Err(AppError::Translation(
+                snipark_translation::TranslationError::NotConfigured
+            ))
+        ));
     }
 }

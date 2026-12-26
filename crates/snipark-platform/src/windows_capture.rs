@@ -10,29 +10,23 @@ use snipark_capture::{
     SaveFileDialogPort, ScreenCapturePort, ScrollDirection, WindowSnapRect,
 };
 use snipark_domain::{CaptureSaveFormat, Point, Rect};
-use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PtInRect, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, PtInRect, ScreenToClient,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{
@@ -42,7 +36,6 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, SendInput,
@@ -55,11 +48,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PostMessageW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, USER_DEFAULT_SCREEN_DPI, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WHEEL_DELTA, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SetWindowLongPtrW, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WHEEL_DELTA, WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
+
+use crate::win_common::{
+    GdiDibCapture, disable_dwm_chrome, hwnd_from_raw, read_global_bytes, scale_factor_for_monitor,
+    scale_factor_for_physical_point, wrap_dib_as_bmp,
+};
+
+const MAX_PIN_CLIP_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct PlatformScreenCapture;
 
@@ -91,15 +91,17 @@ impl ScreenCapturePort for PlatformScreenCapture {
             if tok != 0 {
                 let hwnd = HWND(tok as *mut core::ffi::c_void);
                 let mut prev_affinity = 0u32;
-                // SAFETY: Validating affinity and temporarily applying WDA_EXCLUDEFROMCAPTURE on our own HWND.
-                let already_excluded = unsafe {
-                    GetWindowDisplayAffinity(hwnd, &mut prev_affinity).is_ok()
-                        && prev_affinity == WDA_EXCLUDEFROMCAPTURE.0
+                // SAFETY: Validates display affinity and temporarily applies WDA_EXCLUDEFROMCAPTURE
+                // on our own visible top-level HWND; restored below before returning.
+                let newly_excluded = unsafe {
+                    let already_excluded = GetWindowDisplayAffinity(hwnd, &mut prev_affinity)
+                        .is_ok()
+                        && prev_affinity == WDA_EXCLUDEFROMCAPTURE.0;
+                    !already_excluded
+                        && IsWindowVisible(hwnd).as_bool()
+                        && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok()
                 };
-                if !already_excluded
-                    && unsafe { IsWindowVisible(hwnd).as_bool() }
-                    && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() }
-                {
+                if newly_excluded {
                     restore_hwnds.push(hwnd);
                 }
             }
@@ -189,6 +191,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
             seeds: Vec::new(),
         };
 
+        // SAFETY: Win32 `EnumWindows` callback; `lparam` points to stack-local `EnumCtx`.
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to stack-local `EnumCtx` for the duration of `EnumWindows`.
             let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
@@ -223,13 +226,13 @@ impl ScreenCapturePort for PlatformScreenCapture {
             if (ex_style & WS_EX_LAYERED.0) != 0 {
                 let mut alpha = 255u8;
                 let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                if unsafe {
+                // SAFETY: Read-only layered window alpha query on live visible HWND.
+                let is_invisible_layered = unsafe {
                     GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
-                }
-                .is_ok()
-                    && flags.contains(LWA_ALPHA)
-                    && alpha <= 4
-                {
+                        .is_ok()
+                } && flags.contains(LWA_ALPHA)
+                    && alpha <= 4;
+                if is_invisible_layered {
                     return BOOL(1);
                 }
             }
@@ -265,8 +268,7 @@ impl ScreenCapturePort for PlatformScreenCapture {
                 x: (rc.left + rc.right) / 2,
                 y: (rc.top + rc.bottom) / 2,
             };
-            // SAFETY: Read-only monitor DPI lookup.
-            let scale = unsafe { scale_for_point(mid) };
+            let scale = scale_factor_for_physical_point(mid);
             let window_id = hwnd.0 as usize as u64;
             let z_order = ctx.z_order;
             ctx.windows.push(WindowSnapRect {
@@ -321,22 +323,21 @@ impl ScreenCapturePort for PlatformScreenCapture {
                 next_id: next_synth_id,
                 out: Vec::new(),
             };
+            // SAFETY: Win32 `EnumChildWindows` callback; `lparam` points to stack-local `ChildCtx`.
             unsafe extern "system" fn child_proc(child: HWND, lparam: LPARAM) -> BOOL {
                 // SAFETY: `lparam` points to stack-local `ChildCtx` during synchronous `EnumChildWindows`.
                 let cctx = unsafe { &mut *(lparam.0 as *mut ChildCtx) };
                 if cctx.out.len() >= 48 {
                     return BOOL(0);
                 }
-                // SAFETY: Read-only child window visibility & style checks.
-                if !unsafe { IsWindowVisible(child).as_bool() } {
-                    return BOOL(1);
-                }
-                let ex = unsafe { GetWindowLongPtrW(child, GWL_EXSTYLE) } as u32;
-                if (ex & WS_EX_TRANSPARENT.0) != 0 {
-                    return BOOL(1);
-                }
                 let mut rc = RECT::default();
-                if unsafe { GetWindowRect(child, &mut rc) }.is_err() {
+                // SAFETY: Read-only child window visibility, style, and bounding-rect checks.
+                let ok = unsafe {
+                    IsWindowVisible(child).as_bool()
+                        && (GetWindowLongPtrW(child, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0) == 0
+                        && GetWindowRect(child, &mut rc).is_ok()
+                };
+                if !ok {
                     return BOOL(1);
                 }
                 if let Some(clamped) = clamp_child_rect(rc, cctx.parent_phys) {
@@ -502,20 +503,21 @@ impl ScreenCapturePort for PlatformScreenCapture {
             let fmt_png = RegisterClipboardFormatW(w!("PNG"));
             if fmt_png != 0
                 && IsClipboardFormatAvailable(fmt_png).is_ok()
-                && let Some(bytes) = read_clip_bytes(fmt_png)
+                && let Some(bytes) = read_global_bytes(fmt_png, MAX_PIN_CLIP_BYTES)
                 && let Ok(buf) = PixelBuffer::from_encoded_bytes(&bytes)
             {
                 return Ok(Some(PinClipboardContent::Image(buf)));
             }
             if IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
-                && let Some(dib) = read_clip_bytes(u32::from(CF_DIB.0))
+                && let Some(dib) = read_global_bytes(u32::from(CF_DIB.0), MAX_PIN_CLIP_BYTES)
                 && let Some(bmp) = wrap_dib_as_bmp(&dib)
                 && let Ok(buf) = PixelBuffer::from_encoded_bytes(&bmp)
             {
                 return Ok(Some(PinClipboardContent::Image(buf)));
             }
             if IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).is_ok()
-                && let Some(raw) = read_clip_bytes(u32::from(CF_UNICODETEXT.0))
+                && let Some(raw) =
+                    read_global_bytes(u32::from(CF_UNICODETEXT.0), MAX_PIN_CLIP_BYTES)
             {
                 let u16s: Vec<u16> = raw
                     .as_chunks::<2>()
@@ -675,38 +677,10 @@ fn find_scroll_target_hwnd(phys_pt: (i32, i32)) -> Option<HWND> {
     }
 }
 
-unsafe fn disable_dwm_chrome(hwnd: HWND) {
-    let policy = DWMNCRP_DISABLED;
-    let corner = DWMWCP_DONOTROUND;
-    let border_none = DWMWA_COLOR_NONE;
-    // SAFETY: Disables DWM non-client border/shadow/rounding on our own borderless overlay HWND.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            std::ptr::from_ref(&policy).cast(),
-            std::mem::size_of_val(&policy) as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&corner).cast(),
-            std::mem::size_of_val(&corner) as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            std::ptr::from_ref(&border_none).cast(),
-            std::mem::size_of_val(&border_none) as u32,
-        );
-    }
-}
-
 pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Converts GPUI's `WindowKind::PopUp` (`WINDOW_STYLE(0)` == `WS_OVERLAPPED`) into a
     // true zero-frame `WS_POPUP` topmost tool window with no DWM chrome so `WM_NCCALCSIZE` adds
     // 0px non-client inset and the frozen desktop never jumps or shifts on `Ctrl+1`.
@@ -734,10 +708,9 @@ pub fn configure_capture_overlay_window(raw: RawWindowHandle) {
 }
 
 pub fn position_capture_overlay_window_physical(raw: RawWindowHandle, phys_rect: PixelRect) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     let target_w = phys_rect.width.max(1) as i32;
     let target_h = phys_rect.height.max(1) as i32;
     // SAFETY: Aligns our fullscreen capture overlay's CLIENT surface 1:1 with exact monitor
@@ -789,10 +762,9 @@ pub fn position_capture_overlay_window_physical(raw: RawWindowHandle, phys_rect:
 }
 
 pub fn configure_pin_window(raw: RawWindowHandle, _opacity: f32, click_through: bool) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Keeps DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) intact when `click_through` is
     // false so native `HTCAPTION` window dragging and GPUI `.opacity()` work cleanly; enables
     // `WS_EX_LAYERED | WS_EX_TRANSPARENT` only when mouse click-through is explicitly requested.
@@ -822,10 +794,9 @@ pub fn configure_pin_window(raw: RawWindowHandle, _opacity: f32, click_through: 
 }
 
 pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Keeps floating Scroll HUD on top and excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -848,10 +819,9 @@ pub fn configure_scroll_hud_window(raw: RawWindowHandle) {
 /// Raises a floating HUD window (e.g. `ScrollToolbarView`) to the top of the topmost Z-order
 /// without activating it or stealing keyboard/wheel focus from the scrolling target app.
 pub fn raise_floating_window(raw: RawWindowHandle) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Valid HWND from GPUI's live `RawWindowHandle`; `SWP_NOACTIVATE` preserves focus.
     unsafe {
         let _ = SetWindowPos(
@@ -867,10 +837,9 @@ pub fn raise_floating_window(raw: RawWindowHandle) {
 }
 
 pub fn configure_scroll_frame_window(raw: RawWindowHandle) {
-    let RawWindowHandle::Win32(handle) = raw else {
+    let Some(hwnd) = hwnd_from_raw(raw) else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
     // SAFETY: Makes scroll capture border click-through and excluded from screen capture so mouse
     // wheel reaches the target app and stitched pixels are never polluted by our border.
     unsafe {
@@ -1254,6 +1223,8 @@ struct MonitorInfo {
     is_primary: bool,
 }
 
+/// # Safety
+/// Invoked synchronously by Win32 `EnumDisplayMonitors`; `lparam` points to stack-local `Vec<MonitorInfo>`.
 unsafe extern "system" fn capture_monitor_enum_proc(
     hmon: HMONITOR,
     _hdc: HDC,
@@ -1268,17 +1239,7 @@ unsafe extern "system" fn capture_monitor_enum_proc(
     };
     // SAFETY: Populates monitor bounds and primary flag.
     if unsafe { GetMonitorInfoW(hmon, &mut info).as_bool() } {
-        let mut dpi_x = USER_DEFAULT_SCREEN_DPI;
-        let mut dpi_y = USER_DEFAULT_SCREEN_DPI;
-        // SAFETY: Read-only PerMonitorV2 DPI query.
-        let scale = if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
-            .is_ok()
-            && dpi_x > 0
-        {
-            dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32
-        } else {
-            1.0
-        };
+        let scale = scale_factor_for_monitor(hmon);
         list.push(MonitorInfo {
             hmonitor: hmon,
             phys_rect: info.rcMonitor,
@@ -1289,23 +1250,6 @@ unsafe extern "system" fn capture_monitor_enum_proc(
     BOOL(1)
 }
 
-unsafe fn scale_for_point(pt: POINT) -> f32 {
-    // SAFETY: Read-only monitor handle and DPI lookup.
-    unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut dpi_x = USER_DEFAULT_SCREEN_DPI;
-        let mut dpi_y = USER_DEFAULT_SCREEN_DPI;
-        if !hmon.is_invalid()
-            && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-            && dpi_x > 0
-        {
-            dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32
-        } else {
-            1.0
-        }
-    }
-}
-
 fn capture_physical_rect_exact(
     phys_x: i32,
     phys_y: i32,
@@ -1314,90 +1258,28 @@ fn capture_physical_rect_exact(
 ) -> Result<PixelBuffer, CaptureError> {
     let w = width.clamp(1, 16_384) as i32;
     let h = height.clamp(1, 16_384) as i32;
-    // SAFETY: Acquires virtual screen DC, blits exact physical pixels into a top-down 32bpp DIB,
-    // copies RGBA8 out, and unconditionally releases every GDI object.
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err(CaptureError::Internal("GetDC failed".into()));
-        }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return Err(CaptureError::Internal("CreateCompatibleDC failed".into()));
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbitmap =
-            match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
-                Ok(b) if !b.is_invalid() && !bits_ptr.is_null() => b,
-                _ => {
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(None, screen_dc);
-                    return Err(CaptureError::Internal("CreateDIBSection failed".into()));
-                }
-            };
-
-        let old_obj = SelectObject(mem_dc, HGDIOBJ(hbitmap.0));
-        let ok = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), phys_x, phys_y, SRCCOPY).is_ok();
-        let result = if ok {
-            let byte_len = (w as usize) * (h as usize) * 4;
-            let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len);
-            let mut rgba = vec![0u8; byte_len];
-            for (dst_px, src_px) in rgba
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0.iter())
-            {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = 255;
-            }
-            PixelBuffer::new(w as u32, h as u32, rgba)
-        } else {
-            Err(CaptureError::Internal("BitBlt capture failed".into()))
-        };
-
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        result
+    let capture = GdiDibCapture::capture(phys_x, phys_y, w, h)
+        .ok_or_else(|| CaptureError::Internal("BitBlt capture failed".into()))?;
+    let src = capture
+        .pixels()
+        .ok_or_else(|| CaptureError::Internal("capture pixel size overflow".into()))?;
+    let mut rgba = vec![0u8; src.len()];
+    for (dst_px, src_px) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        dst_px[0] = src_px[2];
+        dst_px[1] = src_px[1];
+        dst_px[2] = src_px[0];
+        dst_px[3] = 255;
     }
+    PixelBuffer::new(capture.width as u32, capture.height as u32, rgba)
 }
 
-unsafe fn read_clip_bytes(format: u32) -> Option<Vec<u8>> {
-    // SAFETY: Caller holds OpenClipboard lock.
-    unsafe {
-        let handle = GetClipboardData(format).ok()?;
-        let hglobal = HGLOBAL(handle.0);
-        let size = GlobalSize(hglobal);
-        if size == 0 || size > 64 * 1024 * 1024 {
-            return None;
-        }
-        let ptr = GlobalLock(hglobal);
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
-        let _ = GlobalUnlock(hglobal);
-        Some(bytes)
-    }
-}
-
+/// # Safety
+/// Caller must hold an active `OpenClipboard` lock on the current thread.
 unsafe fn write_clip_bytes(format: u32, data: &[u8]) -> Result<(), String> {
     // SAFETY: Caller holds OpenClipboard lock; OS owns HGLOBAL after SetClipboardData succeeds.
     unsafe {
@@ -1412,38 +1294,4 @@ unsafe fn write_clip_bytes(format: u32, data: &[u8]) -> Result<(), String> {
         SetClipboardData(format, Some(hmem)).map_err(|e| e.to_string())?;
         Ok(())
     }
-}
-
-fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
-        return None;
-    }
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
-    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
-    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
-    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
-    let palette_entries = if clr_used > 0 {
-        clr_used
-    } else if bit_count <= 8 {
-        1u32 << bit_count
-    } else {
-        0
-    };
-    let mask_bytes = if header_size == 40 && compression == 3 {
-        12u32
-    } else {
-        0
-    };
-    let pixel_offset = 14u32
-        .saturating_add(header_size)
-        .saturating_add(palette_entries.saturating_mul(4))
-        .saturating_add(mask_bytes);
-    let file_size = 14u32.saturating_add(dib.len() as u32);
-    let mut bmp = Vec::with_capacity(file_size as usize);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&file_size.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
-    bmp.extend_from_slice(dib);
-    Some(bmp)
 }

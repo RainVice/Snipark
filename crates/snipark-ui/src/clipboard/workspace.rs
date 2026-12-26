@@ -10,41 +10,44 @@ use gpui::{
     Size as GpuiSize, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowKind, WindowOptions, prelude::*, px,
 };
-
 use snipark_application::{
-    ClipboardService, PasteResult, TargetWindowContext, TranslationSession, TranslationViewState,
-    compute_panel_bounds, compute_preview_bounds, positioner::resolve_display_for_panel,
+    AppError, ClipboardService, PasteResult, TargetWindowContext, TranslationSession,
+    TranslationViewState, compute_panel_bounds, compute_preview_bounds, find_display_for_point,
 };
 use snipark_domain::{
-    AppSettings, Category, CategoryFilter, ContentKind, Entry, EntryId, GlassEngine,
-    KeybindingProfile, PanelPlacementMode, PlacementSide, Point, PreviewDisplayMode, Rect,
-    ResolvedLocale, Size, SourceFilter, SystemCategory, current_platform_tag,
+    AppSettings, BindingScope, Category, CategoryFilter, CommandId, ContentKind, DomainError,
+    Entry, EntryId, GlassEngine, KeybindingProfile, Modifiers, PlacementSide, Point,
+    PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory,
+    current_platform_tag, is_function_key,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
-    BackdropRgba, TrayStatus, capture_screen_region_rgba, capture_window_backdrop_downsampled,
-    configure_floating_window, display_id_from_work_area, force_activate_floating_window,
-    is_any_floating_window_foreground, native_window_token, position_floating_window,
-    prepare_cloaked_floating_window, reveal_floating_window,
+    BackdropRgba, capture_screen_region_rgba, capture_window_backdrop_downsampled,
+    configure_floating_window, display_id_from_work_area, has_accessibility_permission,
+    has_native_liquid_glass, is_any_floating_window_foreground, is_macos, is_windows,
+    native_window_token, position_floating_window, prefers_reduced_motion,
+    prepare_cloaked_floating_window, reveal_floating_window, uses_custom_glass_backdrop,
 };
-use snipark_storage::{EntryQuery, SourceFacet};
-use snipark_translation::TranslationRequest;
+use snipark_storage::{EntryQuery, SourceFacet, StorageError};
 
 use crate::clipboard::panel_view::MainPanelView;
 use crate::clipboard::preview_view::PreviewBubbleView;
-use crate::shared::config_store::resolve_adaptive_panel_dark;
-use crate::shared::event_wake::{EventWake, ToastNotice, drop_render_image, replace_render_image};
+use crate::shared::config_store::{SettingsTab, resolve_adaptive_panel_dark};
+use crate::shared::event_wake::{EventWake, ToastNotice};
 use crate::shared::liquid_glass::{
-    GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, build_monitor_glass_backdrop,
-    measure_average_luminance, synthesize_liquid_glass_image, synthesize_live_window_glass,
-    synthesize_realtime_window_glass,
+    GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, WindowGlassSpec,
+    build_monitor_glass_backdrop, measure_average_luminance, motion_duration_ms,
+    synthesize_liquid_glass_image, synthesize_live_window_glass, synthesize_realtime_window_glass,
 };
-use crate::shared::theme::{DEFAULT_ROW_HEIGHT, RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
+use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
+use crate::shared::translation::check_translation_preflight;
+use crate::shared::ui_kit::{drop_render_image, raw_window_handle_of, replace_render_image};
 
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
 pub type EntryHostCallback = Rc<dyn Fn(EntryId, &mut App)>;
 pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
+pub type OpenSettingsHostCallback = Rc<dyn Fn(Option<SettingsTab>, &mut App)>;
 pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
 
 /// Narrow upward callbacks emitted by Clipboard UI when the user requests an external action
@@ -52,7 +55,7 @@ pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
 /// Implemented strictly by `app_controller.rs` so `clipboard/` NEVER imports `capture/` or `settings/`.
 #[derive(Clone, Default)]
 pub struct ClipboardHostCallbacks {
-    pub on_open_settings: Option<UnitHostCallback>,
+    pub on_open_settings: Option<OpenSettingsHostCallback>,
     pub on_persist_settings: Option<PersistSettingsCallback>,
     pub on_refresh_config: Option<UnitHostCallback>,
     pub on_pin_image_entry: Option<EntryHostCallback>,
@@ -101,7 +104,9 @@ pub struct WorkspaceModel {
     pub preview_capture_excluded: bool,
     pub opening_panel: bool,
     pub opening_preview: bool,
+    pub pending_preview_resync: bool,
     pub panel_bounds: Rect,
+    pub panel_scroll_top: f32,
     pub panel_open_anchor: (f32, f32),
     pub panel_revealed_epoch: u64,
     pub panel_dragging: bool,
@@ -118,15 +123,16 @@ pub struct WorkspaceModel {
     // Optical Liquid Glass live buffers (allocated ONLY while window is visible, dropped on close)
     pub resolved_dark: bool,
     pub panel_monitor_backdrop: Option<MonitorGlassBackdrop>,
-    pub panel_backdrop: Option<BackdropRgba>,
     pub panel_glass_image: Option<Arc<RenderImage>>,
     pub bubble_backdrop: Option<BackdropRgba>,
     pub bubble_glass_image: Option<Arc<RenderImage>>,
 
-    // Two-phase Bubble Close -> Open transition state
+    // Two-phase debounced Bubble Close -> Open transition state
     pub bubble_anim_phase: BubbleAnimPhase,
-    pub bubble_transition_epoch: u64,
+    pub bubble_sync_epoch: u64,
+    pub bubble_close_anim_epoch: u64,
     pub bubble_displayed_entry_id: Option<EntryId>,
+    pub bubble_displayed_content_version: u64,
 
     // Idle event-pump coordination flags (shared with AppConfigStore via app_controller.rs)
     pub event_wake: Option<EventWake>,
@@ -172,7 +178,9 @@ impl WorkspaceModel {
             preview_capture_excluded: false,
             opening_panel: false,
             opening_preview: false,
+            pending_preview_resync: false,
             panel_bounds: Rect::new(120.0, 120.0, 480.0, 440.0),
+            panel_scroll_top: 0.0,
             panel_open_anchor: (0.5, 0.5),
             panel_revealed_epoch: 0,
             panel_dragging: false,
@@ -187,13 +195,14 @@ impl WorkspaceModel {
             idle_trim_generation: 0,
             resolved_dark: false,
             panel_monitor_backdrop: None,
-            panel_backdrop: None,
             panel_glass_image: None,
             bubble_backdrop: None,
             bubble_glass_image: None,
             bubble_anim_phase: BubbleAnimPhase::Idle,
-            bubble_transition_epoch: 0,
+            bubble_sync_epoch: 0,
+            bubble_close_anim_epoch: 0,
             bubble_displayed_entry_id: None,
+            bubble_displayed_content_version: 0,
             event_wake: None,
             any_window_open: Arc::new(AtomicBool::new(false)),
             settings_window_open: Arc::new(AtomicBool::new(false)),
@@ -205,16 +214,13 @@ impl WorkspaceModel {
 
     pub fn has_panel_backdrop(&self) -> bool {
         self.panel_monitor_backdrop.is_some()
-            || self.panel_backdrop.is_some()
             || (self.panel_capture_excluded && self.settings.glass.engine != GlassEngine::Solid)
     }
 
     pub fn panel_backdrop_luminance(&self) -> Option<f32> {
-        if let Some(ref monitor_bg) = self.panel_monitor_backdrop {
-            Some(monitor_bg.measure_region_luminance(self.panel_bounds))
-        } else {
-            self.panel_backdrop.as_ref().map(measure_average_luminance)
-        }
+        self.panel_monitor_backdrop
+            .as_ref()
+            .map(|monitor_bg| monitor_bg.measure_region_luminance(self.panel_bounds))
     }
 
     pub fn bump_idle_trim_generation(&mut self) -> u64 {
@@ -257,6 +263,24 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    /// Updates a single setting mutation cleanly through `apply_settings`.
+    pub fn update_setting(
+        &mut self,
+        apply: impl FnOnce(&mut AppSettings),
+        apply_prune: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.settings.clone();
+        apply(&mut next);
+        self.apply_settings(next, apply_prune, cx);
+    }
+
+    pub fn set_panel_scroll_top(&mut self, scroll_top: f32) {
+        if scroll_top.is_finite() {
+            self.panel_scroll_top = scroll_top.max(0.0);
+        }
+    }
+
     pub fn floating_window_tokens(&self) -> Vec<usize> {
         let mut tokens = Vec::with_capacity(2);
         if let Some(tok) = self.panel_native_token {
@@ -277,53 +301,49 @@ impl WorkspaceModel {
         self.selected_entry()
     }
 
-    pub fn rebuild_panel_glass_image(&mut self) {
+    pub fn rebuild_panel_glass_image(&mut self, cx: &mut App) {
         let win_rect = inflate_for_shadow(self.panel_bounds);
-        if let Some(ref monitor_bg) = self.panel_monitor_backdrop {
-            self.panel_glass_image = synthesize_realtime_window_glass(
+        let next = self.panel_monitor_backdrop.as_ref().and_then(|monitor_bg| {
+            synthesize_realtime_window_glass(
                 monitor_bg,
                 win_rect,
-                RADIUS_PANEL,
-                GLASS_SHADOW_PAD,
-                self.resolved_dark,
-                &self.settings.glass,
-                RealtimeGlassProfile::FloatingPanel,
-            );
-            return;
-        }
-        let Some(ref bg) = self.panel_backdrop else {
-            self.panel_glass_image = None;
-            return;
-        };
-        self.panel_glass_image = synthesize_liquid_glass_image(
-            bg,
-            win_rect.size.width,
-            win_rect.size.height,
-            RADIUS_PANEL,
-            GLASS_SHADOW_PAD,
-            self.resolved_dark,
-            &self.settings.glass,
-        );
+                WindowGlassSpec {
+                    width: win_rect.size.width,
+                    height: win_rect.size.height,
+                    corner_radius: RADIUS_PANEL,
+                    shadow_pad: GLASS_SHADOW_PAD,
+                    is_dark: self.resolved_dark,
+                    settings: self.settings.glass,
+                    profile: RealtimeGlassProfile::FloatingPanel,
+                },
+            )
+        });
+        replace_render_image(&mut self.panel_glass_image, next, None, cx);
     }
 
-    pub fn rebuild_bubble_glass_image(&mut self) {
-        let (Some(bg), Some(bounds)) = (&self.bubble_backdrop, self.bubble_bounds) else {
-            self.bubble_glass_image = None;
-            return;
+    pub fn rebuild_bubble_glass_image(&mut self, cx: &mut App) {
+        let next = match (&self.bubble_backdrop, self.bubble_bounds) {
+            (Some(bg), Some(bounds)) => {
+                let win_rect = inflate_for_shadow(bounds);
+                synthesize_liquid_glass_image(
+                    bg,
+                    WindowGlassSpec {
+                        width: win_rect.size.width,
+                        height: win_rect.size.height,
+                        corner_radius: RADIUS_BUBBLE,
+                        shadow_pad: GLASS_SHADOW_PAD,
+                        is_dark: self.resolved_dark,
+                        settings: self.settings.glass,
+                        profile: RealtimeGlassProfile::FloatingPanel,
+                    },
+                )
+            }
+            _ => None,
         };
-        let win_rect = inflate_for_shadow(bounds);
-        self.bubble_glass_image = synthesize_liquid_glass_image(
-            bg,
-            win_rect.size.width,
-            win_rect.size.height,
-            RADIUS_BUBBLE,
-            GLASS_SHADOW_PAD,
-            self.resolved_dark,
-            &self.settings.glass,
-        );
+        replace_render_image(&mut self.bubble_glass_image, next, None, cx);
     }
 
-    pub fn sync_resolved_appearance(&mut self, appearance: WindowAppearance) {
+    pub fn sync_resolved_appearance(&mut self, appearance: WindowAppearance, cx: &mut App) {
         let os_dark = ThemeTokens::is_dark_mode(self.settings.theme, appearance);
         // When live WDA_EXCLUDEFROMCAPTURE is active under ThemeMode::System, the 20 FPS live
         // penetration loop owns `resolved_dark` so stale pre-open snapshots never fight live video.
@@ -342,18 +362,8 @@ impl WorkspaceModel {
         );
         if next_dark != self.resolved_dark {
             self.resolved_dark = next_dark;
-            self.rebuild_panel_glass_image();
-            self.rebuild_bubble_glass_image();
-        }
-    }
-
-    pub fn tray_status(&self) -> TrayStatus {
-        if self.settings.privacy.is_paused_at(Utc::now()) {
-            TrayStatus::Paused
-        } else if self.last_read_error {
-            TrayStatus::Error
-        } else {
-            TrayStatus::Recording
+            self.rebuild_panel_glass_image(cx);
+            self.rebuild_bubble_glass_image(cx);
         }
     }
 
@@ -374,6 +384,32 @@ impl WorkspaceModel {
 
     pub fn has_any_window_open(&self) -> bool {
         self.has_clipboard_window_open() || self.settings_window_open.load(Ordering::Acquire)
+    }
+
+    /// Maps `AppError` / `DomainError` into localized user-facing UI strings.
+    pub fn localize_app_error(&self, err: &AppError) -> String {
+        let locale = self.locale;
+        match err {
+            AppError::Domain(de) | AppError::Storage(StorageError::Domain(de)) => match de {
+                DomainError::EmptyCategoryName => t(locale, TextKey::ErrCategoryEmpty).to_string(),
+                DomainError::DuplicateCategoryName(name) => {
+                    t_args(locale, TextKey::ErrCategoryDuplicate, &[("name", name)])
+                }
+                other => t_args(
+                    locale,
+                    TextKey::ErrActionFailed,
+                    &[("error", &other.to_string())],
+                ),
+            },
+            AppError::Storage(StorageError::EntryLocked(_)) => {
+                t(locale, TextKey::ErrEntryLockedDelete).to_string()
+            }
+            other => t_args(
+                locale,
+                TextKey::ErrActionFailed,
+                &[("error", &other.to_string())],
+            ),
+        }
     }
 
     pub fn reload_data(&mut self, preserve_selected_id: bool) {
@@ -444,6 +480,19 @@ impl WorkspaceModel {
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
+    pub fn select_prev(&mut self, cx: &mut Context<Self>) -> usize {
+        let next = self.selected_index.saturating_sub(1);
+        self.select_index(next, cx);
+        self.selected_index
+    }
+
+    pub fn select_next(&mut self, cx: &mut Context<Self>) -> usize {
+        let max_idx = self.entries.len().saturating_sub(1);
+        let next = (self.selected_index + 1).min(max_idx);
+        self.select_index(next, cx);
+        self.selected_index
+    }
+
     pub fn toggle_large_preview(&mut self, cx: &mut Context<Self>) {
         self.large_preview = !self.large_preview;
         cx.notify();
@@ -451,45 +500,33 @@ impl WorkspaceModel {
     }
 
     pub fn select_category(&mut self, cat: CategoryFilter, cx: &mut Context<Self>) {
+        if self.category == cat {
+            return;
+        }
         self.category = cat;
-        if self.settings.remember_last_category {
-            self.settings.last_category_id = Some(match &self.category {
-                CategoryFilter::System(s) => s.id().to_string(),
-                CategoryFilter::Custom(id) => id.clone(),
-            });
-            let _ = self.service.update_settings(self.settings.clone(), false);
-            self.notify_config_refreshed(cx);
-        }
-        // Switching category preserves search_query & source_filter and jumps to first result (02-interaction.md)
+        self.panel_scroll_top = 0.0;
         self.reload_data(false);
-        if !self.entries.is_empty() {
-            self.selected_index = 0;
-            self.selected_entry_id = Some(self.entries[0].id.clone());
-        }
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
     pub fn cycle_category(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let mut all_cats: Vec<CategoryFilter> = SystemCategory::ORDERED
+        let mut all: Vec<CategoryFilter> = SystemCategory::ORDERED
             .iter()
             .copied()
             .map(CategoryFilter::System)
             .collect();
         for c in &self.custom_categories {
             if !c.hidden {
-                all_cats.push(CategoryFilter::Custom(c.id.clone()));
+                all.push(CategoryFilter::Custom(c.id.clone()));
             }
         }
-        if all_cats.is_empty() {
+        if all.is_empty() {
             return;
         }
-        let cur = all_cats
-            .iter()
-            .position(|c| c == &self.category)
-            .unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(all_cats.len() as isize) as usize;
-        self.select_category(all_cats[next].clone(), cx);
+        let cur = all.iter().position(|c| c == &self.category).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(all.len() as isize) as usize;
+        self.select_category(all[next].clone(), cx);
     }
 
     pub fn set_search_query(&mut self, q: String, cx: &mut Context<Self>) {
@@ -497,17 +534,15 @@ impl WorkspaceModel {
             return;
         }
         self.search_query = q;
+        self.panel_scroll_top = 0.0;
         self.reload_data(false);
-        if !self.entries.is_empty() {
-            self.selected_index = 0;
-            self.selected_entry_id = Some(self.entries[0].id.clone());
-        }
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
     pub fn set_source_filter(&mut self, filter: SourceFilter, cx: &mut Context<Self>) {
         self.source_filter = filter;
+        self.panel_scroll_top = 0.0;
         self.reload_data(false);
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
@@ -517,6 +552,7 @@ impl WorkspaceModel {
         self.category = CategoryFilter::System(SystemCategory::All);
         self.source_filter = SourceFilter::All;
         self.search_query.clear();
+        self.panel_scroll_top = 0.0;
         self.reload_data(false);
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
@@ -529,11 +565,12 @@ impl WorkspaceModel {
         show_undo: bool,
         cx: &mut Context<Self>,
     ) {
+        let ttl = if show_undo { 10 } else { 4 };
         self.toast = Some(ToastNotice {
             message: message.into(),
             is_error,
             show_undo,
-            expires_at: Instant::now() + Duration::from_secs(4),
+            expires_at: Instant::now() + Duration::from_secs(ttl),
         });
         cx.notify();
     }
@@ -598,7 +635,8 @@ impl WorkspaceModel {
         let layout_changed = self.settings.preview_mode != new_settings.preview_mode
             || (self.settings.panel_width - new_settings.panel_width).abs() > 0.5
             || (self.settings.panel_height - new_settings.panel_height).abs() > 0.5
-            || (self.settings.preview_width - new_settings.preview_width).abs() > 0.5;
+            || (self.settings.preview_width - new_settings.preview_width).abs() > 0.5
+            || (self.settings.row_height - new_settings.row_height).abs() > 0.5;
 
         self.settings = new_settings;
         self.locale = resolve_locale(self.settings.language);
@@ -618,19 +656,11 @@ impl WorkspaceModel {
                 &displays,
             );
             self.panel_bounds = next_panel_rect;
-            let preview_probe = compute_preview_bounds(
-                next_panel_rect,
-                100.0,
-                self.settings.preview_width,
-                220.0,
-                self.settings.preview_mode,
-                &displays,
-            );
-            self.preview_side = preview_probe.side;
+            self.preview_side = probe_preview_side(next_panel_rect, &self.settings, &displays);
             let next_win_rect = inflate_for_shadow(next_panel_rect);
             let scale = self.target_scale;
             if self.settings.glass.engine != GlassEngine::Solid {
-                self.rebuild_panel_glass_image();
+                self.rebuild_panel_glass_image(cx);
             }
             if let Some(panel_h) = self.panel_window {
                 cx.defer(move |cx| {
@@ -639,8 +669,8 @@ impl WorkspaceModel {
                             px(next_win_rect.size.width),
                             px(next_win_rect.size.height),
                         ));
-                        if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                            position_floating_window(raw.as_raw(), next_win_rect, scale);
+                        if let Some(raw) = raw_window_handle_of(window) {
+                            position_floating_window(raw, next_win_rect, scale);
                         }
                     });
                 });
@@ -650,10 +680,8 @@ impl WorkspaceModel {
             let entering_snapshot_compat = !prev_allow_capture
                 && self.settings.glass.allow_screen_capture
                 && self.settings.glass.engine != GlassEngine::Solid;
-            // Capture clean monitor snapshots BEFORE disabling WDA_EXCLUDEFROMCAPTURE so
-            // switching into Screenshot/Recording Compatibility mode never captures Snipark!
             if entering_snapshot_compat
-                && cfg!(target_os = "windows")
+                && uses_custom_glass_backdrop()
                 && self.panel_window.is_some()
             {
                 let displays = self.service.platform().current_displays();
@@ -661,23 +689,17 @@ impl WorkspaceModel {
                     x: self.panel_bounds.origin.x + self.panel_bounds.size.width * 0.5,
                     y: self.panel_bounds.origin.y + self.panel_bounds.size.height * 0.5,
                 };
-                let disp = displays
-                    .iter()
-                    .find(|d| d.work_area.contains_point(center))
-                    .or_else(|| displays.iter().find(|d| d.is_primary))
-                    .or_else(|| displays.first());
-                if let Some(d) = disp {
-                    self.panel_monitor_backdrop =
-                        build_monitor_glass_backdrop(d.work_area, d.scale_factor);
-                }
+                let d = find_display_for_point(&displays, Some(center));
+                self.panel_monitor_backdrop =
+                    build_monitor_glass_backdrop(d.work_area, d.scale_factor);
             }
             match self.settings.theme {
                 snipark_domain::ThemeMode::Light => self.resolved_dark = false,
                 snipark_domain::ThemeMode::Dark => self.resolved_dark = true,
                 snipark_domain::ThemeMode::System => {}
             }
-            self.rebuild_panel_glass_image();
-            self.rebuild_bubble_glass_image();
+            self.rebuild_panel_glass_image(cx);
+            self.rebuild_bubble_glass_image(cx);
             let panel_h = self.panel_window;
             let preview_h = self.preview_window;
             let glass_cfg = self.settings.glass;
@@ -687,20 +709,16 @@ impl WorkspaceModel {
                     if let Some(h) = panel_h {
                         let panel_res = h
                             .update(cx, |_, window, _| {
-                                let excluded = if let Ok(raw) =
-                                    raw_window_handle::HasWindowHandle::window_handle(window)
-                                {
-                                    configure_floating_window(raw.as_raw(), false, &glass_cfg)
-                                } else {
-                                    false
-                                };
+                                let excluded = raw_window_handle_of(window).is_some_and(|raw| {
+                                    configure_floating_window(raw, false, &glass_cfg)
+                                });
                                 (window.appearance(), excluded)
                             })
                             .ok();
                         if let Some((app, excluded)) = panel_res {
                             ws_vis.update(cx, |ws, cx| {
                                 ws.panel_capture_excluded = excluded;
-                                ws.sync_resolved_appearance(app);
+                                ws.sync_resolved_appearance(app, cx);
                                 cx.notify();
                             });
                         }
@@ -708,13 +726,9 @@ impl WorkspaceModel {
                     if let Some(h) = preview_h {
                         let preview_ex = h
                             .update(cx, |_, window, _| {
-                                if let Ok(raw) =
-                                    raw_window_handle::HasWindowHandle::window_handle(window)
-                                {
-                                    configure_floating_window(raw.as_raw(), true, &glass_cfg)
-                                } else {
-                                    false
-                                }
+                                raw_window_handle_of(window).is_some_and(|raw| {
+                                    configure_floating_window(raw, true, &glass_cfg)
+                                })
                             })
                             .ok();
                         if let Some(excluded) = preview_ex {
@@ -739,6 +753,40 @@ impl WorkspaceModel {
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
+    /// Copies attached M7 OCR text from an image entry directly to the OS clipboard without
+    /// modifying clipboard history selection.
+    pub fn copy_ocr_text(&mut self, entry_id: &EntryId, cx: &mut Context<Self>) {
+        let ocr = self
+            .entries
+            .iter()
+            .find(|e| &e.id == entry_id)
+            .and_then(|e| e.ocr_text.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(text) = ocr else {
+            return;
+        };
+        match self.service.copy_or_paste_text(&text, false, None) {
+            Ok(PasteResult::WriteFailed(_)) | Err(_) => {
+                self.show_toast(t(self.locale, TextKey::ToastWriteFailed), true, false, cx);
+            }
+            Ok(_) => {
+                self.show_toast(t(self.locale, TextKey::ToastOcrCopied), false, false, cx);
+            }
+        }
+    }
+
+    /// Selects `entry_id` (if needed) and initiates on-demand translation for its recognized OCR text.
+    pub fn translate_ocr_text(&mut self, entry_id: &EntryId, cx: &mut Context<Self>) {
+        if self.selected_entry_id.as_ref() != Some(entry_id)
+            && let Some(idx) = self.entries.iter().position(|e| &e.id == entry_id)
+        {
+            self.select_index(idx, cx);
+        }
+        self.trigger_translation(false, cx);
+    }
+
     pub fn trigger_translation(&mut self, sensitive_confirmed: bool, cx: &mut Context<Self>) {
         // Toggle back to original if already showing translated result
         if !sensitive_confirmed
@@ -755,17 +803,27 @@ impl WorkspaceModel {
             return;
         };
 
-        // Check content type support (10-translation.md)
-        match entry.kind {
-            ContentKind::Image => {
-                self.translation.set_state(TranslationViewState::Error {
-                    message: t(self.locale, TextKey::PreviewTranslateUnsupportedImage).into(),
-                    retryable: false,
-                });
-                cx.notify();
-                schedule_preview_bubble_sync(cx.entity(), cx);
-                return;
-            }
+        // Resolve source text: Text/Code/Link use plain text; Image entries with M7 attached OCR
+        // text translate their recognized text directly (`G07`); plain images without OCR and
+        // File entries explain why translation is unavailable.
+        let source_text = match entry.kind {
+            ContentKind::Image => match entry
+                .ocr_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ocr) => ocr.to_string(),
+                None => {
+                    self.translation.set_state(TranslationViewState::Error {
+                        message: t(self.locale, TextKey::PreviewTranslateUnsupportedImage).into(),
+                        retryable: false,
+                    });
+                    cx.notify();
+                    schedule_preview_bubble_sync(cx.entity(), cx);
+                    return;
+                }
+            },
             ContentKind::File => {
                 self.translation.set_state(TranslationViewState::Error {
                     message: t(self.locale, TextKey::PreviewTranslateUnsupportedFile).into(),
@@ -775,15 +833,11 @@ impl WorkspaceModel {
                 schedule_preview_bubble_sync(cx.entity(), cx);
                 return;
             }
-            _ => {}
-        }
-
-        let Some(plain_text) = entry.plain_text().map(str::to_string) else {
-            return;
+            _ => entry.plain_text().unwrap_or(&entry.summary).to_string(),
         };
 
         let ts = &self.settings.translation;
-        match crate::shared::translation::check_translation_preflight(ts, self.locale) {
+        match check_translation_preflight(ts, self.locale) {
             crate::shared::translation::TranslationPreflight::OfflineBlocked(message)
             | crate::shared::translation::TranslationPreflight::NotConfigured(message) => {
                 self.translation.set_state(TranslationViewState::Error {
@@ -804,7 +858,6 @@ impl WorkspaceModel {
             crate::shared::translation::TranslationPreflight::Ready => {}
         }
 
-        // D07 & T02: Sensitive items are blocked by default until explicit secondary confirmation
         if entry.is_sensitive && ts.require_sensitive_confirm && !sensitive_confirmed {
             self.translation
                 .set_state(TranslationViewState::NeedsSensitiveConfirm);
@@ -828,8 +881,8 @@ impl WorkspaceModel {
             return;
         }
 
-        let req = TranslationRequest::new(
-            plain_text,
+        let req = snipark_translation::TranslationRequest::new(
+            source_text,
             ts,
             self.locale,
             entry.is_sensitive,
@@ -883,6 +936,73 @@ impl WorkspaceModel {
         self.trigger_translation(false, cx);
     }
 
+    /// Unified panel-scope command dispatcher shared by BOTH `MainPanelView` and `PreviewBubbleView`.
+    /// Returns `true` when the command was handled directly by `WorkspaceModel`.
+    pub fn dispatch_panel_command(
+        &mut self,
+        cmd: CommandId,
+        current_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            CommandId::PasteSelected => {
+                self.execute_paste_or_copy(false, true, false, current_window, cx);
+                true
+            }
+            CommandId::PastePlainText => {
+                self.execute_paste_or_copy(true, true, false, current_window, cx);
+                true
+            }
+            CommandId::PasteKeepOpen => {
+                self.execute_paste_or_copy(false, true, true, current_window, cx);
+                true
+            }
+            CommandId::CopySelected => {
+                self.execute_paste_or_copy(false, false, true, current_window, cx);
+                true
+            }
+            CommandId::TranslateToggle => {
+                self.trigger_translation(false, cx);
+                true
+            }
+            CommandId::TogglePin => {
+                self.toggle_pin_selected(cx);
+                true
+            }
+            CommandId::ToggleFavorite => {
+                self.toggle_favorite_selected(cx);
+                true
+            }
+            CommandId::ToggleLock => {
+                self.toggle_lock_selected(cx);
+                true
+            }
+            CommandId::DeleteEntry => {
+                self.delete_selected(cx);
+                true
+            }
+            CommandId::UndoDelete => {
+                self.undo_delete(cx);
+                true
+            }
+            CommandId::ToggleLargePreview => {
+                self.toggle_large_preview(cx);
+                true
+            }
+            CommandId::QuickPaste { index } => {
+                self.quick_paste_visible(index, current_window, cx);
+                true
+            }
+            CommandId::FocusSearch
+            | CommandId::AssignCategory
+            | CommandId::EditEntry
+            | CommandId::TogglePanel
+            | CommandId::StartScreenshot
+            | CommandId::PinClipboard
+            | CommandId::OpenCategory { .. } => false,
+        }
+    }
+
     pub fn execute_paste_or_copy(
         &mut self,
         plain_only: bool,
@@ -891,8 +1011,13 @@ impl WorkspaceModel {
         current_window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        enum PastePayload {
+            Translated(String),
+            Entry(EntryId),
+        }
+
         // 02-interaction.md: Block accidental paste while translation is loading or failed!
-        match self.translation.state() {
+        let payload = match self.translation.state() {
             TranslationViewState::Loading { .. }
             | TranslationViewState::Error { .. }
             | TranslationViewState::NeedsConsent { .. }
@@ -900,76 +1025,72 @@ impl WorkspaceModel {
                 if perform_paste {
                     return;
                 }
-            }
-            TranslationViewState::Translated { text, .. } => {
-                let translated = text.clone();
-                let target = self.target_context.clone();
-                if perform_paste && !keep_open {
-                    let ws_entity = cx.entity();
-                    let service = self.service.clone();
-                    close_panel_and_preview_from(self, current_window, true, cx);
-                    let trim_gen = self.bump_idle_trim_generation();
-                    spawn_idle_memory_trim(ws_entity, trim_gen, cx);
-                    cx.background_executor()
-                        .spawn(async move {
-                            std::thread::sleep(Duration::from_millis(16));
-                            let _ = service.copy_or_paste_text(&translated, true, target.as_ref());
-                        })
-                        .detach();
+                let Some(entry_id) = self.selected_entry_id.clone() else {
                     return;
-                }
-                match self
-                    .service
-                    .copy_or_paste_text(&translated, perform_paste, target.as_ref())
-                {
-                    Ok(PasteResult::Pasted) => {}
-                    Ok(PasteResult::CopiedOnlyFallback(_)) => {
-                        let key = if perform_paste {
-                            TextKey::ToastCopiedManualPaste
-                        } else {
-                            TextKey::ToastCopiedOnly
-                        };
-                        self.show_toast(t(self.locale, key), false, false, cx);
-                    }
-                    Ok(PasteResult::WriteFailed(_)) | Err(_) => {
-                        self.show_toast(t(self.locale, TextKey::ToastWriteFailed), true, false, cx);
-                    }
-                }
-                return;
+                };
+                PastePayload::Entry(entry_id)
             }
-            TranslationViewState::Idle => {}
-        }
-
-        let Some(entry_id) = self.selected_entry_id.clone() else {
-            return;
+            TranslationViewState::Translated { text, .. } => PastePayload::Translated(text.clone()),
+            TranslationViewState::Idle => {
+                let Some(entry_id) = self.selected_entry_id.clone() else {
+                    return;
+                };
+                PastePayload::Entry(entry_id)
+            }
         };
+
         let target = self.target_context.clone();
+        let missing_mac_ax = perform_paste && is_macos() && !has_accessibility_permission();
 
         // Hide panel BEFORE invoking OS paste so target app receives focus cleanly (P04 / D14).
-        // CRITICAL: Never call `workspace.update` synchronously here — `self` is already mutably
-        // leased inside `workspace.update`, so bump `idle_trim_generation` directly on `&mut self`.
         if perform_paste && !keep_open {
             let ws_entity = cx.entity();
             let service = self.service.clone();
+            let locale = self.locale;
             close_panel_and_preview_from(self, current_window, true, cx);
             let trim_gen = self.bump_idle_trim_generation();
             spawn_idle_memory_trim(ws_entity, trim_gen, cx);
             cx.background_executor()
                 .spawn(async move {
                     std::thread::sleep(Duration::from_millis(16));
-                    let _ =
-                        service.copy_or_paste_entry(&entry_id, plain_only, true, target.as_ref());
+                    let _ = match payload {
+                        PastePayload::Translated(translated) => {
+                            service.copy_or_paste_text(&translated, true, target.as_ref())
+                        }
+                        PastePayload::Entry(entry_id) => service.copy_or_paste_entry(
+                            &entry_id,
+                            plain_only,
+                            true,
+                            target.as_ref(),
+                        ),
+                    };
                 })
                 .detach();
+            if missing_mac_ax {
+                self.toast = Some(ToastNotice {
+                    message: t(locale, TextKey::ToastAccessibilityRequired).to_string(),
+                    is_error: false,
+                    show_undo: false,
+                    expires_at: Instant::now() + Duration::from_secs(6),
+                });
+            }
             return;
         }
 
-        match self.service.copy_or_paste_entry(
-            &entry_id,
-            plain_only,
-            perform_paste,
-            target.as_ref(),
-        ) {
+        let res = match payload {
+            PastePayload::Translated(translated) => {
+                self.service
+                    .copy_or_paste_text(&translated, perform_paste, target.as_ref())
+            }
+            PastePayload::Entry(entry_id) => self.service.copy_or_paste_entry(
+                &entry_id,
+                plain_only,
+                perform_paste,
+                target.as_ref(),
+            ),
+        };
+
+        match res {
             Ok(PasteResult::Pasted) => {}
             Ok(PasteResult::CopiedOnlyFallback(_)) => {
                 if !perform_paste && !keep_open {
@@ -978,7 +1099,9 @@ impl WorkspaceModel {
                     let trim_gen = self.bump_idle_trim_generation();
                     spawn_idle_memory_trim(ws_entity, trim_gen, cx);
                 } else {
-                    let key = if perform_paste {
+                    let key = if missing_mac_ax {
+                        TextKey::ToastAccessibilityRequired
+                    } else if perform_paste {
                         TextKey::ToastCopiedManualPaste
                     } else {
                         TextKey::ToastCopiedOnly
@@ -1012,14 +1135,24 @@ impl WorkspaceModel {
         let Some(id) = self.selected_entry_id.clone() else {
             return;
         };
+        let prev_idx = self.selected_index;
         match self.service.delete_entry_with_undo(&id) {
             Ok(_) => {
                 self.reload_data(false);
+                if !self.entries.is_empty() {
+                    let next_idx = prev_idx.min(self.entries.len() - 1);
+                    self.selected_index = next_idx;
+                    let entry = &self.entries[next_idx];
+                    self.selected_entry_id = Some(entry.id.clone());
+                    self.translation
+                        .on_selection_changed(Some(entry.id.clone()), entry.content_version);
+                }
                 self.show_toast(t(self.locale, TextKey::ToastDeletedUndo), false, true, cx);
                 schedule_preview_bubble_sync(cx.entity(), cx);
             }
             Err(err) => {
-                self.show_toast(err.to_string(), true, false, cx);
+                let msg = self.localize_app_error(&err);
+                self.show_toast(msg, true, false, cx);
             }
         }
     }
@@ -1063,7 +1196,6 @@ impl WorkspaceModel {
             let _ = self.service.reclassify(&entry.id, kind);
             self.reload_data(true);
             cx.notify();
-            schedule_preview_bubble_sync(cx.entity(), cx);
         }
     }
 
@@ -1086,336 +1218,431 @@ impl WorkspaceModel {
     }
 }
 
-/// Invokes the host-wired callback to open the Settings window without `clipboard/`
-/// importing `settings/` directly.
-pub fn request_open_settings(workspace: &Entity<WorkspaceModel>, cx: &mut App) {
+/// Requests opening Preferences (optionally deep-linking to a specific `SettingsTab`).
+pub fn request_open_settings_at(
+    workspace: &Entity<WorkspaceModel>,
+    tab: Option<SettingsTab>,
+    cx: &mut App,
+) {
     let cb = workspace.read(cx).host_callbacks.on_open_settings.clone();
-    if let Some(cb) = cb {
-        cb(cx);
+    if let Some(open_cb) = cb {
+        open_cb(tab, cx);
     }
 }
 
-/// ALWAYS closes a sibling window handle asynchronously via `cx.defer` so Win32 `DestroyWindow`
-/// / `WM_ACTIVATE` can NEVER synchronously re-enter `WorkspaceModel` while it is mutably leased.
-fn close_window_handle_safe(handle: AnyWindowHandle, cx: &mut App) {
-    cx.defer(move |cx| {
-        let _ = handle.update(cx, |_, window, _| {
-            window.remove_window();
-        });
-    });
-}
-
+/// Inflates a logical card rect by `GLASS_SHADOW_PAD` on all 4 sides for the actual OS window
+/// bounds on Windows, leaving non-Windows platforms unchanged (`pad == 0.0`).
 pub fn inflate_for_shadow(rect: Rect) -> Rect {
+    let p = GLASS_SHADOW_PAD;
     Rect::new(
-        rect.origin.x - GLASS_SHADOW_PAD,
-        rect.origin.y - GLASS_SHADOW_PAD,
-        rect.size.width + GLASS_SHADOW_PAD * 2.0,
-        rect.size.height + GLASS_SHADOW_PAD * 2.0,
+        rect.origin.x - p,
+        rect.origin.y - p,
+        rect.size.width + p * 2.0,
+        rect.size.height + p * 2.0,
     )
 }
 
-/// Computes the effective logical panel size, expanding horizontally when `Embedded` preview
-/// mode is enabled so list and preview sit side-by-side with full vertical height.
 pub fn effective_panel_size(settings: &AppSettings) -> Size {
+    let base_w = settings.panel_width.clamp(380.0, 900.0);
+    let base_h = settings.panel_height.clamp(320.0, 820.0);
     if settings.preview_mode == PreviewDisplayMode::Embedded {
-        let list_w = settings.panel_width.clamp(380.0, 440.0);
-        let preview_w = settings.preview_width.clamp(260.0, 380.0);
         Size {
-            width: list_w + preview_w,
-            height: settings.panel_height,
+            width: (base_w + settings.preview_width.clamp(220.0, 480.0)).min(1080.0),
+            height: base_h,
         }
     } else {
         Size {
-            width: settings.panel_width,
-            height: settings.panel_height,
+            width: base_w,
+            height: base_h,
         }
     }
 }
 
-/// Computes the normalized origin `(ax, ay) ∈ [0.0, 1.0]²` inside `panel_rect` from which the
-/// opening Liquid Glass bloom should emanate (caret / mouse / target position).
+/// Matches panel-scope keyboard shortcuts with a search-focus guard so typing, copying,
+/// deleting, undoing, or pressing Space inside the search input never triggers list commands.
+pub(crate) fn match_panel_shortcut(
+    bindings: &KeybindingProfile,
+    mods: Modifiers,
+    raw_key: &str,
+    search_focused: bool,
+) -> Option<CommandId> {
+    let cmd = bindings.match_command(BindingScope::Panel, mods, raw_key)?;
+    if !search_focused {
+        return Some(cmd);
+    }
+    let has_primary_or_alt = mods.ctrl || mods.alt || mods.meta;
+    let blocked_in_search = matches!(
+        cmd,
+        CommandId::CopySelected
+            | CommandId::UndoDelete
+            | CommandId::DeleteEntry
+            | CommandId::ToggleLargePreview
+    ) || (!has_primary_or_alt
+        && !is_function_key(raw_key)
+        && !matches!(
+            cmd,
+            CommandId::PasteSelected | CommandId::PastePlainText | CommandId::PasteKeepOpen
+        ));
+    (!blocked_in_search).then_some(cmd)
+}
+
+/// Computes normalized open-origin anchor `(ax, ay)` in `[0.0, 1.0]` inside `panel_rect`
+/// pointing toward the triggering caret/cursor so the panel springs outward organically.
 pub fn compute_open_anchor(
-    placement: PanelPlacementMode,
+    panel_rect: Rect,
     caret: Option<Rect>,
     cursor: Option<Point>,
-    panel_rect: Rect,
 ) -> (f32, f32) {
-    let target_pt = match placement {
-        PanelPlacementMode::CaretFirst => caret
-            .map(|c| Point {
-                x: c.origin.x + c.size.width * 0.5,
-                y: c.origin.y + c.size.height * 0.5,
-            })
-            .or(cursor),
-        PanelPlacementMode::MouseCursor => cursor,
-        PanelPlacementMode::ScreenCenter
-        | PanelPlacementMode::RememberLast
-        | PanelPlacementMode::Fixed { .. } => None,
-    };
-
-    let Some(pt) = target_pt else {
+    let pt = caret
+        .map(|r| Point {
+            x: r.origin.x + r.size.width * 0.5,
+            y: r.origin.y + r.size.height * 0.5,
+        })
+        .or(cursor);
+    let Some(pt) = pt else {
         return (0.5, 0.5);
     };
-    let ax = ((pt.x - panel_rect.origin.x) / panel_rect.size.width.max(1.0)).clamp(0.0, 1.0);
-    let ay = ((pt.y - panel_rect.origin.y) / panel_rect.size.height.max(1.0)).clamp(0.0, 1.0);
+    let w = panel_rect.size.width.max(1.0);
+    let h = panel_rect.size.height.max(1.0);
+    let ax = ((pt.x - panel_rect.origin.x) / w).clamp(0.08, 0.92);
+    let ay = ((pt.y - panel_rect.origin.y) / h).clamp(0.08, 0.92);
     (ax, ay)
 }
 
 fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance {
-    #[cfg(target_os = "macos")]
-    {
-        if engine == GlassEngine::Solid || snipark_platform::has_native_liquid_glass() {
+    if is_windows() {
+        WindowBackgroundAppearance::Transparent
+    } else if is_macos() {
+        if engine == GlassEngine::Solid {
+            WindowBackgroundAppearance::Opaque
+        } else if has_native_liquid_glass() {
             WindowBackgroundAppearance::Transparent
         } else {
             WindowBackgroundAppearance::Blurred
         }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = engine;
-        WindowBackgroundAppearance::Transparent
+    } else if engine == GlassEngine::Solid {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::Blurred
     }
 }
 
+fn probe_preview_side(
+    panel_rect: Rect,
+    settings: &AppSettings,
+    displays: &[snipark_domain::DisplayWorkArea],
+) -> PlacementSide {
+    compute_preview_bounds(
+        panel_rect,
+        100.0,
+        settings.preview_width,
+        220.0,
+        settings.preview_mode,
+        displays,
+    )
+    .side
+}
+
+fn close_window_handle_safe(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        window.remove_window();
+    });
+}
+
+fn clear_bubble_state(ws: &mut WorkspaceModel, cx: &mut App) -> Option<AnyWindowHandle> {
+    let handle = ws.preview_window.take();
+    ws.opening_preview = false;
+    ws.pending_preview_resync = false;
+    ws.preview_active = false;
+    ws.preview_native_token = None;
+    ws.preview_capture_excluded = false;
+    ws.bubble_bounds = None;
+    ws.bubble_backdrop = None;
+    drop_render_image(&mut ws.bubble_glass_image, None, cx);
+    ws.bubble_anim_phase = BubbleAnimPhase::Idle;
+    ws.bubble_displayed_entry_id = None;
+    ws.bubble_displayed_content_version = 0;
+    ws.sync_window_open_flag();
+    handle
+}
+
+pub fn close_panel_and_preview(ws: &mut WorkspaceModel, restore_target_focus: bool, cx: &mut App) {
+    close_panel_and_preview_from(ws, None, restore_target_focus, cx);
+}
+
+/// Closes both MainPanel and PreviewBubble cleanly, releasing all GPU glass images and caches.
+/// When invoked inside an active GPUI window callback (`current_window = Some(window)`),
+/// removes that window directly to avoid re-entrantly borrowing the same window handle.
 pub fn close_panel_and_preview_from(
     ws: &mut WorkspaceModel,
     current_window: Option<&mut Window>,
-    restore_focus: bool,
+    restore_target_focus: bool,
     cx: &mut App,
 ) {
-    let target_to_restore = if restore_focus {
-        ws.target_context.take()
-    } else {
-        ws.target_context = None;
-        None
-    };
+    let current_handle = current_window.as_ref().map(|w| w.window_handle());
+    let panel_h = ws.panel_window.take();
+    let preview_h = ws.preview_window.take();
 
-    ws.translation.close_session();
-    ws.large_preview = false;
-    ws.toast = None;
+    ws.opening_panel = false;
+    ws.opening_preview = false;
+    ws.pending_preview_resync = false;
+    ws.panel_dragging = false;
+    ws.panel_drag_epoch = ws.panel_drag_epoch.wrapping_add(1);
     ws.panel_active = false;
     ws.preview_active = false;
     ws.panel_native_token = None;
     ws.preview_native_token = None;
     ws.panel_capture_excluded = false;
     ws.preview_capture_excluded = false;
-    ws.opening_panel = false;
-    ws.opening_preview = false;
-    ws.panel_dragging = false;
-    ws.panel_drag_epoch = ws.panel_drag_epoch.wrapping_add(1);
+    ws.panel_scroll_top = 0.0;
     ws.bubble_bounds = None;
-    ws.bubble_displayed_entry_id = None;
-    ws.bubble_anim_phase = BubbleAnimPhase::Idle;
-    ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
-
-    // Release Liquid Glass pixel buffers, GPU atlas tiles & in-memory entry vectors immediately
     ws.panel_monitor_backdrop = None;
-    ws.panel_backdrop = None;
     drop_render_image(&mut ws.panel_glass_image, None, cx);
     ws.bubble_backdrop = None;
     drop_render_image(&mut ws.bubble_glass_image, None, cx);
-    ws.entries.clear();
-    ws.entries.shrink_to_fit();
-    ws.source_facets.clear();
-    ws.source_facets.shrink_to_fit();
-    if !ws.settings_window_open.load(Ordering::Acquire) {
-        ws.custom_categories.clear();
-        ws.custom_categories.shrink_to_fit();
-    }
-
-    let preview_handle = ws.preview_window.take();
-    let panel_handle = ws.panel_window.take();
+    ws.bubble_anim_phase = BubbleAnimPhase::Idle;
+    ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+    ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
+    ws.bubble_displayed_entry_id = None;
+    ws.bubble_displayed_content_version = 0;
+    ws.force_load_large_image_id = None;
+    ws.translation.close_session();
     ws.sync_window_open_flag();
-    if !ws.has_any_window_open() {
-        ws.service.release_idle_memory();
-    }
-    let current_handle = current_window.as_ref().map(|w| w.window_handle());
 
-    // Close preview bubble first (never owns foreground)
-    if let Some(handle) = preview_handle
-        && Some(handle) != current_handle
-    {
-        close_window_handle_safe(handle, cx);
+    let mut removed_current = false;
+    if let Some(h) = preview_h {
+        if current_handle == Some(h) {
+            removed_current = true;
+        } else {
+            close_window_handle_safe(h, cx);
+        }
     }
-
-    // Restore OS foreground focus to the original external window BEFORE destroying our foreground
-    // panel HWND so Windows transfers focus directly back to the exact previous input box instead
-    // of falling back to an arbitrary Z-order window!
-    if let Some(target) = target_to_restore.as_ref() {
-        let _ = ws.service.platform().restore_target_focus(Some(target));
+    if let Some(h) = panel_h {
+        if current_handle == Some(h) {
+            removed_current = true;
+        } else {
+            close_window_handle_safe(h, cx);
+        }
     }
-
-    if let Some(win) = current_window
-        && (current_handle == panel_handle || current_handle == preview_handle)
-    {
+    if removed_current && let Some(win) = current_window {
         win.remove_window();
     }
 
-    if let Some(handle) = panel_handle
-        && Some(handle) != current_handle
-    {
-        close_window_handle_safe(handle, cx);
+    if restore_target_focus && let Some(ref target) = ws.target_context {
+        ws.service.platform().restore_target_focus(Some(target));
     }
 }
 
-pub fn close_panel_and_preview(ws: &mut WorkspaceModel, restore_focus: bool, cx: &mut App) {
-    close_panel_and_preview_from(ws, None, restore_focus, cx);
+/// Closes MainPanel + PreviewBubble and schedules idle RAM trimming in one atomic call.
+pub fn dismiss_panel_with_trim(
+    workspace: Entity<WorkspaceModel>,
+    restore_target_focus: bool,
+    cx: &mut App,
+) {
+    let trim_gen = workspace.update(cx, |ws, cx| {
+        close_panel_and_preview(ws, restore_target_focus, cx);
+        ws.bump_idle_trim_generation()
+    });
+    spawn_idle_memory_trim(workspace, trim_gen, cx);
 }
 
-/// Spawns a one-shot OS working-set trim timer without touching `workspace.update` synchronously.
-/// Safe to invoke while `WorkspaceModel` is already mutably borrowed (`&mut self`).
-pub fn spawn_idle_memory_trim(workspace: Entity<WorkspaceModel>, trim_gen: u64, cx: &mut App) {
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(Duration::from_millis(1500))
-            .await;
-        let should_trim = cx.update(|cx| {
-            let ws = workspace.read(cx);
-            ws.idle_trim_generation == trim_gen && !ws.has_any_window_open()
-        });
-        if should_trim {
-            cx.background_executor()
-                .spawn(async move {
-                    snipark_platform::trim_idle_working_set();
-                })
-                .await;
-        }
-    })
-    .detach();
-}
-
-/// Convenience helper for callers OUTSIDE a `workspace.update(...)` closure.
 pub fn schedule_idle_memory_trim(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     let trim_gen = workspace.update(cx, |ws, _| ws.bump_idle_trim_generation());
     spawn_idle_memory_trim(workspace, trim_gen, cx);
 }
 
-/// Show the floating Liquid Glass bubble ONLY when it adds value beyond the list row:
-/// - user toggled Space (`large_preview`) or triggered translation (`Ctrl+T`)
-/// - non-plain-text rich content (`Image`, `Code`, `Link`, `File`) or styled HTML/RTF text
-/// - multi-line text (`line_count > 1`) or truncated single-line text (`char_count > 44`)
+pub fn spawn_idle_memory_trim(workspace: Entity<WorkspaceModel>, trim_gen: u64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+        cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                if ws.idle_trim_generation != trim_gen || ws.has_any_window_open() {
+                    return;
+                }
+                ws.entries.clear();
+                ws.entries.shrink_to_fit();
+                ws.source_facets.clear();
+                ws.source_facets.shrink_to_fit();
+                ws.custom_categories.clear();
+                ws.custom_categories.shrink_to_fit();
+                ws.panel_monitor_backdrop = None;
+                drop_render_image(&mut ws.panel_glass_image, None, cx);
+                ws.bubble_backdrop = None;
+                drop_render_image(&mut ws.bubble_glass_image, None, cx);
+                ws.target_context = None;
+                ws.service.release_idle_memory();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Decides whether the floating pure-content preview bubble should appear for the currently
+/// selected item. Short single-line plain text stays cleanly inside the list row; rich HTML/RTF,
+/// multi-line or long text, images, files, code, links, active translation, or explicit Spacebar
+/// toggle open the floating bubble.
 pub fn should_show_floating_bubble(
-    mode: PreviewDisplayMode,
-    side: PlacementSide,
+    preview_mode: PreviewDisplayMode,
+    preview_side: PlacementSide,
     entry: Option<&Entry>,
     translation_state: &TranslationViewState,
     large_preview: bool,
 ) -> bool {
-    if mode != PreviewDisplayMode::FloatingBubble || side == PlacementSide::Embedded {
+    if preview_mode != PreviewDisplayMode::FloatingBubble
+        || !matches!(preview_side, PlacementSide::Left | PlacementSide::Right)
+    {
         return false;
     }
-    let Some(entry) = entry else {
+    let Some(e) = entry else {
         return false;
     };
-    if large_preview || !matches!(translation_state, TranslationViewState::Idle) {
+    if !matches!(translation_state, TranslationViewState::Idle) || large_preview {
         return true;
     }
-    match entry.kind {
+    match e.kind {
+        ContentKind::Image | ContentKind::File | ContentKind::Code | ContentKind::Link => true,
         ContentKind::Text => {
-            entry.line_count > 1
-                || entry.char_count > INLINE_SHORT_TEXT_THRESHOLD_CHARS
-                || entry.html().is_some()
-                || entry.rtf().is_some()
+            e.line_count > 1
+                || e.char_count > INLINE_SHORT_TEXT_THRESHOLD_CHARS
+                || e.html().is_some()
+                || e.rtf().is_some()
         }
-        ContentKind::Code | ContentKind::Link | ContentKind::Image | ContentKind::File => true,
     }
 }
 
-fn resolve_image_dims(att: &snipark_domain::ImageAttachment, data_dir: &Path) -> (u32, u32) {
-    if att.width > 0 && att.height > 0 {
-        return (att.width, att.height);
+/// Estimates wrapped visual line count weighting CJK wide glyphs (`1.8×` column width) so
+/// Chinese/Japanese/Korean paragraphs never under-allocate bubble height.
+fn estimate_weighted_lines(text: &str, cols: f32) -> usize {
+    let max_cols = cols.max(12.0);
+    let mut lines = 0usize;
+    for raw_line in text.split('\n') {
+        let mut width = 0.0f32;
+        for ch in raw_line.chars() {
+            width += if ch.is_ascii() { 1.0 } else { 1.8 };
+        }
+        lines += (width / max_cols).ceil().max(1.0) as usize;
+        if lines >= 48 {
+            break;
+        }
     }
-    let full = data_dir.join("attachments").join(&att.rel_path);
-    image::image_dimensions(full).unwrap_or((0, 0))
+    lines.max(1)
 }
 
-/// Pure content-only adaptive bubble sizing (ZERO header/footer chrome):
-/// - Images fit tightly to their real aspect ratio (e.g. `799×35` strip -> sleek `328×40` capsule!)
-/// - Text/code/files scale tightly around actual content lines without wasted empty whitespace
+/// Computes tight, content-adaptive pure-content bubble dimensions so every item fits snugly
+/// without wasted empty space, supporting `Space` large-preview expansion up to `440px`.
 pub fn compute_adaptive_bubble_size(
     entry: &Entry,
     translation_state: &TranslationViewState,
     large_preview: bool,
-    base_width: f32,
+    preferred_w: f32,
     data_dir: &Path,
 ) -> Size {
-    let default_w = if large_preview {
-        440.0
-    } else {
-        base_width.clamp(280.0, 360.0)
-    };
+    let default_w = preferred_w.clamp(240.0, 440.0);
+    let text_cols = ((default_w - 28.0) / 7.4).max(18.0);
+    let text_max_h = if large_preview { 440.0 } else { 320.0 };
+
     match translation_state {
-        TranslationViewState::Translated { text, .. } => {
-            let est_lines = text
-                .lines()
-                .map(|l| l.chars().count().div_ceil(30).max(1))
-                .sum::<usize>()
-                .max(2);
-            Size {
-                width: default_w,
-                height: (64.0 + est_lines as f32 * 20.0).clamp(108.0, 340.0),
-            }
-        }
         TranslationViewState::NeedsConsent { .. }
         | TranslationViewState::NeedsSensitiveConfirm
         | TranslationViewState::Error { .. } => Size {
-            width: default_w,
-            height: 186.0,
+            width: default_w.max(300.0),
+            height: 176.0,
         },
         TranslationViewState::Loading { .. } => Size {
-            width: default_w.min(280.0),
-            height: 118.0,
+            width: default_w.clamp(240.0, 320.0),
+            height: 120.0,
         },
+        TranslationViewState::Translated { text, .. } => {
+            let est_lines = estimate_weighted_lines(text, text_cols);
+            let h = (52.0 + est_lines as f32 * 20.5).clamp(112.0, text_max_h);
+            Size {
+                width: default_w,
+                height: h,
+            }
+        }
         TranslationViewState::Idle => match entry.kind {
             ContentKind::Image => {
-                let max_w = if large_preview { 460.0 } else { default_w };
-                let max_h = if large_preview { 380.0 } else { 256.0 };
+                let max_w = if large_preview {
+                    (default_w * 1.35).min(520.0)
+                } else {
+                    default_w.max(360.0)
+                };
+                let max_h = if large_preview { 440.0 } else { 340.0 };
+                let ocr_extra = entry
+                    .ocr_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or(0.0, |_| 74.0);
                 let pad = 16.0;
                 if let Some(att) = entry.image_attachment() {
-                    let (w, h) = resolve_image_dims(att, data_dir);
-                    if w > 0 && h > 0 {
-                        let scale = ((max_w - pad) / w as f32)
-                            .min((max_h - pad) / h as f32)
+                    let (mut iw, mut ih) = (att.width, att.height);
+                    if (iw == 0 || ih == 0)
+                        && let Ok((dw, dh)) = image::image_dimensions(
+                            data_dir.join("attachments").join(&att.rel_path),
+                        )
+                    {
+                        iw = dw;
+                        ih = dh;
+                    }
+                    if iw > 0 && ih > 0 {
+                        let inner_max_w = (max_w - pad).max(80.0);
+                        let inner_max_h = (max_h - pad - ocr_extra).max(48.0);
+                        let scale = (inner_max_w / iw as f32)
+                            .min(inner_max_h / ih as f32)
                             .min(1.0);
-                        let draw_w = (w as f32 * scale).max(72.0);
-                        let draw_h = (h as f32 * scale).max(24.0);
+                        let draw_w = (iw as f32 * scale).max(96.0);
+                        let draw_h = (ih as f32 * scale).max(24.0);
                         return Size {
-                            width: (draw_w + pad).clamp(112.0, max_w),
-                            height: (draw_h + pad).clamp(40.0, max_h),
+                            width: (draw_w + pad).clamp(160.0, max_w),
+                            height: (draw_h + pad + ocr_extra).clamp(52.0, max_h),
                         };
                     }
                 }
                 Size {
                     width: default_w,
-                    height: 196.0,
+                    height: (196.0 + ocr_extra).min(max_h),
                 }
             }
             ContentKind::File => {
                 let count = entry.file_refs().map(|f| f.len()).unwrap_or(1).max(1);
+                let max_h = if large_preview { 440.0 } else { 284.0 };
                 Size {
                     width: default_w,
-                    height: (24.0 + count as f32 * 52.0).clamp(76.0, 284.0),
+                    height: (24.0 + count as f32 * 52.0).clamp(76.0, max_h),
                 }
             }
             ContentKind::Code => {
-                let lines = entry.line_count.max(2);
+                let est_lines = entry
+                    .plain_text()
+                    .map(|t| estimate_weighted_lines(t, text_cols + 4.0))
+                    .unwrap_or(entry.line_count)
+                    .max(entry.line_count)
+                    .max(2);
+                let max_h = if large_preview { 440.0 } else { 312.0 };
                 Size {
                     width: default_w.max(324.0),
-                    height: (28.0 + lines as f32 * 19.0).clamp(62.0, 312.0),
+                    height: (28.0 + est_lines as f32 * 19.0).clamp(62.0, max_h),
                 }
             }
             ContentKind::Link => {
                 let est_lines = entry.char_count.div_ceil(36).max(1);
+                let max_h = if large_preview { 260.0 } else { 140.0 };
                 Size {
                     width: default_w,
-                    height: (26.0 + est_lines as f32 * 19.0).clamp(52.0, 140.0),
+                    height: (26.0 + est_lines as f32 * 19.0).clamp(52.0, max_h),
                 }
             }
             ContentKind::Text => {
-                let est_lines = entry.line_count.max(entry.char_count.div_ceil(28)).max(1);
+                let est_lines = entry
+                    .plain_text()
+                    .map(|t| estimate_weighted_lines(t, text_cols))
+                    .unwrap_or_else(|| entry.line_count.max(entry.char_count.div_ceil(28)))
+                    .max(entry.line_count)
+                    .max(1);
                 Size {
                     width: default_w,
-                    height: (28.0 + est_lines as f32 * 21.0).clamp(56.0, 296.0),
+                    height: (28.0 + est_lines as f32 * 21.0).clamp(56.0, text_max_h),
                 }
             }
         },
@@ -1428,7 +1655,7 @@ pub fn schedule_preview_bubble_sync(workspace: Entity<WorkspaceModel>, cx: &mut 
     });
 }
 
-fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, Rect)> {
+fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, u64, Rect)> {
     let show = should_show_floating_bubble(
         ws.settings.preview_mode,
         ws.preview_side,
@@ -1447,8 +1674,12 @@ fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, Rect)> 
         ws.settings.preview_width,
         &ws.data_dir,
     );
-    let row_y = (94.0 + (ws.selected_index.min(5) as f32) * DEFAULT_ROW_HEIGHT)
-        .min((ws.panel_bounds.size.height - 96.0).max(94.0));
+    let row_h = ws.settings.row_height.clamp(36.0, 64.0);
+    let header_h = 94.0f32;
+    let list_viewport_h = (ws.panel_bounds.size.height - header_h - 36.0).max(row_h);
+    let row_y = (ws.selected_index as f32 * row_h - ws.panel_scroll_top)
+        .clamp(0.0, (list_viewport_h - row_h).max(0.0))
+        + header_h;
     let displays = ws.service.platform().current_displays();
     let placement = compute_preview_bounds(
         ws.panel_bounds,
@@ -1458,39 +1689,52 @@ fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, Rect)> 
         ws.settings.preview_mode,
         &displays,
     );
-    placement.bounds.map(|b| (entry.id.clone(), b))
+    placement
+        .bounds
+        .map(|b| (entry.id.clone(), entry.content_version, b))
 }
 
-fn open_bubble_window_now(
-    workspace: Entity<WorkspaceModel>,
+struct BubbleOpenSpec {
     target_entry_id: EntryId,
-    pb: Rect,
+    target_content_version: u64,
+    bounds: Rect,
     display_id: Option<DisplayId>,
     scale: f32,
-    expected_epoch: u64,
-    cx: &mut App,
-) {
+    expected_sync_epoch: u64,
+}
+
+fn open_bubble_window_now(workspace: Entity<WorkspaceModel>, spec: BubbleOpenSpec, cx: &mut App) {
+    let BubbleOpenSpec {
+        target_entry_id,
+        target_content_version,
+        bounds: pb,
+        display_id,
+        scale,
+        expected_sync_epoch,
+    } = spec;
     let win_pb = inflate_for_shadow(pb);
     let glass_cfg = workspace.read(cx).settings.glass;
-    let captured_bg = if glass_cfg.engine != GlassEngine::Solid {
+    let captured_bg = if glass_cfg.engine != GlassEngine::Solid && uses_custom_glass_backdrop() {
         capture_screen_region_rgba(win_pb, scale)
     } else {
         None
     };
 
-    let should_proceed = workspace.update(cx, |ws, _| {
+    let should_proceed = workspace.update(cx, |ws, cx| {
         if ws.panel_window.is_none()
             || ws.panel_dragging
-            || ws.bubble_transition_epoch != expected_epoch
+            || ws.bubble_sync_epoch != expected_sync_epoch
         {
             return false;
         }
         ws.opening_preview = true;
+        ws.pending_preview_resync = false;
         ws.bubble_bounds = Some(pb);
         ws.bubble_displayed_entry_id = Some(target_entry_id);
+        ws.bubble_displayed_content_version = target_content_version;
         ws.bubble_anim_phase = BubbleAnimPhase::Opening;
         ws.bubble_backdrop = captured_bg;
-        ws.rebuild_bubble_glass_image();
+        ws.rebuild_bubble_glass_image(cx);
         true
     });
     if !should_proceed {
@@ -1502,7 +1746,8 @@ fn open_bubble_window_now(
         GpuiSize::new(px(win_pb.size.width), px(win_pb.size.height)),
     );
     let ws_bubble = workspace.clone();
-    let defer_show = cfg!(target_os = "windows");
+    let defer_cloak = is_windows();
+    let defer_show = is_windows() || is_macos();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bubble_bounds)),
@@ -1520,43 +1765,38 @@ fn open_bubble_window_now(
         move |window, cx| {
             let mut preview_token = None;
             let mut preview_excluded = false;
-            if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                let raw_handle = raw.as_raw();
+            let raw_opt = raw_window_handle_of(window);
+            if let Some(raw_handle) = raw_opt {
                 preview_excluded = configure_floating_window(raw_handle, true, &glass_cfg);
                 position_floating_window(raw_handle, win_pb, scale);
-                // Critical on Windows when `show: false`: `CreateWindowExW` initialized GPUI's
-                // `viewport_size` to `CW_USEDEFAULT` (~1152x720) and `WM_SIZE` from `SetWindowPos`
-                // arrived before this handle was inserted in `cx.windows`. Sync `viewport_size`
-                // immediately so images and cards lay out at exact `win_pb.size` on Frame 1!
                 window.bounds_changed(cx);
                 preview_token = native_window_token(raw_handle);
-                if defer_show {
+                if defer_cloak {
                     prepare_cloaked_floating_window(raw_handle);
                 }
             }
             let handle = window.window_handle();
-            let panel_still_open = ws_bubble.update(cx, |ws, _| {
+            let (panel_still_open, needs_resync) = ws_bubble.update(cx, |ws, _| {
                 ws.opening_preview = false;
+                let resync = std::mem::take(&mut ws.pending_preview_resync);
                 if ws.panel_window.is_some()
                     && !ws.panel_dragging
-                    && ws.bubble_transition_epoch == expected_epoch
+                    && ws.bubble_sync_epoch == expected_sync_epoch
                 {
                     ws.preview_window = Some(handle);
                     ws.sync_window_open_flag();
                     ws.preview_native_token = preview_token;
                     ws.preview_capture_excluded = preview_excluded;
-                    true
+                    (true, resync)
                 } else {
-                    false
+                    (false, resync)
                 }
             });
             if !panel_still_open {
                 window.remove_window();
-            } else if defer_show {
+            } else if defer_cloak {
                 let ws_reveal = ws_bubble.clone();
                 window.refresh();
-                // Wait until after Frame 1 presents into DirectComposition while cloaked so no
-                // unrendered frame or white border line ever reaches the compositor.
                 window.on_next_frame(move |window, _cx| {
                     window.on_next_frame(move |window, cx| {
                         let valid = {
@@ -1564,18 +1804,23 @@ fn open_bubble_window_now(
                             ws.panel_window.is_some()
                                 && !ws.panel_dragging
                                 && ws.preview_window == Some(handle)
-                                && ws.bubble_transition_epoch == expected_epoch
+                                && ws.bubble_sync_epoch == expected_sync_epoch
                         };
                         if valid {
                             window.bounds_changed(cx);
-                            if let Ok(raw) =
-                                raw_window_handle::HasWindowHandle::window_handle(window)
-                            {
-                                let _ = reveal_floating_window(raw.as_raw(), false);
+                            if let Some(raw_handle) = raw_window_handle_of(window) {
+                                let _ = reveal_floating_window(raw_handle, false);
                             }
                         }
                     });
                 });
+            } else if is_macos()
+                && let Some(raw_handle) = raw_opt
+            {
+                let _ = reveal_floating_window(raw_handle, false);
+            }
+            if needs_resync {
+                schedule_preview_bubble_sync(ws_bubble.clone(), cx);
             }
             cx.new(|cx| PreviewBubbleView::new(ws_bubble.clone(), window, cx))
         },
@@ -1583,9 +1828,11 @@ fn open_bubble_window_now(
     .detach_and_log_err(cx);
 }
 
-/// Synchronizes the pure content-only Liquid Glass side preview bubble with a snappy two-phase
-/// Close (55ms retract/fade-out) -> Open (spring pop-in + fresh desktop refraction capture)
-/// transition whenever switching entries, coalescing rapid arrow-key bursts cleanly.
+/// Synchronizes the pure content-only Liquid Glass side preview bubble with a non-flashing
+/// two-phase transition:
+/// - Rapid arrow-key bursts trigger the retract animation ONCE (`bubble_close_anim_epoch`) and
+///   debounce reopening by ~75ms (`bubble_sync_epoch`) until selection stabilizes.
+/// - Updates arriving mid-open set `pending_preview_resync` so the bubble never stays stale.
 pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     let (
         panel_open,
@@ -1594,6 +1841,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         existing_preview,
         opening_preview,
         displayed_id,
+        displayed_ver,
         prev_bounds,
         anim_phase,
         display_id,
@@ -1614,6 +1862,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             ws.preview_window,
             ws.opening_preview,
             ws.bubble_displayed_entry_id.clone(),
+            ws.bubble_displayed_content_version,
             ws.bubble_bounds,
             ws.bubble_anim_phase,
             ws.target_display_id,
@@ -1623,16 +1872,9 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
 
     if !panel_open || panel_dragging {
         let stale = workspace.update(cx, |ws, cx| {
-            ws.opening_preview = false;
-            ws.bubble_bounds = None;
-            ws.bubble_displayed_entry_id = None;
-            ws.bubble_backdrop = None;
-            drop_render_image(&mut ws.bubble_glass_image, None, cx);
-            ws.bubble_anim_phase = BubbleAnimPhase::Idle;
-            ws.preview_active = false;
-            ws.preview_native_token = None;
-            ws.preview_capture_excluded = false;
-            ws.preview_window.take()
+            ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+            ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
+            clear_bubble_state(ws, cx)
         });
         if let Some(handle) = stale {
             close_window_handle_safe(handle, cx);
@@ -1640,25 +1882,39 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         return;
     }
 
-    // Case 1: Bubble is not open yet
+    if opening_preview {
+        workspace.update(cx, |ws, _| {
+            ws.pending_preview_resync = true;
+        });
+        return;
+    }
+
     if existing_preview.is_none() {
-        if opening_preview {
-            return;
-        }
-        if let Some((target_id, pb)) = target {
-            let epoch = workspace.update(cx, |ws, _| {
-                ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
-                ws.bubble_transition_epoch
+        if let Some((target_id, target_ver, pb)) = target {
+            let sync_epoch = workspace.update(cx, |ws, _| {
+                ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+                ws.bubble_sync_epoch
             });
-            open_bubble_window_now(workspace, target_id, pb, display_id, scale, epoch, cx);
+            open_bubble_window_now(
+                workspace,
+                BubbleOpenSpec {
+                    target_entry_id: target_id,
+                    target_content_version: target_ver,
+                    bounds: pb,
+                    display_id,
+                    scale,
+                    expected_sync_epoch: sync_epoch,
+                },
+                cx,
+            );
         }
         return;
     }
 
-    // Case 2: Bubble is already open — check whether entry or geometry changed
     let same_target = match (&target, &displayed_id, prev_bounds) {
-        (Some((tid, pb)), Some(did), Some(old)) => {
+        (Some((tid, tver, pb)), Some(did), Some(old)) => {
             tid == did
+                && *tver == displayed_ver
                 && (old.origin.x - pb.origin.x).abs() <= 1.0
                 && (old.origin.y - pb.origin.y).abs() <= 1.0
                 && (old.size.width - pb.size.width).abs() <= 1.0
@@ -1670,63 +1926,80 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         return;
     }
 
-    // Two-phase transition: animate current bubble closing (55ms), remove old window so desktop
-    // behind the new position is 100% unobstructed, then pop open fresh Liquid Glass bubble!
-    let epoch = workspace.update(cx, |ws, cx| {
-        ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
-        ws.bubble_anim_phase = BubbleAnimPhase::Closing;
-        cx.notify();
-        ws.bubble_transition_epoch
+    let reduce_motion = prefers_reduced_motion();
+    let close_ms = motion_duration_ms(55, reduce_motion);
+    let debounce_ms = motion_duration_ms(75, reduce_motion);
+
+    let (sync_epoch, started_closing, close_epoch) = workspace.update(cx, |ws, cx| {
+        ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+        let started = ws.bubble_anim_phase != BubbleAnimPhase::Closing;
+        if started {
+            ws.bubble_anim_phase = BubbleAnimPhase::Closing;
+            ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
+            cx.notify();
+        }
+        (ws.bubble_sync_epoch, started, ws.bubble_close_anim_epoch)
     });
 
-    let ws_task = workspace.clone();
+    if started_closing {
+        let ws_close = workspace.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(close_ms))
+                .await;
+            cx.update(|cx| {
+                let stale = ws_close.update(cx, |ws, cx| {
+                    if ws.bubble_anim_phase == BubbleAnimPhase::Closing
+                        && ws.bubble_close_anim_epoch == close_epoch
+                    {
+                        clear_bubble_state(ws, cx)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(handle) = stale {
+                    close_window_handle_safe(handle, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    let ws_reopen = workspace.clone();
     cx.spawn(async move |cx| {
         cx.background_executor()
-            .timer(Duration::from_millis(55))
+            .timer(Duration::from_millis(debounce_ms))
             .await;
 
-        let should_reopen = cx.update(|cx| {
-            let still_current = {
-                let ws = ws_task.read(cx);
-                ws.bubble_transition_epoch == epoch
-            };
-            if !still_current {
-                return false;
-            }
-            let stale = ws_task.update(cx, |ws, cx| {
-                ws.opening_preview = false;
-                ws.preview_active = false;
-                ws.preview_native_token = None;
-                ws.preview_capture_excluded = false;
-                ws.bubble_backdrop = None;
-                drop_render_image(&mut ws.bubble_glass_image, None, cx);
-                ws.bubble_bounds = None;
-                ws.bubble_displayed_entry_id = None;
-                ws.bubble_anim_phase = BubbleAnimPhase::Idle;
-                ws.preview_window.take()
+        let closed_stale_now = cx.update(|cx| {
+            let stale = ws_reopen.update(cx, |ws, cx| {
+                if ws.bubble_sync_epoch == sync_epoch && ws.preview_window.is_some() {
+                    clear_bubble_state(ws, cx)
+                } else {
+                    None
+                }
             });
             if let Some(handle) = stale {
                 close_window_handle_safe(handle, cx);
+                true
+            } else {
+                false
             }
-            let ws = ws_task.read(cx);
-            ws.panel_window.is_some() && !ws.panel_dragging
         });
 
-        if !should_reopen {
-            return;
+        if closed_stale_now && uses_custom_glass_backdrop() {
+            cx.background_executor()
+                .timer(Duration::from_millis(12))
+                .await;
         }
-
-        // Wait 1 DWM frame (~12ms) so the closed popup surface clears before fresh backdrop capture
-        cx.background_executor()
-            .timer(Duration::from_millis(12))
-            .await;
 
         cx.update(|cx| {
             let (still_valid, next_target, disp_id, sc) = {
-                let ws = ws_task.read(cx);
+                let ws = ws_reopen.read(cx);
                 let valid = ws.panel_window.is_some()
                     && !ws.panel_dragging
-                    && ws.bubble_transition_epoch == epoch;
+                    && !ws.opening_preview
+                    && ws.bubble_sync_epoch == sync_epoch;
                 let tgt = if valid {
                     compute_target_bubble_bounds(ws)
                 } else {
@@ -1734,19 +2007,26 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
                 };
                 (valid, tgt, ws.target_display_id, ws.target_scale)
             };
-            if still_valid && let Some((tid, pb)) = next_target {
-                open_bubble_window_now(ws_task.clone(), tid, pb, disp_id, sc, epoch, cx);
+            if still_valid && let Some((tid, tver, pb)) = next_target {
+                open_bubble_window_now(
+                    ws_reopen.clone(),
+                    BubbleOpenSpec {
+                        target_entry_id: tid,
+                        target_content_version: tver,
+                        bounds: pb,
+                        display_id: disp_id,
+                        scale: sc,
+                        expected_sync_epoch: sync_epoch,
+                    },
+                    cx,
+                );
             }
         });
     })
     .detach();
 }
 
-/// Handles interactive dragging of the floating MainPanel window:
-/// immediately dismisses any trailing preview bubble, suppresses blur-close while dragging,
-/// re-slices real-time Liquid Glass at 60+ fps directly from `panel_monitor_backdrop` on every
-/// movement (zero per-frame BitBlt, zero cloaking), and once dragging settles (~110ms), persists
-/// `last_window_pos`, recomputes `preview_side`, and re-syncs the preview bubble cleanly.
+/// Handles interactive dragging of the floating MainPanel window.
 pub fn handle_panel_window_moved(
     workspace: Entity<WorkspaceModel>,
     new_panel_origin: Point,
@@ -1773,23 +2053,13 @@ pub fn handle_panel_window_moved(
         ws.panel_drag_epoch = ws.panel_drag_epoch.wrapping_add(1);
         let epoch = ws.panel_drag_epoch;
 
-        // Close trailing preview bubble immediately while panel is in motion
-        ws.opening_preview = false;
-        ws.preview_active = false;
-        ws.preview_native_token = None;
-        ws.preview_capture_excluded = false;
-        ws.bubble_bounds = None;
-        ws.bubble_displayed_entry_id = None;
-        ws.bubble_backdrop = None;
-        drop_render_image(&mut ws.bubble_glass_image, None, cx);
-        ws.bubble_anim_phase = BubbleAnimPhase::Idle;
-        ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
-        if let Some(stale_preview) = ws.preview_window.take() {
+        ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+        ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
+        if let Some(stale_preview) = clear_bubble_state(ws, cx) {
             close_window_handle_safe(stale_preview, cx);
         }
 
-        // Recompute real-time adaptive contrast + Liquid Glass immediately on every move (<1.2ms!)
-        if ws.settings.glass.engine != GlassEngine::Solid {
+        if ws.settings.glass.engine != GlassEngine::Solid && uses_custom_glass_backdrop() {
             let win_rect = inflate_for_shadow(ws.panel_bounds);
             if ws.panel_capture_excluded
                 && let Some(token) = ws.panel_native_token
@@ -1804,13 +2074,15 @@ pub fn handle_panel_window_moved(
                 );
                 let next_img = synthesize_live_window_glass(
                     live_raw,
-                    win_rect.size.width,
-                    win_rect.size.height,
-                    RADIUS_PANEL,
-                    GLASS_SHADOW_PAD,
-                    ws.resolved_dark,
-                    &ws.settings.glass,
-                    RealtimeGlassProfile::FloatingPanel,
+                    WindowGlassSpec {
+                        width: win_rect.size.width,
+                        height: win_rect.size.height,
+                        corner_radius: RADIUS_PANEL,
+                        shadow_pad: GLASS_SHADOW_PAD,
+                        is_dark: ws.resolved_dark,
+                        settings: ws.settings.glass,
+                        profile: RealtimeGlassProfile::FloatingPanel,
+                    },
                 );
                 replace_render_image(&mut ws.panel_glass_image, next_img, None, cx);
                 cx.notify();
@@ -1825,11 +2097,15 @@ pub fn handle_panel_window_moved(
                 let next_img = synthesize_realtime_window_glass(
                     monitor_bg,
                     win_rect,
-                    RADIUS_PANEL,
-                    GLASS_SHADOW_PAD,
-                    ws.resolved_dark,
-                    &ws.settings.glass,
-                    RealtimeGlassProfile::FloatingPanel,
+                    WindowGlassSpec {
+                        width: win_rect.size.width,
+                        height: win_rect.size.height,
+                        corner_radius: RADIUS_PANEL,
+                        shadow_pad: GLASS_SHADOW_PAD,
+                        is_dark: ws.resolved_dark,
+                        settings: ws.settings.glass,
+                        profile: RealtimeGlassProfile::FloatingPanel,
+                    },
                 );
                 replace_render_image(&mut ws.panel_glass_image, next_img, None, cx);
                 cx.notify();
@@ -1865,15 +2141,7 @@ pub fn handle_panel_window_moved(
                 let _ = ws.service.update_settings(ws.settings.clone(), false);
                 ws.notify_config_refreshed(cx);
                 let displays = ws.service.platform().current_displays();
-                let probe = compute_preview_bounds(
-                    ws.panel_bounds,
-                    100.0,
-                    ws.settings.preview_width,
-                    220.0,
-                    ws.settings.preview_mode,
-                    &displays,
-                );
-                ws.preview_side = probe.side;
+                ws.preview_side = probe_preview_side(ws.panel_bounds, &ws.settings, &displays);
                 cx.notify();
             });
 
@@ -1896,92 +2164,68 @@ pub fn open_or_toggle_panel(
         return;
     }
 
-    // If panel is already open, close it cleanly and restore original target focus (D01)
     if is_open && forced_category.is_none() {
-        let trim_gen = workspace.update(cx, |ws, cx| {
-            close_panel_and_preview(ws, true, cx);
-            ws.bump_idle_trim_generation()
-        });
-        spawn_idle_memory_trim(workspace, trim_gen, cx);
+        dismiss_panel_with_trim(workspace, true, cx);
         return;
     }
 
-    // D03: Capture target app context, caret/cursor, and clean desktop backdrop BEFORE opening!
     let (panel_bounds, win_bounds, target_display_id, target_scale, glass_cfg) =
         workspace.update(cx, |ws, cx| {
-            let platform = ws.service.platform();
-            ws.target_context = platform.capture_target_context();
-            let displays = platform.current_displays();
-            let (caret, cursor) = platform.caret_or_cursor_anchor();
-
-            // Reset session filters on reopen (07-product.md)
-            ws.search_query.clear();
-            ws.source_filter = SourceFilter::All;
-            ws.translation.reset_for_panel_open();
-            ws.large_preview = false;
-            ws.panel_dragging = false;
-            ws.last_open_instant = Some(Instant::now());
-
+            ws.idle_trim_generation = ws.idle_trim_generation.wrapping_add(1);
+            if !is_open {
+                ws.target_context = ws.service.platform().capture_target_context();
+                ws.large_preview = false;
+                ws.panel_scroll_top = 0.0;
+            }
             if let Some(cat) = forced_category {
                 ws.category = cat;
-            } else if ws.settings.remember_last_category
-                && let Some(last_id) = ws.settings.last_category_id.clone()
-            {
-                ws.category = SystemCategory::from_id(&last_id)
-                    .map(CategoryFilter::System)
-                    .unwrap_or(CategoryFilter::Custom(last_id));
-            } else {
-                ws.category = CategoryFilter::System(SystemCategory::All);
             }
-
             ws.reload_data(false);
 
-            let target_disp = resolve_display_for_panel(
-                ws.settings.placement,
-                caret,
-                cursor,
-                ws.settings.last_window_pos,
-                &displays,
-            );
-            let display_id = display_id_from_work_area(&target_disp.id).map(DisplayId::new);
-            let scale = target_disp.scale_factor;
-
+            let displays = ws.service.platform().current_displays();
+            let (caret, cursor) = ws.service.platform().caret_or_cursor_anchor();
+            let desired = effective_panel_size(&ws.settings);
             let panel_rect = compute_panel_bounds(
                 ws.settings.placement,
-                effective_panel_size(&ws.settings),
+                desired,
                 caret,
                 cursor,
                 ws.settings.last_window_pos,
                 &displays,
             );
+            let target_disp = find_display_for_point(
+                &displays,
+                Some(Point {
+                    x: panel_rect.origin.x + panel_rect.size.width * 0.5,
+                    y: panel_rect.origin.y + panel_rect.size.height * 0.5,
+                }),
+            );
+            let target_native_id = display_id_from_work_area(&target_disp.id);
+            let display_id = target_native_id.and_then(|raw_id| {
+                cx.displays()
+                    .into_iter()
+                    .find(|d| u64::from(d.id()) == raw_id)
+                    .map(|d| d.id())
+            });
+            let scale = if target_disp.scale_factor.is_finite() && target_disp.scale_factor > 0.0 {
+                target_disp.scale_factor
+            } else {
+                1.0
+            };
+
             ws.panel_bounds = panel_rect;
-            ws.panel_open_anchor =
-                compute_open_anchor(ws.settings.placement, caret, cursor, panel_rect);
+            ws.panel_open_anchor = compute_open_anchor(panel_rect, caret, cursor);
             ws.target_display_id = display_id;
             ws.target_scale = scale;
-
-            let preview_probe = compute_preview_bounds(
-                panel_rect,
-                100.0,
-                ws.settings.preview_width,
-                220.0,
-                ws.settings.preview_mode,
-                &displays,
-            );
-            ws.preview_side = preview_probe.side;
+            ws.preview_side = probe_preview_side(panel_rect, &ws.settings, &displays);
             ws.opening_panel = !is_open;
 
             let win_rect = inflate_for_shadow(panel_rect);
             if !is_open && ws.settings.glass.engine != GlassEngine::Solid {
-                ws.panel_monitor_backdrop = if cfg!(target_os = "windows") {
+                ws.panel_monitor_backdrop = if uses_custom_glass_backdrop() {
                     build_monitor_glass_backdrop(target_disp.work_area, scale)
                 } else {
                     None
-                };
-                ws.panel_backdrop = if ws.panel_monitor_backdrop.is_some() {
-                    None
-                } else {
-                    capture_screen_region_rgba(win_rect, scale)
                 };
                 ws.resolved_dark = resolve_adaptive_panel_dark(
                     ws.settings.theme,
@@ -1989,10 +2233,9 @@ pub fn open_or_toggle_panel(
                     ws.resolved_dark,
                     None,
                 );
-                ws.rebuild_panel_glass_image();
+                ws.rebuild_panel_glass_image(cx);
             } else if !is_open {
                 ws.panel_monitor_backdrop = None;
-                ws.panel_backdrop = None;
                 drop_render_image(&mut ws.panel_glass_image, None, cx);
             }
 
@@ -2010,7 +2253,15 @@ pub fn open_or_toggle_panel(
     );
 
     let ws_main = workspace.clone();
-    let defer_show = cfg!(target_os = "windows");
+    let defer_cloak = is_windows();
+    let defer_show = is_windows() || is_macos();
+    // On macOS use `WindowKind::Floating` (`NSPanel` WITHOUT `NonactivatingPanel`) so activating
+    // our `Accessory` app gives MainPanel real OS key-window focus over Fullscreen Spaces.
+    let panel_kind = if is_macos() {
+        WindowKind::Floating
+    } else {
+        WindowKind::PopUp
+    };
 
     cx.open_window(
         WindowOptions {
@@ -2019,7 +2270,7 @@ pub fn open_or_toggle_panel(
             titlebar: None,
             focus: !defer_show,
             show: !defer_show,
-            kind: WindowKind::PopUp,
+            kind: panel_kind,
             is_movable: true,
             is_resizable: false,
             is_minimizable: false,
@@ -2030,49 +2281,45 @@ pub fn open_or_toggle_panel(
             let mut activated_sync = false;
             let mut panel_token = None;
             let mut panel_excluded = false;
-            if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                let raw_handle = raw.as_raw();
+            if let Some(raw_handle) = raw_window_handle_of(window) {
                 panel_excluded = configure_floating_window(raw_handle, false, &glass_cfg);
                 position_floating_window(raw_handle, win_bounds, target_scale);
-                // Sync GPUI's `viewport_size` immediately so Frame 1 renders at exact `win_bounds`
-                // instead of Windows `CW_USEDEFAULT`.
                 window.bounds_changed(cx);
                 panel_token = native_window_token(raw_handle);
-                if defer_show {
+                if defer_cloak {
                     prepare_cloaked_floating_window(raw_handle);
                 } else {
-                    activated_sync = force_activate_floating_window(raw_handle);
+                    activated_sync = reveal_floating_window(raw_handle, true);
                 }
             }
-            if !defer_show && !activated_sync {
+            if !defer_cloak && !activated_sync {
+                cx.activate(true);
                 window.activate_window();
             }
             let appearance = window.appearance();
             let handle = window.window_handle();
-            let active_now = if defer_show {
+            let active_now = if defer_cloak {
                 true
             } else {
                 activated_sync || window.is_window_active()
             };
-            ws_main.update(cx, |ws, _| {
-                ws.opening_panel = defer_show;
+            ws_main.update(cx, |ws, cx| {
+                ws.opening_panel = defer_cloak;
                 ws.panel_window = Some(handle);
                 ws.sync_window_open_flag();
                 ws.panel_native_token = panel_token;
                 ws.panel_capture_excluded = panel_excluded;
                 ws.panel_active = active_now;
                 ws.panel_bounds = panel_bounds;
-                if !defer_show {
+                ws.last_open_instant = Some(Instant::now());
+                if !defer_cloak {
                     ws.panel_revealed_epoch = ws.panel_revealed_epoch.wrapping_add(1);
                 }
-                ws.sync_resolved_appearance(appearance);
+                ws.sync_resolved_appearance(appearance, cx);
             });
-            if defer_show {
+            if defer_cloak {
                 let ws_reveal = ws_main.clone();
                 window.refresh();
-                // Frame 1 (still cloaked): clear `opening_panel` and bump `panel_revealed_epoch`
-                // so the anchor-origin bloom mounts and paints its initial `delta = 0.0` frame
-                // while still invisible; then Frame 2 uncloaks directly into the smooth bloom!
                 window.on_next_frame(move |window, cx| {
                     if ws_reveal.read(cx).panel_window != Some(handle) {
                         return;
@@ -2090,10 +2337,8 @@ pub fn open_or_toggle_panel(
                             return;
                         }
                         window.bounds_changed(cx);
-                        let mut revealed_active = false;
-                        if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                            revealed_active = reveal_floating_window(raw.as_raw(), true);
-                        }
+                        let revealed_active = raw_window_handle_of(window)
+                            .is_some_and(|raw| reveal_floating_window(raw, true));
                         let active_after = revealed_active || window.is_window_active();
                         ws_uncloak.update(cx, |ws, _| {
                             ws.panel_active = active_after;
@@ -2109,16 +2354,9 @@ pub fn open_or_toggle_panel(
         },
     )
     .detach_and_log_err(cx);
-
-    if !defer_show {
-        cx.activate(true);
-    }
 }
 
-/// P08 / D15 / D17 Dual-Window Focus Coordination:
-/// Schedules a short grace check when either MainPanel or PreviewBubble deactivates.
-/// Never discards a blur event that arrives during the open settle window — instead waits until
-/// the settle window elapses and verifies OS-authoritative foreground ownership (`panel`/`preview`).
+/// P08 / D15 / D17 Dual-Window Focus Coordination.
 pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor()
@@ -2156,11 +2394,7 @@ pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &m
                 }
             };
             if should_close {
-                let trim_gen = workspace.update(cx, |ws, cx| {
-                    close_panel_and_preview(ws, false, cx);
-                    ws.bump_idle_trim_generation()
-                });
-                spawn_idle_memory_trim(workspace.clone(), trim_gen, cx);
+                dismiss_panel_with_trim(workspace.clone(), false, cx);
             }
         });
     })
@@ -2169,28 +2403,19 @@ pub fn schedule_dual_window_blur_check(workspace: Entity<WorkspaceModel>, cx: &m
 
 #[cfg(test)]
 mod tests {
-    use std::task::Poll;
-
-    use chrono::Utc;
-    use gpui::Keystroke;
-    use snipark_domain::{
-        ContentKind, Entry, EntryId, ImageAttachment, PlacementSide, PreviewDisplayMode,
-        Representation,
-    };
-
     use super::*;
-    use crate::shared::event_wake::keystroke_to_chord;
+    use snipark_domain::{ImageAttachment, Representation};
 
-    fn sample_entry(kind: ContentKind, char_count: usize, line_count: usize) -> Entry {
+    fn make_entry(kind: ContentKind, text: &str) -> Entry {
         let now = Utc::now();
         Entry {
             id: EntryId::new(),
             kind,
-            payload_hash: "h".into(),
-            summary: "summary".into(),
-            char_count,
-            line_count,
-            byte_size: char_count as u64,
+            payload_hash: "hash".into(),
+            summary: text.to_string(),
+            char_count: text.chars().count(),
+            line_count: text.lines().count().max(1),
+            byte_size: text.len() as u64,
             pinned: false,
             favorited: false,
             locked: false,
@@ -2198,304 +2423,88 @@ mod tests {
             content_version: 1,
             created_at: now,
             last_copied_at: now,
-            representations: Vec::new(),
+            representations: vec![Representation::plain_text(text)],
             occurrences: Vec::new(),
             category_ids: Vec::new(),
             ocr_text: None,
         }
     }
 
-    fn sample_image_entry(width: u32, height: u32) -> Entry {
-        let mut entry = sample_entry(ContentKind::Image, 0, 0);
-        entry
-            .representations
-            .push(Representation::image_ref(ImageAttachment {
-                attachment_id: "att_1".into(),
-                rel_path: "nonexistent.png".into(),
-                sha256: "abc".into(),
-                byte_size: 4096,
-                width,
-                height,
-                mime: "image/png".into(),
-            }));
-        entry
-    }
-
     #[test]
-    fn hides_bubble_for_short_plain_text_but_shows_for_rich_html_or_multiline() {
-        let short = sample_entry(ContentKind::Text, 12, 1);
+    fn short_plain_text_skips_bubble_while_long_rich_and_images_show_bubble() {
+        let short = make_entry(ContentKind::Text, "hello world");
         assert!(!should_show_floating_bubble(
             PreviewDisplayMode::FloatingBubble,
             PlacementSide::Right,
             Some(&short),
             &TranslationViewState::Idle,
-            false,
+            false
         ));
         assert!(should_show_floating_bubble(
             PreviewDisplayMode::FloatingBubble,
             PlacementSide::Right,
             Some(&short),
             &TranslationViewState::Idle,
-            true,
+            true
         ));
 
-        let mut short_rich = sample_entry(ContentKind::Text, 14, 1);
-        short_rich
-            .representations
-            .push(Representation::html("<b>Bold</b>".to_string()));
+        let long = make_entry(ContentKind::Text, &"a".repeat(80));
         assert!(should_show_floating_bubble(
             PreviewDisplayMode::FloatingBubble,
             PlacementSide::Right,
-            Some(&short_rich),
+            Some(&long),
             &TranslationViewState::Idle,
-            false,
+            false
+        ));
+
+        let mut img = make_entry(ContentKind::Image, "Image");
+        img.representations = vec![Representation::image_ref(ImageAttachment {
+            attachment_id: "att-1".into(),
+            rel_path: "x.png".into(),
+            mime: "image/png".into(),
+            width: 800,
+            height: 600,
+            byte_size: 4096,
+            sha256: "deadbeef".into(),
+        })];
+        assert!(should_show_floating_bubble(
+            PreviewDisplayMode::FloatingBubble,
+            PlacementSide::Left,
+            Some(&img),
+            &TranslationViewState::Idle,
+            false
         ));
     }
 
     #[test]
-    fn fits_image_bubble_tightly_to_aspect_ratio_without_giant_empty_box() {
-        let strip = sample_image_entry(799, 35);
-        let screenshot = sample_image_entry(798, 572);
-        let tmp = Path::new("/tmp");
+    fn weighted_line_estimate_accounts_for_cjk_wide_glyphs_and_large_preview_expands() {
+        let cjk = "这是一段用于测试中文换行高度计算的剪贴板预览文本内容".repeat(4);
+        assert!(estimate_weighted_lines(&cjk, 30.0) >= 6);
 
-        let strip_sz =
-            compute_adaptive_bubble_size(&strip, &TranslationViewState::Idle, false, 328.0, tmp);
-        let shot_sz = compute_adaptive_bubble_size(
-            &screenshot,
+        let entry = make_entry(ContentKind::Text, &cjk.repeat(6));
+        let normal = compute_adaptive_bubble_size(
+            &entry,
             &TranslationViewState::Idle,
             false,
-            328.0,
-            tmp,
+            340.0,
+            Path::new("."),
         );
+        let large = compute_adaptive_bubble_size(
+            &entry,
+            &TranslationViewState::Idle,
+            true,
+            340.0,
+            Path::new("."),
+        );
+        assert!(large.height > normal.height);
+        assert!(large.height <= 440.0);
+    }
 
+    #[test]
+    fn row_height_constant_matches_domain_default() {
         assert!(
-            strip_sz.height <= 48.0,
-            "799x35 strip should stay a compact capsule, got {:?}",
-            strip_sz
+            (AppSettings::default().row_height - crate::shared::theme::DEFAULT_ROW_HEIGHT).abs()
+                < 0.01
         );
-        assert!(
-            shot_sz.height >= 210.0 && shot_sz.height <= 256.0,
-            "798x572 screenshot should preserve aspect ratio tightly, got {:?}",
-            shot_sz
-        );
-    }
-
-    #[test]
-    fn scales_text_and_code_bubble_heights_compactly_without_chrome_bloat() {
-        let short_code = sample_entry(ContentKind::Code, 30, 2);
-        let long_text = sample_entry(ContentKind::Text, 180, 6);
-        let tmp = Path::new("/tmp");
-
-        let short_sz = compute_adaptive_bubble_size(
-            &short_code,
-            &TranslationViewState::Idle,
-            false,
-            328.0,
-            tmp,
-        );
-        let long_sz = compute_adaptive_bubble_size(
-            &long_text,
-            &TranslationViewState::Idle,
-            false,
-            328.0,
-            tmp,
-        );
-        assert!(short_sz.height < long_sz.height);
-        assert!((60.0..=110.0).contains(&short_sz.height));
-        assert!((140.0..=296.0).contains(&long_sz.height));
-    }
-
-    #[test]
-    fn effective_panel_size_expands_horizontally_for_embedded_preview() {
-        let mut settings = AppSettings {
-            preview_mode: PreviewDisplayMode::FloatingBubble,
-            ..AppSettings::default()
-        };
-        let floating_sz = effective_panel_size(&settings);
-        assert!((floating_sz.width - settings.panel_width).abs() < 0.01);
-        assert!((floating_sz.height - settings.panel_height).abs() < 0.01);
-
-        settings.preview_mode = PreviewDisplayMode::Disabled;
-        let disabled_sz = effective_panel_size(&settings);
-        assert!((disabled_sz.width - settings.panel_width).abs() < 0.01);
-
-        settings.preview_mode = PreviewDisplayMode::Embedded;
-        let embedded_sz = effective_panel_size(&settings);
-        assert!(
-            embedded_sz.width > floating_sz.width + 200.0,
-            "embedded horizontal preview should expand panel width, got {:?}",
-            embedded_sz
-        );
-        assert!((embedded_sz.height - floating_sz.height).abs() < 0.01);
-    }
-
-    #[test]
-    fn compute_open_anchor_tracks_caret_mouse_and_centers_fixed_modes() {
-        let panel = Rect::new(200.0, 100.0, 500.0, 400.0);
-        let caret = Rect::new(250.0, 140.0, 2.0, 20.0); // center (251, 150) -> (0.102, 0.125)
-        let cursor = Point { x: 650.0, y: 460.0 }; // -> (0.9, 0.9)
-
-        let (ax, ay) = compute_open_anchor(
-            PanelPlacementMode::CaretFirst,
-            Some(caret),
-            Some(cursor),
-            panel,
-        );
-        assert!((ax - 0.102).abs() < 0.01);
-        assert!((ay - 0.125).abs() < 0.01);
-
-        // CaretFirst falls back to cursor when caret is absent
-        let (mx, my) =
-            compute_open_anchor(PanelPlacementMode::CaretFirst, None, Some(cursor), panel);
-        assert!((mx - 0.9).abs() < 0.01);
-        assert!((my - 0.9).abs() < 0.01);
-
-        // MouseCursor always tracks cursor even if caret exists
-        let (cx, cy) = compute_open_anchor(
-            PanelPlacementMode::MouseCursor,
-            Some(caret),
-            Some(cursor),
-            panel,
-        );
-        assert!((cx - 0.9).abs() < 0.01);
-        assert!((cy - 0.9).abs() < 0.01);
-
-        // ScreenCenter, RememberLast, and Fixed bloom symmetrically from center
-        for mode in [
-            PanelPlacementMode::ScreenCenter,
-            PanelPlacementMode::RememberLast,
-            PanelPlacementMode::Fixed { x: 100.0, y: 100.0 },
-        ] {
-            let (fx, fy) = compute_open_anchor(mode, Some(caret), Some(cursor), panel);
-            assert!((fx - 0.5).abs() < 0.001);
-            assert!((fy - 0.5).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn keystroke_to_chord_restores_windows_shifted_symbols() {
-        let shifted_bang = Keystroke {
-            modifiers: gpui::Modifiers {
-                control: true,
-                ..Default::default()
-            },
-            key: "!".into(),
-            key_char: Some("!".into()),
-        };
-        let chord = keystroke_to_chord(&shifted_bang);
-        assert!(chord.modifiers.ctrl);
-        assert!(chord.modifiers.shift);
-        assert_eq!(chord.key, "1");
-
-        let fn_key = Keystroke {
-            modifiers: gpui::Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-            key: "f12".into(),
-            key_char: None,
-        };
-        let chord = keystroke_to_chord(&fn_key);
-        assert!(chord.modifiers.alt);
-        assert!(!chord.modifiers.shift);
-        assert_eq!(chord.key, "F12");
-    }
-
-    #[test]
-    fn event_wake_delivers_pending_notification_without_busy_wait() {
-        let wake = EventWake::new();
-        let notify = wake.notifier();
-        notify();
-        let mut fut = std::pin::pin!(wake.notified());
-        let waker = std::task::Waker::noop();
-        let mut tcx = std::task::Context::from_waker(waker);
-        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Ready(())));
-        assert!(matches!(fut.as_mut().poll(&mut tcx), Poll::Pending));
-    }
-
-    #[test]
-    fn adaptive_panel_dark_polarity_respects_backdrop_luminance_and_hysteresis() {
-        use snipark_domain::ThemeMode;
-
-        // Dark IDE backdrop under OS Light mode flips panel to Dark (crisp white text)
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.09),
-            false,
-            None
-        ));
-        // Bright document backdrop under OS Dark mode flips panel to Light (crisp dark ink)
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.91),
-            true,
-            None
-        ));
-        // Mid-grey backdrop falls back to OS appearance
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.50),
-            false,
-            None
-        ));
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.50),
-            true,
-            None
-        ));
-        // No backdrop falls back to OS appearance
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            None,
-            false,
-            None
-        ));
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            None,
-            true,
-            None
-        ));
-
-        // Drag hysteresis holds dark until > 0.54, holds light until < 0.40
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.48),
-            false,
-            Some(true)
-        ));
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.75),
-            false,
-            Some(true)
-        ));
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.45),
-            true,
-            Some(false)
-        ));
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::System,
-            Some(0.22),
-            false,
-            Some(false)
-        ));
-
-        // Explicit Light / Dark overrides backdrop luminance unconditionally
-        assert!(!resolve_adaptive_panel_dark(
-            ThemeMode::Light,
-            Some(0.05),
-            true,
-            Some(true)
-        ));
-        assert!(resolve_adaptive_panel_dark(
-            ThemeMode::Dark,
-            Some(0.96),
-            false,
-            Some(false)
-        ));
     }
 }

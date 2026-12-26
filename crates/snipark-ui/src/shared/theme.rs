@@ -1,56 +1,50 @@
 use gpui::{BoxShadow, Hsla, WindowAppearance, px, rgb, rgba};
-
 use snipark_domain::{ContentKind, GlassEngine, ThemeMode};
 
-/// Single source of truth for all Snipark colors, spacing, radii, shadows, and dimensions.
-/// Calibrated for borderless Liquid Glass optics (zero chalky white outlines) plus crisp
-/// high-contrast typography and solid anti-swallow icon badges over vivid wallpapers.
+/// Semantic visual tokens for Snipark (macOS 26 Tahoe Liquid Glass & Solid modes).
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
     pub is_dark: bool,
-
-    // Surfaces
-    pub panel_bg: Hsla,
+    // Opaque fallback & solid-mode surfaces
     pub solid_panel_bg: Hsla,
     pub solid_sidebar_bg: Hsla,
     pub solid_card_bg: Hsla,
     pub glass_veil_bg: Hsla,
+    // Crisp native glass button surfaces & hairlines
     pub glass_btn_bg: Hsla,
     pub glass_btn_rim: Hsla,
     pub glass_btn_hover_bg: Hsla,
+    // Smoked translucent surfaces for the Settings window over Liquid Glass
     pub settings_glass_bg: Hsla,
     pub settings_glass_sidebar_bg: Hsla,
     pub settings_glass_card_bg: Hsla,
     pub settings_glass_rim: Hsla,
-    pub elevated_bg: Hsla,
-    pub sidebar_bg: Hsla,
-    pub card_bg: Hsla,
+    // Borderless tonal wells & controls
     pub input_bg: Hsla,
-    pub code_bg: Hsla,
     pub row_hover_bg: Hsla,
     pub row_selected_bg: Hsla,
+    pub selection_bg: Hsla,
     pub chip_bg: Hsla,
     pub keycap_bg: Hsla,
     pub keycap_border: Hsla,
     pub toggle_track_off: Hsla,
     pub overlay_scrim: Hsla,
-
-    // Typography (4-level high-contrast ink hierarchy)
+    // Typography
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_tertiary: Hsla,
+    pub text_placeholder: Hsla,
     pub text_muted: Hsla,
     pub text_on_accent: Hsla,
-
-    // Accent & Dividers (used in Settings/popovers; floating Liquid Glass remains borderless)
+    // Semantic accents (WCAG AA >= 4.5:1 on solid fills & text)
     pub accent: Hsla,
+    pub accent_solid: Hsla,
     pub accent_soft: Hsla,
     pub focus_ring: Hsla,
     pub border: Hsla,
     pub divider: Hsla,
-
-    // Semantic States
     pub danger: Hsla,
+    pub danger_solid: Hsla,
     pub danger_soft: Hsla,
     pub warning: Hsla,
     pub warning_soft: Hsla,
@@ -59,18 +53,6 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    pub fn resolve(mode: ThemeMode, appearance: WindowAppearance) -> Self {
-        let dark = match mode {
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-            ThemeMode::System => matches!(
-                appearance,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
-        };
-        if dark { Self::dark() } else { Self::light() }
-    }
-
     pub fn is_dark_mode(mode: ThemeMode, appearance: WindowAppearance) -> bool {
         match mode {
             ThemeMode::Light => false,
@@ -82,8 +64,19 @@ impl ThemeTokens {
         }
     }
 
-    /// Returns the surface fill for a floating Liquid Glass window depending on whether an optical
-    /// `RenderImage` or native `NSGlassEffectView` is backing it vs `Solid` / fallback vibrancy.
+    pub fn resolve(mode: ThemeMode, appearance: WindowAppearance) -> Self {
+        if Self::is_dark_mode(mode, appearance) {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    /// Background fill for the floating MainPanel / PreviewBubble card:
+    /// - `Solid` mode: crisp opaque card (`solid_panel_bg`).
+    /// - Optical glass backing (`RenderImage` or macOS 26 native `NSGlassEffectView`): completely
+    ///   transparent so the refracted glass backdrop shines through cleanly with zero veil fog.
+    /// - Legacy OS blur fallback (macOS <26 / Linux): calibrated translucent veil (`glass_veil_bg`).
     pub fn floating_surface_bg(&self, engine: GlassEngine, has_optical_backing: bool) -> Hsla {
         if engine == GlassEngine::Solid {
             self.solid_panel_bg
@@ -97,44 +90,43 @@ impl ThemeTokens {
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            panel_bg: rgba(0xF6F8FCFA).into(),
-            solid_panel_bg: rgb(0xF3F4F6).into(),
-            solid_sidebar_bg: rgb(0xEAEDF2).into(),
+            solid_panel_bg: rgb(0xFFFFFF).into(),
+            solid_sidebar_bg: rgb(0xF5F7FA).into(),
             solid_card_bg: rgb(0xFFFFFF).into(),
-            glass_veil_bg: rgba(0xF8FAFCC8).into(),
+            glass_veil_bg: rgba(0xFFFFFFC8).into(),
             // Crisp native vector glass pill & circular icon button tokens over Light Liquid Glass
-            glass_btn_bg: rgba(0xFFFFFF8C).into(),
-            glass_btn_rim: rgba(0x0F172A17).into(),
-            glass_btn_hover_bg: rgba(0xFFFFFFBA).into(),
-            // Luminous macOS 26 Tahoe translucent frosted glass layers over real-time Liquid Glass
-            settings_glass_bg: rgba(0xF4F8FDBC).into(),
-            settings_glass_sidebar_bg: rgba(0xFFFFFF5E).into(),
-            settings_glass_card_bg: rgba(0xFFFFFF72).into(),
-            settings_glass_rim: rgba(0xFFFFFFDB).into(),
-            elevated_bg: rgba(0xFFFFFFFA).into(),
-            sidebar_bg: rgba(0xEEF2F7F8).into(),
-            card_bg: rgba(0xFFFFFFFA).into(),
-            // Borderless tonal wells for Liquid Glass (zero chalky white outlines)
-            input_bg: rgba(0x0F172A10).into(),
-            code_bg: rgba(0x0F172A0E).into(),
-            row_hover_bg: rgba(0x0F172A0B).into(),
-            row_selected_bg: rgba(0x0F172A16).into(),
-            chip_bg: rgba(0x0F172A14).into(),
-            keycap_bg: rgba(0x0F172A12).into(),
-            keycap_border: rgba(0x0F172A18).into(),
-            toggle_track_off: rgba(0x94A3B878).into(),
-            overlay_scrim: rgba(0x0F172A40).into(),
-            text_primary: rgb(0x0B101B).into(),
-            text_secondary: rgb(0x334155).into(),
-            text_tertiary: rgba(0x475569D9).into(),
-            text_muted: rgba(0x64748BA6).into(),
+            glass_btn_bg: rgba(0xFFFFFFC2).into(),
+            glass_btn_rim: rgba(0x0F172A14).into(),
+            glass_btn_hover_bg: rgba(0xFFFFFFE6).into(),
+            // Luminous macOS 26 Tahoe translucent surfaces over real-time Liquid Glass
+            settings_glass_bg: rgba(0xF4F7FCCC).into(),
+            settings_glass_sidebar_bg: rgba(0xFFFFFF62).into(),
+            settings_glass_card_bg: rgba(0xFFFFFF9E).into(),
+            settings_glass_rim: rgba(0xFFFFFFCC).into(),
+            // Borderless tonal wells for Light Liquid Glass
+            input_bg: rgba(0x0F172A0B).into(),
+            row_hover_bg: rgba(0x0F172A09).into(),
+            row_selected_bg: rgba(0x0F172A12).into(),
+            selection_bg: rgba(0x2563EB2E).into(),
+            chip_bg: rgba(0x0F172A0E).into(),
+            keycap_bg: rgba(0x0F172A0C).into(),
+            keycap_border: rgba(0x0F172A16).into(),
+            toggle_track_off: rgba(0x0F172A2E).into(),
+            overlay_scrim: rgba(0x0F172A2E).into(),
+            text_primary: rgb(0x0F172A).into(),
+            text_secondary: rgba(0x0F172AE0).into(),
+            text_tertiary: rgba(0x0F172AB8).into(),
+            text_placeholder: rgba(0x334155D9).into(),
+            text_muted: rgba(0x0F172A8F).into(),
             text_on_accent: rgb(0xFFFFFF).into(),
             accent: rgb(0x2563EB).into(),
+            accent_solid: rgb(0x2563EB).into(),
             accent_soft: rgba(0x2563EB1A).into(),
             focus_ring: rgba(0x2563EB44).into(),
             border: rgba(0x0F172A18).into(),
             divider: rgba(0x0F172A0E).into(),
             danger: rgb(0xDC2626).into(),
+            danger_solid: rgb(0xDC2626).into(),
             danger_soft: rgba(0xFEE2E2EA).into(),
             warning: rgb(0xB45309).into(),
             warning_soft: rgba(0xFEF3C7EA).into(),
@@ -146,7 +138,6 @@ impl ThemeTokens {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            panel_bg: rgba(0x141824FA).into(),
             solid_panel_bg: rgb(0x1A1D24).into(),
             solid_sidebar_bg: rgb(0x14171D).into(),
             solid_card_bg: rgb(0x222631).into(),
@@ -160,14 +151,11 @@ impl ThemeTokens {
             settings_glass_sidebar_bg: rgba(0xFFFFFF12).into(),
             settings_glass_card_bg: rgba(0xFFFFFF18).into(),
             settings_glass_rim: rgba(0xFFFFFF26).into(),
-            elevated_bg: rgba(0x1D2230FA).into(),
-            sidebar_bg: rgba(0x10141EF8).into(),
-            card_bg: rgba(0x1E2331FA).into(),
             // Borderless tonal wells for Dark Liquid Glass
             input_bg: rgba(0xFFFFFF16).into(),
-            code_bg: rgba(0x090C1470).into(),
             row_hover_bg: rgba(0xFFFFFF10).into(),
             row_selected_bg: rgba(0xFFFFFF1E).into(),
+            selection_bg: rgba(0x60A5FA3D).into(),
             chip_bg: rgba(0xFFFFFF1C).into(),
             keycap_bg: rgba(0xFFFFFF1A).into(),
             keycap_border: rgba(0xFFFFFF1E).into(),
@@ -175,15 +163,18 @@ impl ThemeTokens {
             overlay_scrim: rgba(0x00000072).into(),
             text_primary: rgb(0xF8FAFC).into(),
             text_secondary: rgba(0xE2E8F0E0).into(),
-            text_tertiary: rgba(0xCBD5E1C0).into(),
+            text_tertiary: rgba(0xCBD5E1CC).into(),
+            text_placeholder: rgba(0xCBD5E1C4).into(),
             text_muted: rgba(0x94A3B896).into(),
             text_on_accent: rgb(0xFFFFFF).into(),
             accent: rgb(0x60A5FA).into(),
+            accent_solid: rgb(0x2563EB).into(),
             accent_soft: rgba(0x60A5FA28).into(),
             focus_ring: rgba(0x60A5FA4C).into(),
             border: rgba(0xFFFFFF1B).into(),
             divider: rgba(0xFFFFFF10).into(),
             danger: rgb(0xFDA4AF).into(),
+            danger_solid: rgb(0xDC2626).into(),
             danger_soft: rgba(0x4C1D24E6).into(),
             warning: rgb(0xFCD34D).into(),
             warning_soft: rgba(0x422B0CE6).into(),
@@ -256,20 +247,76 @@ impl ThemeTokens {
     }
 }
 
-pub const SPACE_XS: f32 = 4.0;
-pub const SPACE_SM: f32 = 8.0;
-pub const SPACE_MD: f32 = 12.0;
-pub const SPACE_LG: f32 = 16.0;
-pub const SPACE_XL: f32 = 24.0;
-
 pub const RADIUS_PANEL: f32 = 22.0;
 pub const RADIUS_BUBBLE: f32 = 18.0;
+pub const RADIUS_POPOVER: f32 = 16.0;
 pub const RADIUS_CARD: f32 = 14.0;
 pub const RADIUS_ROW: f32 = 12.0;
+pub const RADIUS_MENU_ITEM: f32 = 10.0;
+pub const RADIUS_IMAGE_INNER: f32 = 10.0;
 pub const RADIUS_CHIP: f32 = 8.0;
 
 pub const DEFAULT_ROW_HEIGHT: f32 = 48.0;
 
-pub fn sp(v: f32) -> gpui::Pixels {
-    px(v)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composite_over(fg: gpui::Rgba, bg: gpui::Rgba) -> gpui::Rgba {
+        let a = fg.a.clamp(0.0, 1.0);
+        gpui::Rgba {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    fn srgb_to_linear(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn wcag_contrast(fg: gpui::Rgba, bg: gpui::Rgba) -> f32 {
+        let f = composite_over(fg, bg);
+        let l1 = 0.2126 * srgb_to_linear(f.r)
+            + 0.7152 * srgb_to_linear(f.g)
+            + 0.0722 * srgb_to_linear(f.b);
+        let l2 = 0.2126 * srgb_to_linear(bg.r)
+            + 0.7152 * srgb_to_linear(bg.g)
+            + 0.0722 * srgb_to_linear(bg.b);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn solid_buttons_and_placeholders_meet_wcag_aa_contrast() {
+        for theme in [ThemeTokens::light(), ThemeTokens::dark()] {
+            let accent_ratio =
+                wcag_contrast(theme.text_on_accent.to_rgb(), theme.accent_solid.to_rgb());
+            assert!(
+                accent_ratio >= 4.5,
+                "accent_solid button contrast must be >= 4.5 (dark={}), got {accent_ratio:.2}",
+                theme.is_dark
+            );
+            let danger_ratio =
+                wcag_contrast(theme.text_on_accent.to_rgb(), theme.danger_solid.to_rgb());
+            assert!(
+                danger_ratio >= 4.5,
+                "danger_solid button contrast must be >= 4.5 (dark={}), got {danger_ratio:.2}",
+                theme.is_dark
+            );
+            let input_surface =
+                composite_over(theme.input_bg.to_rgb(), theme.solid_panel_bg.to_rgb());
+            let placeholder_ratio = wcag_contrast(theme.text_placeholder.to_rgb(), input_surface);
+            assert!(
+                placeholder_ratio >= 4.5,
+                "text_placeholder contrast over input_bg must be >= 4.5 (dark={}), got {placeholder_ratio:.2}",
+                theme.is_dark
+            );
+        }
+    }
 }

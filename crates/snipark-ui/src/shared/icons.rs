@@ -23,7 +23,6 @@ pub enum Icon {
     Trash,
 
     // Content & category types
-    Layers,
     FileText,
     Code,
     Link,
@@ -45,10 +44,11 @@ pub enum Icon {
     Globe,
     Clipboard,
 
-    // Settings sidebar tabs
+    // Settings sidebar tabs & controls
     Sliders,
     AppWindow,
     Eye,
+    EyeOff,
     Tag,
     Clock,
     Shield,
@@ -103,7 +103,6 @@ impl Icon {
         Self::Check,
         Self::Plus,
         Self::Trash,
-        Self::Layers,
         Self::FileText,
         Self::Code,
         Self::Link,
@@ -125,6 +124,7 @@ impl Icon {
         Self::Sliders,
         Self::AppWindow,
         Self::Eye,
+        Self::EyeOff,
         Self::Tag,
         Self::Clock,
         Self::Shield,
@@ -177,7 +177,6 @@ impl Icon {
             Self::Check => "icons/check.svg",
             Self::Plus => "icons/plus.svg",
             Self::Trash => "icons/trash.svg",
-            Self::Layers => "icons/layers.svg",
             Self::FileText => "icons/file-text.svg",
             Self::Code => "icons/code.svg",
             Self::Link => "icons/link.svg",
@@ -199,6 +198,7 @@ impl Icon {
             Self::Sliders => "icons/sliders.svg",
             Self::AppWindow => "icons/app-window.svg",
             Self::Eye => "icons/eye.svg",
+            Self::EyeOff => "icons/eye-off.svg",
             Self::Tag => "icons/tag.svg",
             Self::Clock => "icons/clock.svg",
             Self::Shield => "icons/shield.svg",
@@ -252,7 +252,6 @@ impl Icon {
             Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4l3.1 3.2 6.5-6.8"/></svg>"##,
             Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>"##,
             Self::Trash => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.4h10.4M6 4.4V3.1c0-.5.4-.9.9-.9h2.2c.5 0 .9.4.9.9v1.3M4.2 4.4l.6 8.3c.1.6.5 1.1 1.2 1.1h4c.7 0 1.1-.5 1.2-1.1l.6-8.3"/><path d="M6.7 7.1v4.2M9.3 7.1v4.2"/></svg>"##,
-            Self::Layers => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2L2.2 5.4 8 8.6l5.8-3.2L8 2.2z"/><path d="M2.2 8.2L8 11.4l5.8-3.2M2.2 10.9L8 14.1l5.8-3.2"/></svg>"##,
             Self::FileText => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 2.2H4.5c-.7 0-1.3.6-1.3 1.3v9c0 .7.6 1.3 1.3 1.3h7c.7 0 1.3-.6 1.3-1.3V5.6L9.4 2.2z"/><path d="M9.4 2.2v3.4h3.4M5.6 8.2h4.8M5.6 10.8h3.2"/></svg>"##,
             Self::Code => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 4.4L2 8l3.4 3.6M10.6 4.4L14 8l-3.4 3.6M9.1 3.2L6.9 12.8"/></svg>"##,
             Self::Link => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.8 9.2a3.1 3.1 0 0 0 4.4 0l1.8-1.8a3.1 3.1 0 0 0-4.4-4.4L7.5 4.1"/><path d="M9.2 6.8a3.1 3.1 0 0 0-4.4 0L3 8.6A3.1 3.1 0 0 0 7.4 13l1.1-1.1"/></svg>"##,
@@ -274,6 +273,7 @@ impl Icon {
             Self::Sliders => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.4h3M8.5 4.4h5M2.5 8h7M12.5 8h1M2.5 11.6h4.2M9.7 11.6h3.8"/><circle cx="7" cy="4.4" r="1.4"/><circle cx="11" cy="8" r="1.4"/><circle cx="8.2" cy="11.6" r="1.4"/></svg>"##,
             Self::AppWindow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.1" y="2.8" width="11.8" height="10.4" rx="1.8"/><path d="M2.1 6.2h11.8M4.6 4.5h.01M6.8 4.5h.01"/></svg>"##,
             Self::Eye => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.8"/></svg>"##,
+            Self::EyeOff => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 2.2l11.6 11.6"/><path d="M6.6 6.7a1.8 1.8 0 0 0 2.7 2.4"/><path d="M4.3 4.5C2.8 5.6 1.8 8 1.8 8s2.3 4.2 6.2 4.2c1.2 0 2.3-.4 3.2-1"/><path d="M6.4 4c.5-.1 1-.2 1.6-.2 3.9 0 6.2 4.2 6.2 4.2s-.6 1.1-1.6 2.1"/></svg>"##,
             Self::Tag => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 2.4H3.6c-.7 0-1.2.5-1.2 1.2v4.2c0 .3.1.6.4.9l5 5c.5.5 1.3.5 1.8 0l3.7-3.7c.5-.5.5-1.3 0-1.8l-5-5a1.2 1.2 0 0 0-.5-.8z"/><circle cx="5.4" cy="5.4" r=".8" fill="#000"/></svg>"##,
             Self::Clock => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.8v3.4l2.4 1.4"/></svg>"##,
             Self::Shield => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2L3 4.1v3.7c0 3.1 2.1 5.3 5 6.2 2.9-.9 5-3.1 5-6.2V4.1L8 2z"/></svg>"##,
