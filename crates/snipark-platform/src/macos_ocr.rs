@@ -1,9 +1,9 @@
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{msg_send, sel};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSRect, NSString};
 
-use snipark_capture::{OcrEnginePort, OcrError, OcrLine, OcrResult, PixelBuffer};
+use snipark_capture::{OcrEnginePort, OcrError, OcrLine, OcrResult, OcrWord, PixelBuffer};
 use snipark_domain::Rect;
 
 // SAFETY: Links Apple's standard Vision framework so runtime ObjC class lookups resolve cleanly.
@@ -24,7 +24,7 @@ impl OcrEnginePort for MacosVisionOcr {
         }
 
         let png = image
-            .encode_png()
+            .to_png()
             .map_err(|e| OcrError::EngineFailed(e.to_string()))?;
 
         // Drain all autoreleased Vision/Foundation objects on this background worker thread.
@@ -35,9 +35,12 @@ impl OcrEnginePort for MacosVisionOcr {
             let Some(text_req_cls) = AnyClass::get(c"VNRecognizeTextRequest") else {
                 return Err(OcrError::Unavailable);
             };
+            let Some(ns_arr_cls) = AnyClass::get(c"NSArray") else {
+                return Err(OcrError::Unavailable);
+            };
 
             let data = NSData::with_bytes(&png);
-            let empty_opts = NSDictionary::<NSString, AnyObject>::new();
+            let empty_opts: Retained<NSDictionary<NSString, NSString>> = NSDictionary::new();
 
             // SAFETY: Allocates, initializes, executes, and explicitly releases Objective-C
             // `VNRecognizeTextRequest` and `VNImageRequestHandler` instances inside an active
@@ -54,6 +57,14 @@ impl OcrEnginePort for MacosVisionOcr {
                 // Request accurate recognition (0 = Accurate) with language correction enabled.
                 let _: () = msg_send![req, setRecognitionLevel: 0isize];
                 let _: () = msg_send![req, setUsesLanguageCorrection: Bool::YES];
+
+                // Configure explicit CJK + English fallback languages and enable automatic
+                // language detection on macOS 13+ when supported.
+                let l_zh_hans = NSString::from_str("zh-Hans");
+                let l_zh_hant = NSString::from_str("zh-Hant");
+                let l_en = NSString::from_str("en-US");
+                let langs = NSArray::from_slice(&[&*l_zh_hans, &*l_zh_hant, &*l_en]);
+                let _: () = msg_send![req, setRecognitionLanguages: &*langs];
 
                 let responds_auto: Bool = msg_send![
                     req,
@@ -76,56 +87,58 @@ impl OcrEnginePort for MacosVisionOcr {
                     ));
                 }
 
-                let ns_arr_cls = AnyClass::get(c"NSArray");
-                let Some(ns_arr_cls) = ns_arr_cls else {
-                    let _: () = msg_send![handler, release];
-                    let _: () = msg_send![req, release];
-                    return Err(OcrError::Unavailable);
-                };
                 let requests: *mut AnyObject = msg_send![ns_arr_cls, arrayWithObject: req];
                 let mut err_ptr: *mut AnyObject = std::ptr::null_mut();
                 let ok: Bool = msg_send![
                     handler,
                     performRequests: requests,
-                    error: &mut err_ptr
+                    error: &mut err_ptr as *mut *mut AnyObject
                 ];
 
                 let mut lines = Vec::new();
                 if ok == Bool::YES {
                     let results: *mut AnyObject = msg_send![req, results];
                     if !results.is_null() {
-                        let arr = &*(results.cast::<NSArray<AnyObject>>());
+                        let count: usize = msg_send![results, count];
                         let w = image.width as f32;
                         let h = image.height as f32;
-                        for obs in arr.iter() {
-                            let candidates: *mut AnyObject =
-                                msg_send![&*obs, topCandidates: 1usize];
+                        for i in 0..count {
+                            let obs: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                            if obs.is_null() {
+                                continue;
+                            }
+                            let candidates: *mut AnyObject = msg_send![obs, topCandidates: 1usize];
                             if candidates.is_null() {
                                 continue;
                             }
-                            let c_arr = &*(candidates.cast::<NSArray<AnyObject>>());
-                            let Some(top) = c_arr.firstObject() else {
+                            let cand_count: usize = msg_send![candidates, count];
+                            if cand_count == 0 {
                                 continue;
-                            };
-                            let text_ptr: *mut AnyObject = msg_send![&*top, string];
+                            }
+                            let top: *mut AnyObject = msg_send![candidates, objectAtIndex: 0usize];
+                            if top.is_null() {
+                                continue;
+                            }
+                            let text_ptr: *mut NSString = msg_send![top, string];
                             if text_ptr.is_null() {
                                 continue;
                             }
-                            let text = (&*(text_ptr.cast::<NSString>())).to_string();
+                            let text = (*text_ptr).to_string();
                             if text.trim().is_empty() {
                                 continue;
                             }
-                            let bbox: NSRect = msg_send![&*obs, boundingBox];
+                            let bbox: NSRect = msg_send![obs, boundingBox];
                             // Vision normalized coordinates use bottom-left origin in [0, 1].
                             let x = (bbox.origin.x as f32 * w).clamp(0.0, w);
                             let bw = (bbox.size.width as f32 * w).clamp(1.0, w);
                             let bh = (bbox.size.height as f32 * h).clamp(1.0, h);
                             let y = ((1.0 - (bbox.origin.y + bbox.size.height)) as f32 * h)
                                 .clamp(0.0, h);
+                            let bounds = Rect::new(x, y, bw, bh);
                             lines.push(OcrLine {
-                                text,
-                                bounds: Rect::new(x, y, bw, bh),
-                                words: Vec::new(),
+                                text: text.clone(),
+                                bounds,
+                                words: vec![OcrWord { text, bounds }],
                             });
                         }
                     }

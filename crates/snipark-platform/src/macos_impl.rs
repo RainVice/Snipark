@@ -39,7 +39,7 @@ use crate::macos_common::{
     SNIPARK_OP_TOKEN_PASTEBOARD_TYPE, activate_app_and_window, cf_str, nswindow_from_raw,
     position_nswindow_logical, primary_screen_height, with_nswindow_and_view,
 };
-pub use crate::macos_common::{
+pub(crate) use crate::macos_common::{
     has_accessibility_permission, open_accessibility_settings, request_accessibility_permission,
 };
 use crate::{ListenerEvent, TargetMetadata, classify_target_input_kind, png_header_dimensions};
@@ -63,11 +63,11 @@ fn sync_ns_glass_effect_view(
     let mut existing: *mut AnyObject = std::ptr::null_mut();
     for idx in 0..subviews.count() {
         let sub = subviews.objectAtIndex(idx);
-        let sub_ptr: *const AnyObject = (&*sub as *const NSView).cast();
+        let sub_ptr: *const AnyObject = Retained::as_ptr(&sub).cast();
         // SAFETY: `sub_ptr` is a live `NSView` subview and `glass_cls` is a valid runtime class.
         let is_kind: Bool = unsafe { msg_send![sub_ptr, isKindOfClass: glass_cls] };
         if is_kind == Bool::YES {
-            existing = sub_ptr as *mut AnyObject;
+            existing = sub_ptr.cast_mut();
             break;
         }
     }
@@ -850,7 +850,7 @@ fn read_macos_pasteboard(pb: &NSPasteboard, change_count: isize) -> Option<Clipb
                     display_name: display,
                     icon_key: (!bundle.is_empty()).then_some(bundle),
                 }),
-                SourceMethod::FrontmostApp,
+                SourceMethod::ForegroundWindow,
                 SourceConfidence::Inferred,
             )
         } else {
