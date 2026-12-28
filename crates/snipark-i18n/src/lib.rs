@@ -445,6 +445,9 @@ pub enum TextKey {
     CaptureWheelRadiusLabel,
     CaptureWheelShadowLabel,
     CapturePinDone,
+    FatalStartupTitle,
+    FatalDbOpenFailed,
+    FatalServiceInitFailed,
 }
 
 impl TextKey {
@@ -835,6 +838,9 @@ impl TextKey {
         Self::CaptureWheelRadiusLabel,
         Self::CaptureWheelShadowLabel,
         Self::CapturePinDone,
+        Self::FatalStartupTitle,
+        Self::FatalDbOpenFailed,
+        Self::FatalServiceInitFailed,
     ];
 }
 
@@ -1272,6 +1278,13 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::CaptureWheelRadiusLabel => "圆角",
         TextKey::CaptureWheelShadowLabel => "阴影",
         TextKey::CapturePinDone => "完成标注",
+        TextKey::FatalStartupTitle => "Snipark 启动失败",
+        TextKey::FatalDbOpenFailed => {
+            "无法打开本地数据库（未修改或删除任何现有数据）。\n\n目录：{path}\n原因：{error}"
+        }
+        TextKey::FatalServiceInitFailed => {
+            "无法初始化 Snipark 服务（未修改或删除任何现有数据）。\n\n目录：{path}\n原因：{error}"
+        }
     }
 }
 
@@ -1725,6 +1738,13 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::CaptureWheelRadiusLabel => "Radius",
         TextKey::CaptureWheelShadowLabel => "Shadow",
         TextKey::CapturePinDone => "Done",
+        TextKey::FatalStartupTitle => "Snipark Failed to Start",
+        TextKey::FatalDbOpenFailed => {
+            "Unable to open the local database (existing data was not modified or deleted).\n\nFolder: {path}\nReason: {error}"
+        }
+        TextKey::FatalServiceInitFailed => {
+            "Unable to initialize Snipark services (existing data was not modified or deleted).\n\nFolder: {path}\nReason: {error}"
+        }
     }
 }
 

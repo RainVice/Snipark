@@ -60,17 +60,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed, MSG,
-    OBJID_CARET, PostThreadMessageW, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE,
-    SW_NORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, IsWindow, IsZoomed,
+    MB_ICONERROR, MB_OK, MSG, MessageBoxW, OBJID_CARET, PostThreadMessageW, RegisterClassW,
+    SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE, SW_NORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SystemParametersInfoW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
-use windows::core::{BOOL, Interface, PWSTR, w};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 use snipark_application::positioner::{physical_point_to_logical, physical_rect_to_logical};
 use snipark_application::{
@@ -938,6 +938,21 @@ pub fn activate_settings_window(raw: RawWindowHandle) {
     // SAFETY: Brings our own Settings HWND to foreground cleanly without forcing topmost.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both `title_w` and `msg_w` are valid NUL-terminated UTF-16 buffers that outlive
+    // the synchronous `MessageBoxW` call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

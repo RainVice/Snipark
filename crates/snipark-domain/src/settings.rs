@@ -199,6 +199,7 @@ pub struct GlassSettings {
     /// Windows screenshot/recording compatibility mode (`false` = default real-time 20 FPS
     /// penetration via `WDA_EXCLUDEFROMCAPTURE`; `true` = `WDA_NONE` snapshot mode so PixPin/OBS
     /// can capture Snipark windows cleanly).
+    #[serde(default)]
     pub allow_screen_capture: bool,
 }
 
@@ -283,7 +284,9 @@ impl Default for CaptureSettings {
 pub struct AppSettings {
     pub language: LanguageSetting,
     pub theme: ThemeMode,
+    #[serde(default)]
     pub glass: GlassSettings,
+    #[serde(default)]
     pub capture: CaptureSettings,
     pub launch_at_login: bool,
     pub remember_last_category: bool,

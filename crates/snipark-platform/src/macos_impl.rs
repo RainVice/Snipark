@@ -11,11 +11,12 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSAutoresizingMaskOptions, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
-    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSPasteboardWriting, NSRunningApplication, NSScreen, NSView,
-    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationOptions,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSEvent, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG,
+    NSPasteboardTypeRTF, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
+    NSRunningApplication, NSScreen, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
@@ -638,6 +639,21 @@ pub fn force_activate_floating_window(raw: RawWindowHandle) -> bool {
 pub fn activate_settings_window(raw: RawWindowHandle) {
     let _ = with_nswindow_and_view(raw, |window, view| {
         let _ = activate_app_and_window(window, Some(view), true);
+    });
+}
+
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    autoreleasepool(|_| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            eprintln!("{title}: {message}");
+            return;
+        };
+        let _ = NSApplication::sharedApplication(mtm);
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Critical);
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(message));
+        let _ = alert.runModal();
     });
 }
 

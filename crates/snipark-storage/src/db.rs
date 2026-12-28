@@ -15,7 +15,7 @@ use snipark_domain::{
 use crate::attachments::AttachmentStore;
 use crate::error::StorageError;
 
-pub const CURRENT_SCHEMA_VERSION: &str = "2";
+pub const CURRENT_SCHEMA_VERSION: &str = "1";
 
 const ENTRY_SELECT_COLS: &str = "e.id, e.kind, e.content_version, e.payload_hash, e.summary, \
      e.char_count, e.line_count, e.byte_size, e.pinned, e.favorited, e.locked, e.is_sensitive, \
@@ -165,6 +165,8 @@ impl Storage {
 
         if !existing_non_empty {
             init_schema(&conn)?;
+        } else {
+            ensure_ocr_results_table(&conn)?;
         }
 
         let attachments = AttachmentStore::new(attachments_dir)?;
@@ -173,7 +175,9 @@ impl Storage {
             db_path,
             attachments,
         };
-        storage.clean_orphan_attachments()?;
+        if let Err(err) = storage.clean_orphan_attachments() {
+            tracing::warn!("startup orphan attachment cleanup skipped: {err}");
+        }
         Ok(storage)
     }
 
@@ -1338,20 +1342,26 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE TABLE search_index (
             entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
             searchable_text TEXT NOT NULL
-        );
+        );",
+    )?;
+    ensure_ocr_results_table(conn)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+        params![CURRENT_SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
 
-        CREATE TABLE ocr_results (
+fn ensure_ocr_results_table(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ocr_results (
             entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
             content_version INTEGER NOT NULL,
             text_body TEXT NOT NULL,
             engine_id TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX idx_ocr_version ON ocr_results(entry_id, content_version);",
-    )?;
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
-        params![CURRENT_SCHEMA_VERSION],
+        CREATE INDEX IF NOT EXISTS idx_ocr_version ON ocr_results(entry_id, content_version);",
     )?;
     Ok(())
 }
@@ -1545,7 +1555,7 @@ mod tests {
 
     #[test]
     fn refuses_legacy_and_future_schema_without_modifying_bytes() {
-        for bad_version in ["1", "99"] {
+        for bad_version in ["0", "2", "99"] {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("snipark.db");
             {
@@ -1568,6 +1578,103 @@ mod tests {
                 "unsupported schema v{bad_version} DB bytes must never be altered"
             );
         }
+    }
+
+    #[test]
+    fn opens_existing_v1_db_with_legacy_settings_and_missing_ocr_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("snipark.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            init_schema(&conn).unwrap();
+            conn.execute_batch(
+                "DROP TABLE ocr_results;
+                 CREATE VIRTUAL TABLE search_fts USING fts5(entry_id UNINDEXED, searchable_text);",
+            )
+            .unwrap();
+            // Simulate pre-D35 settings JSON missing `glass.allow_screen_capture` and `capture`.
+            let partial_settings = serde_json::json!({
+                "language": "system",
+                "theme": "system",
+                "glass": {
+                    "engine": "liquid_gl",
+                    "refraction": 74,
+                    "bevel_width": 22,
+                    "core_legibility": 76,
+                    "dispersion": 65
+                },
+                "launch_at_login": false,
+                "remember_last_category": false,
+                "last_category_id": null,
+                "deduplicate": true,
+                "placement": { "mode": "caret_first" },
+                "preview_mode": "floating_bubble",
+                "panel_width": 480.0,
+                "panel_height": 440.0,
+                "preview_width": 328.0,
+                "row_height": 46.0,
+                "pinned_window": false,
+                "last_window_pos": null,
+                "onboarding_completed": true,
+                "retention": {
+                    "retention_days": 30,
+                    "max_entries": 1000,
+                    "max_total_bytes": 1073741824,
+                    "max_text_bytes": 5242880,
+                    "max_image_bytes": 31457280
+                },
+                "privacy": {
+                    "skip_sensitive_content": false,
+                    "app_blacklist": [],
+                    "hide_preview_content": false,
+                    "paused_until": null,
+                    "paused_indefinitely": false
+                },
+                "translation": {
+                    "enabled": false,
+                    "offline_only": false,
+                    "endpoint_url": "",
+                    "model": "gpt-4o-mini",
+                    "target_language": "follow_ui",
+                    "timeout_secs": 15,
+                    "consent_accepted": false,
+                    "require_sensitive_confirm": true
+                }
+            });
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)",
+                params![partial_settings.to_string()],
+            )
+            .unwrap();
+        }
+
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let settings = storage.load_settings().unwrap();
+        assert!(!settings.glass.allow_screen_capture);
+        assert_eq!(settings.capture, snipark_domain::CaptureSettings::default());
+
+        let text = "still works after upgrade";
+        let reps = vec![Representation::plain_text(text)];
+        let hash = compute_payload_hash(ContentKind::Text, &reps);
+        let (id, _) = storage
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: text,
+                char_count: text.len(),
+                line_count: 1,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: Utc::now(),
+                representations: reps,
+                source_app: None,
+                source_method: SourceMethod::Unknown,
+                source_confidence: SourceConfidence::Unknown,
+                deduplicate: true,
+            })
+            .unwrap();
+        let entry = storage.get_entry(&id).unwrap().unwrap();
+        assert!(entry.ocr_text.is_none());
     }
 
     #[test]

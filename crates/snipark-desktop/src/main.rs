@@ -7,9 +7,11 @@ use std::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use snipark_application::ClipboardService;
+use snipark_domain::LanguageSetting;
+use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     SingleInstanceGuard, app_data_dir, configure_accessory_app, create_platform_bridge,
-    start_clipboard_listener,
+    show_fatal_error_dialog, start_clipboard_listener,
 };
 use snipark_storage::{
     MemorySecretStore, OsKeyringSecretStore, SecretStore, Storage, is_os_keyring_available,
@@ -23,6 +25,7 @@ fn main() {
         )
         .init();
 
+    let locale = resolve_locale(LanguageSetting::System);
     let data_dir = app_data_dir();
     let _instance_guard = match SingleInstanceGuard::acquire(&data_dir) {
         Ok(g) => g,
@@ -37,6 +40,15 @@ fn main() {
         Err(err) => {
             // Strict D05 safety: never overwrite or silently delete an incompatible/corrupt DB!
             tracing::error!("refusing to open incompatible or corrupt database: {err}");
+            let msg = t_args(
+                locale,
+                TextKey::FatalDbOpenFailed,
+                &[
+                    ("path", &data_dir.display().to_string()),
+                    ("error", &err.to_string()),
+                ],
+            );
+            show_fatal_error_dialog(t(locale, TextKey::FatalStartupTitle), &msg);
             return;
         }
     };
@@ -52,6 +64,15 @@ fn main() {
         Ok(svc) => Arc::new(svc),
         Err(err) => {
             tracing::error!("failed to initialize ClipboardService: {err}");
+            let msg = t_args(
+                locale,
+                TextKey::FatalServiceInitFailed,
+                &[
+                    ("path", &data_dir.display().to_string()),
+                    ("error", &err.to_string()),
+                ],
+            );
+            show_fatal_error_dialog(t(locale, TextKey::FatalStartupTitle), &msg);
             return;
         }
     };

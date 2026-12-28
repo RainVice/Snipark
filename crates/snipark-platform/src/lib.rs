@@ -191,6 +191,23 @@ pub fn activate_settings_window(raw: RawWindowHandle) {
     }
 }
 
+/// Shows a native blocking fatal error dialog so GUI-subsystem builds (Windows `windows_subsystem`
+/// and macOS `.app`) never exit silently on startup failure.
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::show_fatal_error_dialog(title, message);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::show_fatal_error_dialog(title, message);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        eprintln!("{title}: {message}");
+    }
+}
+
 pub fn create_platform_bridge() -> Arc<dyn PlatformClipboardBridge> {
     #[cfg(target_os = "windows")]
     {

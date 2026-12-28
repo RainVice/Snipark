@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 snipark-application.workspace = true
+snipark-domain.workspace = true
+snipark-i18n.workspace = true
 snipark-platform.workspace = true
 snipark-storage.workspace = true
 snipark-ui.workspace = true
