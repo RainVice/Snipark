@@ -5061,7 +5061,6 @@ dependencies = [
  "snipark-domain",
  "snipark-i18n",
  "thiserror",
- "tracing",
  "tray-icon",
  "windows 0.101.0",
 ]
