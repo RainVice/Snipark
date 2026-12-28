@@ -522,7 +522,7 @@ impl WorkspaceModel {
             || self.opening_preview
     }
 
-    pub fn reload_data(&mut self, preserve_selected_id: bool) {
+    pub fn reload_entries(&mut self, preserve_selected_id: bool) {
         let prev_id = if preserve_selected_id {
             self.selected_entry_id.clone()
         } else {
@@ -537,8 +537,6 @@ impl WorkspaceModel {
             offset: 0,
         };
         self.entries = self.service.query(&query).unwrap_or_default();
-        self.custom_categories = self.service.list_custom_categories().unwrap_or_default();
-        self.source_facets = self.service.source_facets().unwrap_or_default();
 
         if let Some(pid) = prev_id
             && let Some(idx) = self.entries.iter().position(|e| e.id == pid)
@@ -569,6 +567,12 @@ impl WorkspaceModel {
             Some((id, ver)) => self.translation.on_selection_changed(Some(id), ver),
             None => self.translation.on_selection_changed(None, 0),
         }
+    }
+
+    pub fn reload_data(&mut self, preserve_selected_id: bool) {
+        self.reload_entries(preserve_selected_id);
+        self.custom_categories = self.service.list_custom_categories().unwrap_or_default();
+        self.source_facets = self.service.source_facets().unwrap_or_default();
     }
 
     pub fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -642,7 +646,7 @@ impl WorkspaceModel {
             return;
         }
         self.search_query = q;
-        self.reload_data(false);
+        self.reload_entries(false);
         if !self.entries.is_empty() {
             self.selected_index = 0;
             self.selected_entry_id = Some(self.entries[0].id.clone());
@@ -1374,6 +1378,7 @@ impl SniparkAppController {
                 }
 
                 cx.update(|cx| {
+                    let mut ingested_while_hidden = false;
                     if has_events {
                         for snap in snapshots {
                             match service.ingest(snap) {
@@ -1386,6 +1391,8 @@ impl SniparkAppController {
                                             ws.reload_data(true);
                                             cx.notify();
                                             schedule_preview_bubble_sync(cx.entity(), cx);
+                                        } else if !ws.has_any_window_open() {
+                                            ingested_while_hidden = true;
                                         }
                                     });
                                 }
@@ -1393,6 +1400,9 @@ impl SniparkAppController {
                                     ws_poll.update(cx, |ws, cx| {
                                         let msg = t(ws.locale, TextKey::ToastSizeFuseSkipped);
                                         ws.show_toast(msg, false, false, cx);
+                                        if !ws.has_any_window_open() {
+                                            ingested_while_hidden = true;
+                                        }
                                     });
                                 }
                                 Ok(_) => {}
@@ -1400,6 +1410,14 @@ impl SniparkAppController {
                                     tracing::warn!("clipboard ingest error: {err}");
                                 }
                             }
+                        }
+
+                        if ingested_while_hidden && !any_window_open.load(Ordering::Acquire) {
+                            let trim_gen = ws_poll.update(cx, |ws, _| {
+                                ws.service.release_idle_memory();
+                                ws.bump_idle_trim_generation()
+                            });
+                            spawn_idle_memory_trim(ws_poll.clone(), trim_gen, cx);
                         }
 
                         if had_read_err {
@@ -1738,11 +1756,16 @@ pub fn close_panel_and_preview_from(
     ws.bubble_transition_epoch = ws.bubble_transition_epoch.wrapping_add(1);
 
     // Release Liquid Glass pixel buffers, GPU atlas tiles & in-memory entry vectors immediately
+    let mut current_window = current_window;
     ws.panel_monitor_backdrop = None;
     ws.panel_backdrop = None;
-    drop_render_image(&mut ws.panel_glass_image, None, cx);
+    drop_render_image(&mut ws.panel_glass_image, current_window.as_deref_mut(), cx);
     ws.bubble_backdrop = None;
-    drop_render_image(&mut ws.bubble_glass_image, None, cx);
+    drop_render_image(
+        &mut ws.bubble_glass_image,
+        current_window.as_deref_mut(),
+        cx,
+    );
     ws.entries.clear();
     ws.entries.shrink_to_fit();
     ws.source_facets.clear();

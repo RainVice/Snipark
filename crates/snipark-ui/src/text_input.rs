@@ -4,8 +4,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
-    point, prelude::*, px, relative, size,
+    ShapedLine, SharedString, Style, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -33,6 +33,7 @@ pub struct TextInput {
     on_submit: Option<SubmitCallback>,
     on_escape: Option<EscapeCallback>,
     theme_mode: snipark_domain::ThemeMode,
+    _focus_out_sub: Subscription,
 }
 
 impl TextInput {
@@ -40,10 +41,15 @@ impl TextInput {
         placeholder: impl Into<SharedString>,
         masked: bool,
         theme_mode: snipark_domain::ThemeMode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let focus_out_sub = cx.on_focus_out(&focus_handle, window, |this, _, window, cx| {
+            this.clear_composition(window, cx);
+        });
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             content: "".into(),
             placeholder: placeholder.into(),
             masked,
@@ -58,6 +64,7 @@ impl TextInput {
             on_submit: None,
             on_escape: None,
             theme_mode,
+            _focus_out_sub: focus_out_sub,
         }
     }
 
@@ -82,11 +89,18 @@ impl TextInput {
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
+        let next = placeholder.into();
+        if self.placeholder == next {
+            return;
+        }
+        self.placeholder = next;
         cx.notify();
     }
 
     pub fn set_theme_mode(&mut self, mode: snipark_domain::ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode == mode {
+            return;
+        }
         self.theme_mode = mode;
         cx.notify();
     }
@@ -99,13 +113,30 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
-    pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+    pub fn is_focused_composing_ime(&self, window: &Window) -> bool {
+        self.marked_range.is_some() && self.focus_handle.is_focused(window)
+    }
+
+    pub fn clear_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub fn set_text(
+        &mut self,
+        value: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let s = value.into();
         let len = s.len();
         self.content = s.into();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 

@@ -163,6 +163,7 @@ impl MainPanelView {
                 t(locale, TextKey::SearchPlaceholder),
                 false,
                 effective_theme_mode,
+                window,
                 cx,
             );
             input.set_frameless(true);
@@ -186,6 +187,7 @@ impl MainPanelView {
                 t(locale, TextKey::CatNamePlaceholder),
                 false,
                 effective_theme_mode,
+                window,
                 cx,
             );
             input.set_on_escape(move |window, cx| {
@@ -202,6 +204,7 @@ impl MainPanelView {
                 t(locale, TextKey::CmdEditAsNew),
                 false,
                 effective_theme_mode,
+                window,
                 cx,
             );
             input.set_on_escape(move |window, cx| {
@@ -243,18 +246,28 @@ impl MainPanelView {
             cx.notify();
         });
 
-        // P08 dual-window blur coordination + Windows focus recovery so Esc never drops
+        // P08 dual-window blur coordination + focus recovery so direct typing & Esc never drop
         let ws_act = workspace.clone();
-        let fh_act = focus_handle.clone();
-        let act_obs = cx.observe_window_activation(window, move |_, window, cx| {
+        let search_fh_act = search_input.read(cx).focus_handle(cx);
+        let search_act = search_input.clone();
+        let cat_act = new_cat_input.clone();
+        let edit_act = edit_input.clone();
+        let act_obs = cx.observe_window_activation(window, move |this, window, cx| {
             let active = window.is_window_active();
             ws_act.update(cx, |ws, _| {
                 ws.panel_active = active;
             });
             if active && window.focused(cx).is_none() {
-                window.focus(&fh_act, cx);
+                if matches!(this.overlay, ActiveOverlay::None) {
+                    window.focus(&search_fh_act, cx);
+                } else {
+                    window.focus(&this.focus_handle, cx);
+                }
             }
             if !active {
+                search_act.update(cx, |inp, cx| inp.clear_composition(window, cx));
+                cat_act.update(cx, |inp, cx| inp.clear_composition(window, cx));
+                edit_act.update(cx, |inp, cx| inp.clear_composition(window, cx));
                 schedule_dual_window_blur_check(ws_act.clone(), cx);
             }
         });
@@ -293,7 +306,11 @@ impl MainPanelView {
         });
 
         let ws_close = workspace.clone();
+        let weak_close = weak_self.clone();
         window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.release_panel_images(window, cx);
+            });
             let trim_gen = ws_close.update(cx, |ws, cx| {
                 close_panel_and_preview_from(ws, Some(window), false, cx);
                 ws.bump_idle_trim_generation()
@@ -523,7 +540,8 @@ impl MainPanelView {
             }
         });
 
-        window.focus(&focus_handle, cx);
+        let initial_search_fh = search_input.read(cx).focus_handle(cx);
+        window.focus(&initial_search_fh, cx);
 
         Self {
             workspace,
@@ -747,10 +765,33 @@ impl MainPanelView {
         image
     }
 
-    fn is_any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
-        self.search_input.read(cx).is_composing_ime()
-            || self.new_cat_input.read(cx).is_composing_ime()
-            || self.edit_input.read(cx).is_composing_ime()
+    fn release_panel_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_panel_surface = None;
+        if let Some(old) = self.overlay_glass_cache.take()
+            && let Some(img) = old.image
+        {
+            cx.drop_image(img, Some(window));
+        }
+        if let Some(prev) = self.cat_drag.take()
+            && let Some(cache) = prev.cached_lens
+            && let Some(img) = cache.image
+        {
+            cx.drop_image(img, Some(window));
+        }
+    }
+
+    fn is_any_input_composing_ime(&self, window: &Window, cx: &Context<Self>) -> bool {
+        match &self.overlay {
+            ActiveOverlay::CategoryAssign(_) => {
+                self.new_cat_input.read(cx).is_focused_composing_ime(window)
+            }
+            ActiveOverlay::EditEntry(_) => {
+                self.edit_input.read(cx).is_focused_composing_ime(window)
+            }
+            ActiveOverlay::None | ActiveOverlay::SourceDropdown | ActiveOverlay::ContextMenu(_) => {
+                self.search_input.read(cx).is_focused_composing_ime(window)
+            }
+        }
     }
 
     fn is_search_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
@@ -763,14 +804,14 @@ impl MainPanelView {
     /// Unified hierarchical Esc handler (`doc/02-interaction.md` / D14):
     /// IME composition (handled by OS) -> active drag/overlay -> translation -> search query -> close panel.
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_any_input_composing_ime(cx) {
+        if self.is_any_input_composing_ime(window, cx) {
             return;
         }
         if let Some(prev) = self.cat_drag.take() {
             if let Some(cache) = prev.cached_lens
                 && let Some(img) = cache.image
             {
-                cx.drop_image(img, None);
+                cx.drop_image(img, Some(window));
             }
             cx.notify();
             return;
@@ -792,6 +833,7 @@ impl MainPanelView {
                 .update(cx, |inp, cx| inp.clear(window, cx));
             window.focus(&self.focus_handle, cx);
         } else {
+            self.release_panel_images(window, cx);
             let trim_gen = self.workspace.update(cx, |ws, cx| {
                 close_panel_and_preview_from(ws, Some(window), true, cx);
                 ws.bump_idle_trim_generation()
@@ -801,7 +843,7 @@ impl MainPanelView {
     }
 
     fn on_dismiss_action(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_any_input_composing_ime(cx) {
+        if self.is_any_input_composing_ime(window, cx) {
             cx.propagate();
             return;
         }
@@ -809,8 +851,8 @@ impl MainPanelView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Never intercept while IME is composing inside any input (Q06)
-        if self.is_any_input_composing_ime(cx) {
+        // Never intercept while IME is composing inside the focused active input (Q06)
+        if self.is_any_input_composing_ime(window, cx) {
             return;
         }
 
@@ -947,7 +989,7 @@ impl MainPanelView {
                     {
                         let initial = text.to_string();
                         self.edit_input
-                            .update(cx, |inp, cx| inp.set_text(initial, cx));
+                            .update(cx, |inp, cx| inp.set_text(initial, window, cx));
                         self.set_overlay(ActiveOverlay::EditEntry(entry.id), Some(window), cx);
                         let fh = self.edit_input.read(cx).focus_handle(cx);
                         window.focus(&fh, cx);
@@ -1034,12 +1076,13 @@ impl MainPanelView {
                     let fh = self.search_input.read(cx).focus_handle(cx);
                     window.focus(&fh, cx);
                     let typed = ch.clone();
-                    self.search_input.update(cx, |inp, cx| {
+                    let next = self.search_input.update(cx, |inp, cx| {
                         let next = format!("{}{}", inp.text(), typed);
-                        inp.set_text(next.clone(), cx);
-                        self.workspace
-                            .update(cx, |ws, cx| ws.set_search_query(next, cx));
+                        inp.set_text(next.clone(), window, cx);
+                        next
                     });
+                    self.workspace
+                        .update(cx, |ws, cx| ws.set_search_query(next, cx));
                     cx.stop_propagation();
                 }
             }
@@ -1075,6 +1118,7 @@ impl MainPanelView {
         let has_query = !self.search_input.read(cx).text().is_empty();
 
         let search_clear = self.search_input.clone();
+        let search_fh_pill = self.search_input.read(cx).focus_handle(cx);
         let fh_return = self.focus_handle.clone();
         let ws_pin = self.workspace.clone();
         let ws_cfg = self.workspace.clone();
@@ -1106,6 +1150,8 @@ impl MainPanelView {
             // Pill search well aligned at exact 32px height with top-bar action buttons
             .child(
                 div()
+                    .id("search-pill")
+                    .cursor_text()
                     .flex_1()
                     .min_w_0()
                     .h(px(32.0))
@@ -1117,6 +1163,9 @@ impl MainPanelView {
                     .bg(theme.input_bg)
                     .when(is_solid, |el| el.border_1().border_color(theme.border))
                     .when(search_focused, |el| el.shadow(theme.focus_shadow()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        window.focus(&search_fh_pill, cx);
+                    })
                     .child(
                         div()
                             .flex_shrink_0()

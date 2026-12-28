@@ -51,6 +51,7 @@ unsafe extern "C" {
         parameter: *const c_void,
         result: *mut *const c_void,
     ) -> i32;
+    fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> *const c_void;
     fn AXValueGetValue(value: *const c_void, value_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
@@ -70,7 +71,9 @@ unsafe extern "C" {
 
 const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_CGRECT_TYPE: i32 = 3;
+const K_AX_VALUE_CF_RANGE_TYPE: i32 = 4;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const AX_TIMEOUT_SECS: f32 = 0.15;
 
 #[repr(C)]
 #[derive(Default)]
@@ -79,6 +82,13 @@ struct AxCgRect {
     y: f64,
     width: f64,
     height: f64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct CfRange {
+    location: isize,
+    length: isize,
 }
 
 struct CfRef(*const c_void);
@@ -100,7 +110,114 @@ fn cf_str(cstr: &std::ffi::CStr) -> Option<CfRef> {
     (!ptr.is_null()).then_some(CfRef(ptr))
 }
 
-/// Reads the focused text input caret rectangle via macOS Accessibility API (`AXBoundsForRange`).
+fn normalize_caret_rect(x: f64, y: f64, width: f64, height: f64) -> Option<Rect> {
+    let r = Rect::new(x as f32, y as f32, width as f32, height as f32);
+    let finite = r.origin.x.is_finite()
+        && r.origin.y.is_finite()
+        && r.size.width.is_finite()
+        && r.size.height.is_finite();
+    if !finite
+        || r.size.width < 0.0
+        || r.size.height < 0.0
+        || (r.size.width < 1.0 && r.size.height < 1.0)
+        || (r.origin.x == 0.0 && r.origin.y == 0.0 && r.size.height <= 1.0)
+    {
+        return None;
+    }
+    Some(Rect::new(
+        r.origin.x,
+        r.origin.y,
+        r.size.width.max(2.0),
+        r.size.height.max(16.0),
+    ))
+}
+
+fn copy_ax_bounds_for_param(
+    focused: *const c_void,
+    attr_bounds: *const c_void,
+    param: *const c_void,
+) -> Option<Rect> {
+    let mut bounds_ptr: *const c_void = std::ptr::null();
+    // SAFETY: `focused`, `attr_bounds`, and `param` are valid CF objects; success transfers ownership to `bounds`.
+    if unsafe {
+        AXUIElementCopyParameterizedAttributeValue(focused, attr_bounds, param, &mut bounds_ptr)
+    } != K_AX_ERROR_SUCCESS
+        || bounds_ptr.is_null()
+    {
+        return None;
+    }
+    let bounds = CfRef(bounds_ptr);
+    let mut rect = AxCgRect::default();
+    // SAFETY: `rect` has exact C ABI layout matching `CGRect` (four `f64` fields on 64-bit macOS).
+    let ok = unsafe {
+        AXValueGetValue(
+            bounds.0,
+            K_AX_VALUE_CGRECT_TYPE,
+            (&mut rect as *mut AxCgRect).cast::<c_void>(),
+        )
+    };
+    if !ok {
+        return None;
+    }
+    normalize_caret_rect(rect.x, rect.y, rect.width, rect.height)
+}
+
+fn expanded_range_bounds(
+    focused: *const c_void,
+    attr_bounds: *const c_void,
+    range_val: *const c_void,
+) -> Option<Rect> {
+    let mut sel = CfRange::default();
+    // SAFETY: `sel` has exact C ABI layout matching `CFRange` (`location`, `length` as `CFIndex`/`isize`).
+    let ok = unsafe {
+        AXValueGetValue(
+            range_val,
+            K_AX_VALUE_CF_RANGE_TYPE,
+            (&mut sel as *mut CfRange).cast::<c_void>(),
+        )
+    };
+    if !ok || sel.location < 0 || sel.length != 0 {
+        return None;
+    }
+
+    // Try character immediately before caret (trailing edge), then character after caret (leading edge).
+    let candidates: [(isize, bool); 2] = [
+        (sel.location.saturating_sub(1), sel.location > 0),
+        (sel.location, false),
+    ];
+    for (idx, (loc, trailing_edge)) in candidates.into_iter().enumerate() {
+        if idx == 0 && sel.location == 0 {
+            continue;
+        }
+        let probe = CfRange {
+            location: loc,
+            length: 1,
+        };
+        // SAFETY: `probe` is a valid stack `CFRange`; returned AXValue is owned and released by `CfRef`.
+        let probe_ptr = unsafe {
+            AXValueCreate(
+                K_AX_VALUE_CF_RANGE_TYPE,
+                (&probe as *const CfRange).cast::<c_void>(),
+            )
+        };
+        if probe_ptr.is_null() {
+            continue;
+        }
+        let probe_ref = CfRef(probe_ptr);
+        if let Some(rect) = copy_ax_bounds_for_param(focused, attr_bounds, probe_ref.0) {
+            let x = if trailing_edge {
+                rect.origin.x + rect.size.width
+            } else {
+                rect.origin.x
+            };
+            return Some(Rect::new(x, rect.origin.y, 2.0, rect.size.height));
+        }
+    }
+    None
+}
+
+/// Reads the focused text input caret rectangle via macOS Accessibility API (`AXBoundsForRange`,
+/// collapsed single-character expansion, and WebKit `AXBoundsForTextMarkerRange` fallback).
 /// AX coordinates use a top-left global display origin in logical points, matching `current_displays()`.
 fn focused_caret_rect() -> Option<Rect> {
     // SAFETY: Pure read-only Accessibility trust check; returns immediately if denied.
@@ -121,7 +238,7 @@ fn focused_caret_rect() -> Option<Rect> {
     // Keep hotkey open responsive even if a foreground app's AX server hangs.
     // SAFETY: `sys.0` is a live AXUIElementRef.
     unsafe {
-        let _ = AXUIElementSetMessagingTimeout(sys.0, 0.05);
+        let _ = AXUIElementSetMessagingTimeout(sys.0, AX_TIMEOUT_SECS);
     }
 
     let mut focused_ptr: *const c_void = std::ptr::null();
@@ -135,66 +252,40 @@ fn focused_caret_rect() -> Option<Rect> {
     let focused = CfRef(focused_ptr);
     // SAFETY: `focused.0` is a live AXUIElementRef.
     unsafe {
-        let _ = AXUIElementSetMessagingTimeout(focused.0, 0.05);
+        let _ = AXUIElementSetMessagingTimeout(focused.0, AX_TIMEOUT_SECS);
     }
 
     let mut range_ptr: *const c_void = std::ptr::null();
     // SAFETY: `focused.0` and `attr_range.0` are valid CF objects; success transfers ownership to `range`.
     if unsafe { AXUIElementCopyAttributeValue(focused.0, attr_range.0, &mut range_ptr) }
-        != K_AX_ERROR_SUCCESS
-        || range_ptr.is_null()
+        == K_AX_ERROR_SUCCESS
+        && !range_ptr.is_null()
     {
-        return None;
+        let range = CfRef(range_ptr);
+        if let Some(rect) = copy_ax_bounds_for_param(focused.0, attr_bounds.0, range.0) {
+            return Some(rect);
+        }
+        if let Some(rect) = expanded_range_bounds(focused.0, attr_bounds.0, range.0) {
+            return Some(rect);
+        }
     }
-    let range = CfRef(range_ptr);
 
-    let mut bounds_ptr: *const c_void = std::ptr::null();
-    // SAFETY: `focused.0`, `attr_bounds.0`, and `range.0` are valid CF objects; success transfers ownership to `bounds`.
-    if unsafe {
-        AXUIElementCopyParameterizedAttributeValue(
-            focused.0,
-            attr_bounds.0,
-            range.0,
-            &mut bounds_ptr,
-        )
-    } != K_AX_ERROR_SUCCESS
-        || bounds_ptr.is_null()
+    // Fallback for WebKit / Apple Mail / Safari / Notes editable `AXWebArea` nodes.
+    let attr_marker_range = cf_str(c"AXSelectedTextMarkerRange")?;
+    let attr_marker_bounds = cf_str(c"AXBoundsForTextMarkerRange")?;
+    let mut marker_ptr: *const c_void = std::ptr::null();
+    // SAFETY: `focused.0` and `attr_marker_range.0` are valid CF objects; success transfers ownership to `marker`.
+    if unsafe { AXUIElementCopyAttributeValue(focused.0, attr_marker_range.0, &mut marker_ptr) }
+        == K_AX_ERROR_SUCCESS
+        && !marker_ptr.is_null()
     {
-        return None;
+        let marker = CfRef(marker_ptr);
+        if let Some(rect) = copy_ax_bounds_for_param(focused.0, attr_marker_bounds.0, marker.0) {
+            return Some(rect);
+        }
     }
-    let bounds = CfRef(bounds_ptr);
 
-    let mut rect = AxCgRect::default();
-    // SAFETY: `rect` has exact C ABI layout matching `CGRect` (four `f64` fields on 64-bit macOS).
-    let ok = unsafe {
-        AXValueGetValue(
-            bounds.0,
-            K_AX_VALUE_CGRECT_TYPE,
-            (&mut rect as *mut AxCgRect).cast::<c_void>(),
-        )
-    };
-    if !ok {
-        return None;
-    }
-    let r = Rect::new(
-        rect.x as f32,
-        rect.y as f32,
-        rect.width as f32,
-        rect.height as f32,
-    );
-    let finite = r.origin.x.is_finite()
-        && r.origin.y.is_finite()
-        && r.size.width.is_finite()
-        && r.size.height.is_finite();
-    if !finite
-        || r.size.width < 0.0
-        || r.size.height < 0.0
-        || (r.size.width < 1.0 && r.size.height < 1.0)
-        || (r.origin.x == 0.0 && r.origin.y == 0.0 && r.size.height <= 1.0)
-    {
-        return None;
-    }
-    Some(r)
+    None
 }
 
 /// Releases freed idle allocator heap pages back to macOS when no windows are visible.
@@ -843,5 +934,25 @@ fn default_display() -> DisplayWorkArea {
         work_area: Rect::new(0.0, 25.0, 1440.0, 875.0),
         scale_factor: 2.0,
         is_primary: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_caret_rect;
+
+    #[test]
+    fn normalize_caret_rect_filters_degenerate_and_clamps_minimum_size() {
+        assert_eq!(normalize_caret_rect(0.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(normalize_caret_rect(0.0, 0.0, 2.0, 0.5), None);
+        assert_eq!(normalize_caret_rect(f64::NAN, 10.0, 2.0, 14.0), None);
+        assert_eq!(
+            normalize_caret_rect(120.0, 240.0, 0.0, 12.0),
+            Some(super::Rect::new(120.0, 240.0, 2.0, 16.0))
+        );
+        assert_eq!(
+            normalize_caret_rect(120.0, 240.0, 8.0, 22.0),
+            Some(super::Rect::new(120.0, 240.0, 8.0, 22.0))
+        );
     }
 }

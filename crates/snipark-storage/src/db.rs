@@ -386,7 +386,7 @@ impl Storage {
         let Some(mut entry) = row_opt else {
             return Ok(None);
         };
-        self.hydrate_entry(&mut entry)?;
+        self.hydrate_entries(std::slice::from_mut(&mut entry))?;
         Ok(Some(entry))
     }
 
@@ -472,160 +472,207 @@ impl Storage {
         drop(rows);
         drop(stmt);
 
-        for entry in &mut entries {
-            self.hydrate_entry(entry)?;
-        }
+        self.hydrate_entries(&mut entries)?;
 
         Ok(entries)
     }
 
-    fn hydrate_entry(&self, entry: &mut Entry) -> Result<(), StorageError> {
-        let mut rep_stmt = self.conn.prepare(
-            "SELECT r.format, r.kind, r.text_body, r.file_list_json,
-                    a.id, a.rel_path, a.sha256, a.byte_size, a.width, a.height, a.mime
-             FROM representations r
-             LEFT JOIN attachments a ON a.id = r.attachment_id
-             WHERE r.entry_id = ?1
-             ORDER BY r.id ASC",
-        )?;
-        let rep_rows = rep_stmt.query_map(params![entry.id.as_str()], |row| {
-            let format: String = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let text_body: Option<String> = row.get(2)?;
-            let file_list_json: Option<String> = row.get(3)?;
-            let att_id: Option<String> = row.get(4)?;
-            let rel_path: Option<String> = row.get(5)?;
-            let sha256: Option<String> = row.get(6)?;
-            let byte_size: Option<i64> = row.get(7)?;
-            let width: Option<i64> = row.get(8)?;
-            let height: Option<i64> = row.get(9)?;
-            let mime: Option<String> = row.get(10)?;
-            Ok((
-                format,
-                kind,
-                text_body,
-                file_list_json,
-                att_id,
-                rel_path,
-                sha256,
-                byte_size,
-                width,
-                height,
-                mime,
-            ))
-        })?;
+    fn hydrate_entries(&self, entries: &mut [Entry]) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        const CHUNK_SIZE: usize = 400;
 
-        for row in rep_rows {
-            let (
-                format,
-                kind,
-                text_body,
-                file_list_json,
-                att_id,
-                rel_path,
-                sha256,
-                byte_size,
-                width,
-                height,
-                mime,
-            ) = row?;
-            let payload = match kind.as_str() {
-                "plain_text" => RepresentationPayload::PlainText {
-                    text: text_body.unwrap_or_default(),
-                },
-                "html" => RepresentationPayload::Html {
-                    html: text_body.unwrap_or_default(),
-                },
-                "rtf" => RepresentationPayload::Rtf {
-                    rtf: text_body.unwrap_or_default(),
-                },
-                "image" => {
-                    if let (Some(attachment_id), Some(rel_path), Some(sha256)) =
-                        (att_id, rel_path, sha256)
-                    {
-                        RepresentationPayload::ImageRef(ImageAttachment {
-                            attachment_id,
-                            rel_path,
-                            sha256,
-                            byte_size: byte_size.unwrap_or(0).max(0) as u64,
-                            width: width.unwrap_or(0).max(0) as u32,
-                            height: height.unwrap_or(0).max(0) as u32,
-                            mime: mime.unwrap_or_else(|| "image/png".into()),
-                        })
-                    } else {
-                        continue;
+        for chunk in entries.chunks_mut(CHUNK_SIZE) {
+            let mut idx_by_id = std::collections::HashMap::with_capacity(chunk.len());
+            for (idx, entry) in chunk.iter().enumerate() {
+                idx_by_id.insert(entry.id.as_str().to_owned(), idx);
+            }
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let id_params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|e| rusqlite::types::Value::Text(e.id.as_str().to_owned()))
+                .collect();
+
+            let rep_sql = format!(
+                "SELECT r.entry_id, r.format, r.kind, r.text_body, r.file_list_json,
+                        a.id, a.rel_path, a.sha256, a.byte_size, a.width, a.height, a.mime
+                 FROM representations r
+                 LEFT JOIN attachments a ON a.id = r.attachment_id
+                 WHERE r.entry_id IN ({placeholders})
+                 ORDER BY r.id ASC"
+            );
+            let mut rep_stmt = self.conn.prepare(&rep_sql)?;
+            let rep_rows =
+                rep_stmt.query_map(rusqlite::params_from_iter(id_params.iter()), |row| {
+                    let entry_id: String = row.get(0)?;
+                    let format: String = row.get(1)?;
+                    let kind: String = row.get(2)?;
+                    let text_body: Option<String> = row.get(3)?;
+                    let file_list_json: Option<String> = row.get(4)?;
+                    let att_id: Option<String> = row.get(5)?;
+                    let rel_path: Option<String> = row.get(6)?;
+                    let sha256: Option<String> = row.get(7)?;
+                    let byte_size: Option<i64> = row.get(8)?;
+                    let width: Option<i64> = row.get(9)?;
+                    let height: Option<i64> = row.get(10)?;
+                    let mime: Option<String> = row.get(11)?;
+                    Ok((
+                        entry_id,
+                        format,
+                        kind,
+                        text_body,
+                        file_list_json,
+                        att_id,
+                        rel_path,
+                        sha256,
+                        byte_size,
+                        width,
+                        height,
+                        mime,
+                    ))
+                })?;
+            for row in rep_rows {
+                let (
+                    entry_id,
+                    format,
+                    kind,
+                    text_body,
+                    file_list_json,
+                    att_id,
+                    rel_path,
+                    sha256,
+                    byte_size,
+                    width,
+                    height,
+                    mime,
+                ) = row?;
+                let Some(&idx) = idx_by_id.get(&entry_id) else {
+                    continue;
+                };
+                let payload = match kind.as_str() {
+                    "plain_text" => RepresentationPayload::PlainText {
+                        text: text_body.unwrap_or_default(),
+                    },
+                    "html" => RepresentationPayload::Html {
+                        html: text_body.unwrap_or_default(),
+                    },
+                    "rtf" => RepresentationPayload::Rtf {
+                        rtf: text_body.unwrap_or_default(),
+                    },
+                    "image" => {
+                        if let (Some(attachment_id), Some(rel_path), Some(sha256)) =
+                            (att_id, rel_path, sha256)
+                        {
+                            RepresentationPayload::ImageRef(ImageAttachment {
+                                attachment_id,
+                                rel_path,
+                                sha256,
+                                byte_size: byte_size.unwrap_or(0).max(0) as u64,
+                                width: width.unwrap_or(0).max(0) as u32,
+                                height: height.unwrap_or(0).max(0) as u32,
+                                mime: mime.unwrap_or_else(|| "image/png".into()),
+                            })
+                        } else {
+                            continue;
+                        }
                     }
-                }
-                "file_list" => {
-                    let files: Vec<FileRef> = file_list_json
-                        .as_deref()
-                        .and_then(|j| serde_json::from_str(j).ok())
-                        .unwrap_or_default();
-                    RepresentationPayload::FileList { files }
-                }
-                _ => continue,
-            };
-            entry
-                .representations
-                .push(Representation { format, payload });
-        }
+                    "file_list" => {
+                        let files: Vec<FileRef> = file_list_json
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str(j).ok())
+                            .unwrap_or_default();
+                        RepresentationPayload::FileList { files }
+                    }
+                    _ => continue,
+                };
+                chunk[idx]
+                    .representations
+                    .push(Representation { format, payload });
+            }
 
-        let mut occ_stmt = self.conn.prepare(
-            "SELECT o.id, o.method, o.confidence, o.captured_at,
-                    a.app_key, a.display_name, a.icon_key
-             FROM occurrences o
-             LEFT JOIN applications a ON a.app_key = o.app_key
-             WHERE o.entry_id = ?1
-             ORDER BY o.captured_at DESC",
-        )?;
-        let occ_rows = occ_stmt.query_map(params![entry.id.as_str()], |row| {
-            let id: String = row.get(0)?;
-            let method: String = row.get(1)?;
-            let confidence: String = row.get(2)?;
-            let captured_at: String = row.get(3)?;
-            let app_key: Option<String> = row.get(4)?;
-            let display_name: Option<String> = row.get(5)?;
-            let icon_key: Option<String> = row.get(6)?;
-            Ok((
-                id,
-                method,
-                confidence,
-                captured_at,
-                app_key,
-                display_name,
-                icon_key,
-            ))
-        })?;
-        for row in occ_rows {
-            let (id, method, confidence, captured_at, app_key, display_name, icon_key) = row?;
-            let app = match (app_key, display_name) {
-                (Some(k), Some(name)) => Some(SourceApp {
-                    app_key: k,
-                    display_name: name,
+            let occ_sql = format!(
+                "SELECT o.entry_id, o.id, o.method, o.confidence, o.captured_at,
+                        a.app_key, a.display_name, a.icon_key
+                 FROM occurrences o
+                 LEFT JOIN applications a ON a.app_key = o.app_key
+                 WHERE o.entry_id IN ({placeholders})
+                 ORDER BY o.captured_at DESC"
+            );
+            let mut occ_stmt = self.conn.prepare(&occ_sql)?;
+            let occ_rows =
+                occ_stmt.query_map(rusqlite::params_from_iter(id_params.iter()), |row| {
+                    let entry_id: String = row.get(0)?;
+                    let id: String = row.get(1)?;
+                    let method: String = row.get(2)?;
+                    let confidence: String = row.get(3)?;
+                    let captured_at: String = row.get(4)?;
+                    let app_key: Option<String> = row.get(5)?;
+                    let display_name: Option<String> = row.get(6)?;
+                    let icon_key: Option<String> = row.get(7)?;
+                    Ok((
+                        entry_id,
+                        id,
+                        method,
+                        confidence,
+                        captured_at,
+                        app_key,
+                        display_name,
+                        icon_key,
+                    ))
+                })?;
+            for row in occ_rows {
+                let (
+                    entry_id,
+                    id,
+                    method,
+                    confidence,
+                    captured_at,
+                    app_key,
+                    display_name,
                     icon_key,
-                }),
-                _ => None,
-            };
-            let parsed_time = DateTime::parse_from_rfc3339(&captured_at)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            entry.occurrences.push(Occurrence {
-                id,
-                entry_id: entry.id.clone(),
-                app,
-                method: SourceMethod::parse_str(&method),
-                confidence: SourceConfidence::parse_str(&confidence),
-                captured_at: parsed_time,
-            });
-        }
+                ) = row?;
+                let Some(&idx) = idx_by_id.get(&entry_id) else {
+                    continue;
+                };
+                let app = match (app_key, display_name) {
+                    (Some(k), Some(name)) => Some(SourceApp {
+                        app_key: k,
+                        display_name: name,
+                        icon_key,
+                    }),
+                    _ => None,
+                };
+                let parsed_time = DateTime::parse_from_rfc3339(&captured_at)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let eid = chunk[idx].id.clone();
+                chunk[idx].occurrences.push(Occurrence {
+                    id,
+                    entry_id: eid,
+                    app,
+                    method: SourceMethod::parse_str(&method),
+                    confidence: SourceConfidence::parse_str(&confidence),
+                    captured_at: parsed_time,
+                });
+            }
 
-        let mut cat_stmt = self.conn.prepare(
-            "SELECT category_id FROM category_memberships WHERE entry_id = ?1 ORDER BY category_id ASC",
-        )?;
-        let cat_rows =
-            cat_stmt.query_map(params![entry.id.as_str()], |row| row.get::<_, String>(0))?;
-        for cid in cat_rows {
-            entry.category_ids.push(cid?);
+            let cat_sql = format!(
+                "SELECT entry_id, category_id FROM category_memberships
+                 WHERE entry_id IN ({placeholders})
+                 ORDER BY category_id ASC"
+            );
+            let mut cat_stmt = self.conn.prepare(&cat_sql)?;
+            let cat_rows = cat_stmt
+                .query_map(rusqlite::params_from_iter(id_params.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+            for row in cat_rows {
+                let (entry_id, cid) = row?;
+                if let Some(&idx) = idx_by_id.get(&entry_id) {
+                    chunk[idx].category_ids.push(cid);
+                }
+            }
         }
 
         Ok(())
@@ -1584,5 +1631,127 @@ mod tests {
         storage.delete_custom_category(&c1.id).unwrap();
         let entry = storage.get_entry(&id).unwrap().unwrap();
         assert_eq!(entry.category_ids, vec![c2.id]);
+    }
+
+    #[test]
+    fn batch_hydrates_multiple_entries_with_reps_occurrences_and_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+
+        let empty = storage.query_entries(&EntryQuery::default()).unwrap();
+        assert!(empty.is_empty());
+
+        let c_alpha = storage
+            .create_custom_category("Alpha", "#1854B4", "tag")
+            .unwrap();
+        let c_beta = storage
+            .create_custom_category("Beta", "#047857", "code")
+            .unwrap();
+        let app1 = SourceApp {
+            app_key: "com.one".into(),
+            display_name: "App One".into(),
+            icon_key: None,
+        };
+        let app2 = SourceApp {
+            app_key: "com.two".into(),
+            display_name: "App Two".into(),
+            icon_key: None,
+        };
+
+        let base = Utc::now();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let text = format!("batch entry {i}");
+            let html = format!("<p>{text}</p>");
+            let reps = vec![
+                Representation::plain_text(&text),
+                Representation {
+                    format: "text/html".into(),
+                    payload: RepresentationPayload::Html { html },
+                },
+            ];
+            let hash = compute_payload_hash(ContentKind::Text, &reps);
+            let (id, _) = storage
+                .store_captured_entry(
+                    ContentKind::Text,
+                    &hash,
+                    &text,
+                    text.len(),
+                    1,
+                    text.len() as u64,
+                    false,
+                    base + Duration::seconds(i),
+                    reps,
+                    Some(&app1),
+                    SourceMethod::ClipboardOwner,
+                    SourceConfidence::Exact,
+                    true,
+                )
+                .unwrap();
+            ids.push(id);
+        }
+
+        // Add a second occurrence to entry 1 (making it newest and having 2 occurrences)
+        let text1 = "batch entry 1";
+        let reps1 = vec![
+            Representation::plain_text(text1),
+            Representation {
+                format: "text/html".into(),
+                payload: RepresentationPayload::Html {
+                    html: "<p>batch entry 1</p>".into(),
+                },
+            },
+        ];
+        let hash1 = compute_payload_hash(ContentKind::Text, &reps1);
+        let (_, dedup) = storage
+            .store_captured_entry(
+                ContentKind::Text,
+                &hash1,
+                text1,
+                text1.len(),
+                1,
+                text1.len() as u64,
+                false,
+                base + Duration::seconds(10),
+                reps1,
+                Some(&app2),
+                SourceMethod::ForegroundWindow,
+                SourceConfidence::Inferred,
+                true,
+            )
+            .unwrap();
+        assert!(dedup);
+
+        storage.add_entry_to_category(&ids[1], &c_beta.id).unwrap();
+        storage.add_entry_to_category(&ids[1], &c_alpha.id).unwrap();
+        storage.add_entry_to_category(&ids[2], &c_alpha.id).unwrap();
+
+        let entries = storage.query_entries(&EntryQuery::default()).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, ids[1]);
+        assert_eq!(entries[1].id, ids[2]);
+        assert_eq!(entries[2].id, ids[0]);
+
+        assert_eq!(entries[0].representations.len(), 2);
+        assert_eq!(entries[0].occurrences.len(), 2);
+        assert_eq!(
+            entries[0].occurrences[0].app.as_ref().unwrap().app_key,
+            "com.two"
+        );
+        assert_eq!(
+            entries[0].occurrences[1].app.as_ref().unwrap().app_key,
+            "com.one"
+        );
+        assert_eq!(entries[0].category_ids.len(), 2);
+        assert!(entries[0].category_ids.contains(&c_alpha.id));
+        assert!(entries[0].category_ids.contains(&c_beta.id));
+
+        assert_eq!(entries[1].representations.len(), 2);
+        assert_eq!(entries[1].occurrences.len(), 1);
+        assert_eq!(entries[1].category_ids, vec![c_alpha.id]);
+
+        assert_eq!(entries[2].representations.len(), 2);
+        assert_eq!(entries[2].occurrences.len(), 1);
+        assert!(entries[2].category_ids.is_empty());
     }
 }

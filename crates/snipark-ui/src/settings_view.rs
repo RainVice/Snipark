@@ -407,27 +407,35 @@ impl SettingsWindowView {
             settings.theme
         };
 
-        let new_cat_input =
-            cx.new(|cx| TextInput::new(t(locale, TextKey::CatNamePlaceholder), false, tm, cx));
+        let new_cat_input = cx.new(|cx| {
+            TextInput::new(
+                t(locale, TextKey::CatNamePlaceholder),
+                false,
+                tm,
+                window,
+                cx,
+            )
+        });
         let blacklist_input = cx.new(|cx| {
             TextInput::new(
                 t(locale, TextKey::SettingBlacklistPlaceholder),
                 false,
                 tm,
+                window,
                 cx,
             )
         });
         let endpoint_input = cx.new(|cx| {
-            let mut inp = TextInput::new("https://api.openai.com/v1", false, tm, cx);
-            inp.set_text(settings.translation.endpoint_url.clone(), cx);
+            let mut inp = TextInput::new("https://api.openai.com/v1", false, tm, window, cx);
+            inp.set_text(settings.translation.endpoint_url.clone(), window, cx);
             inp
         });
         let model_input = cx.new(|cx| {
-            let mut inp = TextInput::new("gpt-4o-mini", false, tm, cx);
-            inp.set_text(settings.translation.model.clone(), cx);
+            let mut inp = TextInput::new("gpt-4o-mini", false, tm, window, cx);
+            inp.set_text(settings.translation.model.clone(), window, cx);
             inp
         });
-        let api_key_input = cx.new(|cx| TextInput::new("sk-...", true, tm, cx));
+        let api_key_input = cx.new(|cx| TextInput::new("sk-...", true, tm, window, cx));
 
         let ws_obs = cx.observe(&workspace, move |this, ws_ent, cx| {
             let (loc, theme_mode, is_glass, has_adaptive) = {
@@ -489,14 +497,21 @@ impl SettingsWindowView {
         });
 
         let act_obs = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.recording_command.take().is_some() {
-                this.workspace.read(cx).resume_global_hotkeys();
-                cx.notify();
+            if !window.is_window_active() {
+                this.clear_input_compositions(window, cx);
+                if this.recording_command.take().is_some() {
+                    this.workspace.read(cx).resume_global_hotkeys();
+                    cx.notify();
+                }
             }
         });
 
         let ws_close = workspace.clone();
-        window.on_window_should_close(cx, move |_, cx| {
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.release_images(window, cx);
+            });
             cleanup_settings_window_closed(&ws_close, true, cx);
             true
         });
@@ -1072,16 +1087,48 @@ impl SettingsWindowView {
         cx.notify();
     }
 
-    fn is_any_input_composing_ime(&self, cx: &Context<Self>) -> bool {
-        self.new_cat_input.read(cx).is_composing_ime()
-            || self.blacklist_input.read(cx).is_composing_ime()
-            || self.endpoint_input.read(cx).is_composing_ime()
-            || self.model_input.read(cx).is_composing_ime()
-            || self.api_key_input.read(cx).is_composing_ime()
+    fn clear_input_compositions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_cat_input
+            .update(cx, |inp, cx| inp.clear_composition(window, cx));
+        self.blacklist_input
+            .update(cx, |inp, cx| inp.clear_composition(window, cx));
+        self.endpoint_input
+            .update(cx, |inp, cx| inp.clear_composition(window, cx));
+        self.model_input
+            .update(cx, |inp, cx| inp.clear_composition(window, cx));
+        self.api_key_input
+            .update(cx, |inp, cx| inp.clear_composition(window, cx));
+    }
+
+    fn release_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop_render_image(&mut self.window_glass_img, Some(window), cx);
+        if let Some((_, frame)) = self.preview_cache.take() {
+            cx.drop_image(frame.backdrop_image, Some(window));
+            if let Some(img) = frame.panel_glass_image {
+                cx.drop_image(img, Some(window));
+            }
+            if let Some(img) = frame.bubble_glass_image {
+                cx.drop_image(img, Some(window));
+            }
+        }
+    }
+
+    fn is_any_input_composing_ime(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.new_cat_input.read(cx).is_focused_composing_ime(window)
+            || self
+                .blacklist_input
+                .read(cx)
+                .is_focused_composing_ime(window)
+            || self
+                .endpoint_input
+                .read(cx)
+                .is_focused_composing_ime(window)
+            || self.model_input.read(cx).is_focused_composing_ime(window)
+            || self.api_key_input.read(cx).is_focused_composing_ime(window)
     }
 
     fn on_dismiss_action(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_any_input_composing_ime(cx) {
+        if self.is_any_input_composing_ime(window, cx) {
             cx.propagate();
             return;
         }
@@ -1090,17 +1137,19 @@ impl SettingsWindowView {
             cx.notify();
             return;
         }
+        self.release_images(window, cx);
         cleanup_settings_window_closed(&self.workspace, true, cx);
         window.remove_window();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_any_input_composing_ime(cx) {
+        if self.is_any_input_composing_ime(window, cx) {
             return;
         }
         let ks = &event.keystroke;
         let Some(cmd) = self.recording_command.clone() else {
             if ks.key == "escape" {
+                self.release_images(window, cx);
                 cleanup_settings_window_closed(&self.workspace, true, cx);
                 window.remove_window();
                 cx.stop_propagation();
@@ -3395,6 +3444,7 @@ impl Render for SettingsWindowView {
                         .pr(px(6.0))
                         .child(render_mac_traffic_lights(
                             self.workspace.clone(),
+                            cx.entity().downgrade(),
                             theme,
                             is_window_active,
                         )),
@@ -3692,6 +3742,7 @@ impl Render for SettingsWindowView {
 #[cfg(not(target_os = "macos"))]
 fn render_mac_traffic_lights(
     workspace: Entity<WorkspaceModel>,
+    weak_view: gpui::WeakEntity<SettingsWindowView>,
     theme: ThemeTokens,
     window_active: bool,
 ) -> AnyElement {
@@ -3737,6 +3788,9 @@ fn render_mac_traffic_lights(
                     s.bg(rgb(0xFF5F57)).border_color(rgba(0xE0443E99))
                 })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let _ = weak_view.update(cx, |this, cx| {
+                        this.release_images(window, cx);
+                    });
                     cleanup_settings_window_closed(&close_ws, true, cx);
                     window.remove_window();
                 })
