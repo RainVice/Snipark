@@ -28,10 +28,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown,
-    MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4,
+    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
@@ -179,9 +180,15 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 }
 
 fn part_path_for(output_path: &Path) -> PathBuf {
-    let mut name = output_path.as_os_str().to_os_string();
-    name.push(".part");
-    PathBuf::from(name)
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    match output_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => parent.join(format!("{stem}.part.{ext}")),
+        _ => parent.join(format!("{stem}.part.mp4")),
+    }
 }
 
 struct WasapiCapture {
@@ -345,20 +352,30 @@ fn run_windows_mp4_session(
     let fps = config.fps.clamp(15, 60);
     let bitrate = estimate_mp4_bitrate_bps(out_w, out_h, fps, config.mp4_quality);
 
-    let setup = setup_sink_writer(
-        &part_path,
-        out_w,
-        out_h,
-        fps,
-        bitrate,
-        config.record_mic || config.record_system_audio,
-    );
-    let (writer, video_stream, audio_stream) = match setup {
+    let enable_audio = config.record_mic || config.record_system_audio;
+    let init_writer = |hw: bool| -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
+        let _ = fs::remove_file(&part_path);
+        let (writer, video_stream, audio_stream) =
+            setup_sink_writer(&part_path, out_w, out_h, fps, bitrate, enable_audio, hw)?;
+        // SAFETY: Begins Media Foundation SinkWriter session after streams & input types are configured.
+        unsafe { writer.BeginWriting() }
+            .map_err(|e| format!("IMFSinkWriter::BeginWriting failed: {e}"))?;
+        Ok((writer, video_stream, audio_stream))
+    };
+
+    let (writer, video_stream, audio_stream) = match init_writer(true) {
         Ok(v) => v,
-        Err(err) => {
-            let _ = fs::remove_file(&part_path);
-            let _ = ready_tx.send(Err(err.clone()));
-            return Err(err);
+        Err(hw_err) => {
+            eprintln!("snipark: MF hardware SinkWriter failed ({hw_err}); retrying software MFT");
+            match init_writer(false) {
+                Ok(v) => v,
+                Err(sw_err) => {
+                    let _ = fs::remove_file(&part_path);
+                    let err = format!("{sw_err} (hw: {hw_err})");
+                    let _ = ready_tx.send(Err(err.clone()));
+                    return Err(err);
+                }
+            }
         }
     };
 
@@ -384,14 +401,6 @@ fn run_windows_mp4_session(
     } else {
         None
     };
-
-    // SAFETY: Begins Media Foundation SinkWriter session after streams & input types are configured.
-    if let Err(e) = unsafe { writer.BeginWriting() } {
-        let err = format!("IMFSinkWriter::BeginWriting failed: {e}");
-        let _ = fs::remove_file(&part_path);
-        let _ = ready_tx.send(Err(err.clone()));
-        return Err(err);
-    }
 
     let _ = ready_tx.send(Ok(()));
     control.set_phase(RecordingPhase::Recording);
@@ -663,6 +672,7 @@ fn setup_sink_writer(
     fps: u32,
     bitrate: u32,
     enable_audio: bool,
+    hardware_transforms: bool,
 ) -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
     let wide_url: Vec<u16> = part_path
         .as_os_str()
@@ -674,7 +684,13 @@ fn setup_sink_writer(
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
         let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
-        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        attrs
+            .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
+            .map_err(|e| format!("Set MF_TRANSCODE_CONTAINERTYPE failed: {e}"))?;
+        let _ = attrs.SetUINT32(
+            &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            u32::from(hardware_transforms),
+        );
 
         let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, &attrs)
             .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
@@ -871,4 +887,27 @@ fn query_cursor_phys() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut pt) }
         .is_ok()
         .then_some((pt.x, pt.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::part_path_for;
+    use std::path::Path;
+
+    #[test]
+    fn part_path_preserves_mp4_extension() {
+        let out = Path::new("C:\\Videos\\Snipark-20261229.mp4");
+        let part = part_path_for(out);
+        assert_eq!(
+            part.extension().and_then(|e| e.to_str()),
+            Some("mp4"),
+            "Media Foundation requires .mp4 extension on temp recording path"
+        );
+        assert_ne!(part, out);
+        assert!(
+            part.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".part.mp4"))
+        );
+    }
 }

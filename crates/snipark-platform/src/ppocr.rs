@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn installed_pack_bytes(models_root: &Path, pack: &OcrModelPack) -> Option<u64> {
     let pack_dir = pack.pack_dir(models_root);
@@ -41,8 +42,11 @@ fn build_download_agent() -> Agent {
         .tls_config(tls)
         .user_agent("Snipark/0.1")
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_recv_body(None)
         .build()
         .new_agent()
 }
@@ -65,11 +69,16 @@ fn download_file_verified(ctx: DownloadFileCtx<'_>) -> Result<u64, String> {
         fs::create_dir_all(parent).map_err(|e| format!("create model dir failed: {e}"))?;
     }
 
-    let resp = ctx
-        .agent
-        .get(ctx.spec.url)
-        .call()
-        .map_err(|e| format!("download request failed: {e}"))?;
+    let resp = ctx.agent.get(ctx.spec.url).call().map_err(|e| {
+        if ctx.cancel.load(Ordering::Acquire) {
+            "cancelled".to_string()
+        } else {
+            format!("download request failed: {e}")
+        }
+    })?;
+    if ctx.cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let status = resp.status().as_u16();
     if status != 200 {
         return Err(format!("download failed with HTTP {status}"));
@@ -82,6 +91,7 @@ fn download_file_verified(ctx: DownloadFileCtx<'_>) -> Result<u64, String> {
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut written = 0u64;
     let mut last_emit = Instant::now();
+    let mut consecutive_timeouts = 0u8;
 
     loop {
         if ctx.cancel.load(Ordering::Acquire) {
@@ -89,9 +99,38 @@ fn download_file_verified(ctx: DownloadFileCtx<'_>) -> Result<u64, String> {
             let _ = fs::remove_file(ctx.dest_path);
             return Err("cancelled".into());
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("read download stream failed: {e}"))?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => {
+                consecutive_timeouts = 0;
+                n
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if ctx.cancel.load(Ordering::Acquire) {
+                    drop(file);
+                    let _ = fs::remove_file(ctx.dest_path);
+                    return Err("cancelled".into());
+                }
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                if consecutive_timeouts <= 1 {
+                    continue;
+                }
+                drop(file);
+                let _ = fs::remove_file(ctx.dest_path);
+                return Err("download timed out while reading response".into());
+            }
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(ctx.dest_path);
+                return Err(if ctx.cancel.load(Ordering::Acquire) {
+                    "cancelled".into()
+                } else {
+                    format!("read download stream failed: {e}")
+                });
+            }
+        };
         if n == 0 {
             break;
         }
@@ -145,7 +184,8 @@ fn download_files_to_pack_dir(
 ) -> Result<u64, String> {
     let base_dir = models_root.join("ppocrv6");
     fs::create_dir_all(&base_dir).map_err(|e| format!("create models root failed: {e}"))?;
-    let tmp_dir = base_dir.join(format!(".tmp-{pack_id}"));
+    let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = base_dir.join(format!(".tmp-{pack_id}-{seq}"));
     let final_dir = base_dir.join(pack_id);
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("create temp pack dir failed: {e}"))?;

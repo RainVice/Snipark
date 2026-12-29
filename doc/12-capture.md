@@ -18,12 +18,12 @@ M4 只跑图片契约测试。以下任务在 M7 实现。截图作为独立生�
 
 性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。
 
-### 当前实现状态（D36–D42，2026-12-29 · 待双平台真机复测）
+### 当前实现状态（D36–D43，2026-12-29 · 待双平台真机复测）
 
 * **默认全局快捷键：** Windows 默认 `Ctrl+1` 截图 / `Ctrl+2` 贴剪贴板；**macOS 默认 `Ctrl+Shift+1`（`⌃⇧1`）截图 / `Ctrl+Shift+2`（`⌃⇧2`）贴剪贴板**（避开系统 Mission Control `⌃1`/`⌃2` 切换桌面冲突），两端可在设置页「热键」改绑；托盘菜单与主面板顶栏均提供截图入口。
 * **模块结构（三向零耦合）：**
   * `snipark-capture` 纯核心（零 UI/DB/OS 句柄，零 `#[allow(clippy::too_many_arguments)]`），新增 `ocr_model.rs`（`PP-OCRv6` 模型元数据与校验规格）与 `recording.rs`（尺寸缩放/偶数对齐、码率估算、点击波纹与鼠标叠加、有界帧队列、流式 `GifStreamEncoder`）。
-  * `crates/snipark-ui/src/capture/` 拆分为：`controller.rs`（生命周期与窗口协调）、`ocr_window.rs`（独立液态玻璃「上源图 + 下识别文字」OCR 结果窗）、`record_hud_view.rs`（液态玻璃录制边框、控制条与录后确认弹窗）、`shared_annotation.rs`（蒙层与贴图共用标注草稿/行内文字/绘制/图标原语）、`scroll_runner.rs`（长截图采集线程、`ScrollWorkerControl` 与权限提示窗 `PermissionPromptView`）、`overlay_view/{mod, session, input, docks, canvas}.rs`、`pin_view.rs`、`scroll_hud_view.rs`。
+  * `crates/snipark-ui/src/capture/` 拆分为：`controller.rs`（生命周期与窗口协调）、`ocr_window.rs`（独立液态玻璃「上源图 + 下识别文字」OCR 结果窗）、`record_hud_view.rs`（液态玻璃录制边框、带下拉列表的控制条与录后确认/错误弹窗）、`shared_annotation.rs`（蒙层与贴图共用标注草稿/行内文字/绘制/图标原语）、`scroll_runner.rs`（长截图采集线程、`ScrollWorkerControl` 与权限提示窗 `PermissionPromptView`）、`overlay_view/{mod, session, input, docks, canvas}.rs`、`pin_view.rs`、`scroll_hud_view.rs`。
   * `crates/snipark-platform/src/{macos_common, macos_capture, macos_ocr, macos_record, win_common, windows_capture, windows_ocr, windows_record, ppocr}.rs`：统一公共系统 FFI 与显式 `// SAFETY:` 契约。
 * **macOS 零跳窗、零闪动、Retina 精度与内存安全：**
   * **抗 Space 跳转与全屏无菜单栏下移：** 桌面端以 `gpui::WindowingRequest::Headless` 启动（`Accessory` 策略，零 Dock 图标）；截图蒙层、编辑器、贴图、独立 OCR 窗、长截图/录屏框与工具条在 macOS 均以 `show: false, focus: false` 隐身建窗，蒙层剥离 `NonactivatingPanel` 并设为 `NSWindowStyleMask::Borderless` + `CGShieldingWindowLevel (1000)` + `NSWindowAnimationBehavior::None` + `setHasShadow(false)` + `setHidesOnDeactivate(false)` + `NSWindowSharingType::None` + `CanJoinAllSpaces | FullScreenAuxiliary | Stationary | IgnoresCycle`，定位完成后显窗并恢复 `makeFirstResponder(Some(view))`（零 24–38pt 菜单栏下移、零 Space 切换、零首键失灵）。

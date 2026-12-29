@@ -1048,6 +1048,13 @@ impl SettingsWindowView {
         let total = snipark_capture::pack_for_engine(choice)
             .map(|p| p.total_bytes)
             .unwrap_or(0);
+        let next_epoch = self
+            .model_download_epoch
+            .get(&choice)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.model_download_epoch.insert(choice, next_epoch);
         let cancel = Arc::new(AtomicBool::new(false));
         self.model_download_cancel.insert(choice, cancel.clone());
         self.model_download_state.insert(
@@ -1087,6 +1094,9 @@ impl SettingsWindowView {
                 match done_rx.try_recv() {
                     Ok(Ok(bytes)) => {
                         let _ = view_weak.update(cx, |this, cx| {
+                            if this.model_download_epoch.get(&choice).copied() != Some(next_epoch) {
+                                return;
+                            }
                             this.model_download_cancel.remove(&choice);
                             this.model_download_state
                                 .insert(choice, OcrModelInstallState::Installed { bytes });
@@ -1099,6 +1109,9 @@ impl SettingsWindowView {
                     }
                     Ok(Err(err)) => {
                         let _ = view_weak.update(cx, |this, cx| {
+                            if this.model_download_epoch.get(&choice).copied() != Some(next_epoch) {
+                                return;
+                            }
                             this.model_download_cancel.remove(&choice);
                             if err == "cancelled" {
                                 this.model_download_state.remove(&choice);
@@ -1112,8 +1125,13 @@ impl SettingsWindowView {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         let (dl, tot) = progress.lock().map(|g| *g).unwrap_or((0, total));
-                        let ok = view_weak
+                        let still_active = view_weak
                             .update(cx, |this, cx| {
+                                if this.model_download_epoch.get(&choice).copied()
+                                    != Some(next_epoch)
+                                {
+                                    return false;
+                                }
                                 this.model_download_state.insert(
                                     choice,
                                     OcrModelInstallState::Downloading {
@@ -1122,14 +1140,18 @@ impl SettingsWindowView {
                                     },
                                 );
                                 cx.notify();
+                                true
                             })
-                            .is_ok();
-                        if !ok {
+                            .unwrap_or(false);
+                        if !still_active {
                             break;
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = view_weak.update(cx, |this, cx| {
+                            if this.model_download_epoch.get(&choice).copied() != Some(next_epoch) {
+                                return;
+                            }
                             this.model_download_cancel.remove(&choice);
                             this.model_download_state.remove(&choice);
                             cx.notify();
@@ -1158,6 +1180,8 @@ impl SettingsWindowView {
                 TextKey::SettingOcrEngineSystemDesc,
                 "ocr-eng-system",
                 "ocr-dl-system",
+                "ocr-cancel-system",
+                "ocr-retry-system",
                 "ocr-rm-system",
             ),
             (
@@ -1166,6 +1190,8 @@ impl SettingsWindowView {
                 TextKey::SettingOcrEnginePpTinyDesc,
                 "ocr-eng-tiny",
                 "ocr-dl-tiny",
+                "ocr-cancel-tiny",
+                "ocr-retry-tiny",
                 "ocr-rm-tiny",
             ),
             (
@@ -1174,6 +1200,8 @@ impl SettingsWindowView {
                 TextKey::SettingOcrEnginePpSmallDesc,
                 "ocr-eng-small",
                 "ocr-dl-small",
+                "ocr-cancel-small",
+                "ocr-retry-small",
                 "ocr-rm-small",
             ),
             (
@@ -1182,12 +1210,14 @@ impl SettingsWindowView {
                 TextKey::SettingOcrEnginePpMediumDesc,
                 "ocr-eng-medium",
                 "ocr-dl-medium",
+                "ocr-cancel-medium",
+                "ocr-retry-medium",
                 "ocr-rm-medium",
             ),
         ];
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(specs.len());
-        for (choice, title_key, desc_key, row_id, act_id, rm_id) in specs {
+        for (choice, title_key, desc_key, row_id, act_id, cancel_id, retry_id, rm_id) in specs {
             let install_state = if let Some(s) = self.model_download_state.get(&choice) {
                 s.clone()
             } else if let Some(m) = manager.as_ref() {
@@ -1247,18 +1277,28 @@ impl SettingsWindowView {
                                     )),
                             )
                             .child(subtle_button(
-                                act_id,
+                                cancel_id,
                                 t(locale, TextKey::SettingOcrModelCancelBtn),
                                 true,
                                 None,
                                 Some(theme.divider),
                                 theme,
                                 move |_, cx| {
-                                    view_act.update(cx, |this, _| {
-                                        if let Some(flag) = this.model_download_cancel.get(&choice)
+                                    view_act.update(cx, |this, cx| {
+                                        if let Some(flag) =
+                                            this.model_download_cancel.remove(&choice)
                                         {
                                             flag.store(true, Ordering::Release);
                                         }
+                                        let next_ep = this
+                                            .model_download_epoch
+                                            .get(&choice)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .wrapping_add(1);
+                                        this.model_download_epoch.insert(choice, next_ep);
+                                        this.model_download_state.remove(&choice);
+                                        cx.notify();
                                     });
                                 },
                             ))
@@ -1298,6 +1338,18 @@ impl SettingsWindowView {
                                         }
                                     });
                                     view_rm.update(cx, |this, cx| {
+                                        if let Some(flag) =
+                                            this.model_download_cancel.remove(&choice)
+                                        {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                        let next_ep = this
+                                            .model_download_epoch
+                                            .get(&choice)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .wrapping_add(1);
+                                        this.model_download_epoch.insert(choice, next_ep);
                                         this.model_download_state.remove(&choice);
                                         cx.notify();
                                     });
@@ -1318,7 +1370,7 @@ impl SettingsWindowView {
                                 .child(err.clone()),
                         )
                         .child(subtle_button(
-                            act_id,
+                            retry_id,
                             t(locale, TextKey::SettingOcrModelRetryBtn),
                             true,
                             Some(Icon::Refresh),
@@ -1482,26 +1534,89 @@ impl SettingsWindowView {
             }
         };
 
-        let cycle_row = |id: &'static str,
-                         title: &'static str,
-                         value: String,
-                         on_click: Rc<dyn Fn(&mut gpui::App)>| {
-            card_control_row(
-                theme,
-                title,
-                subtle_button(
-                    id,
-                    value,
-                    true,
-                    None,
-                    Some(theme.divider),
-                    theme,
-                    move |_, cx| {
-                        on_click(cx);
-                    },
+        let dropdown_anchors = self.dropdown_anchors.clone();
+        let open_dd_id = self.open_dropdown.as_ref().map(|d| d.id);
+        let view_dd = cx.entity();
+        let dropdown_row = |id: &'static str,
+                            title: &'static str,
+                            value: String,
+                            options: Vec<super::DropdownOption>| {
+            let anchors_measure = dropdown_anchors.clone();
+            let is_open = open_dd_id == Some(id);
+            let view_toggle = view_dd.clone();
+            let trigger = div()
+                .id(id)
+                .relative()
+                .min_w(px(124.0))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(if is_open {
+                    theme.accent_soft
+                } else {
+                    theme.chip_bg
+                })
+                .border_1()
+                .border_color(if is_open { theme.accent } else { theme.divider })
+                .hover(|s| s.bg(theme.row_hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    let opts = options
+                        .iter()
+                        .map(|o| super::DropdownOption {
+                            id: o.id.clone(),
+                            label: o.label.clone(),
+                            selected: o.selected,
+                            on_select: o.on_select.clone(),
+                        })
+                        .collect();
+                    view_toggle.update(cx, |this, cx| {
+                        if this.open_dropdown.as_ref().is_some_and(|d| d.id == id) {
+                            this.open_dropdown = None;
+                        } else {
+                            this.open_dropdown =
+                                Some(super::OpenSettingsDropdown { id, options: opts });
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            anchors_measure.borrow_mut().insert(
+                                id,
+                                snipark_domain::Rect::new(
+                                    bounds.origin.x.as_f32(),
+                                    bounds.origin.y.as_f32(),
+                                    bounds.size.width.as_f32(),
+                                    bounds.size.height.as_f32(),
+                                ),
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
                 )
-                .into_any_element(),
-            )
+                .child(div().whitespace_nowrap().child(value))
+                .child(icon(
+                    if is_open {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    12.0,
+                    theme.text_secondary,
+                ));
+            card_control_row(theme, title, trigger.into_any_element())
         };
 
         let gif_edge_str = if rec.gif_max_edge == 0 {
@@ -1524,15 +1639,187 @@ impl SettingsWindowView {
             Mp4Quality::High => t(locale, TextKey::RecordQualityHigh).to_string(),
         };
 
-        let next_scale = |cur: RecordingScale| match cur {
-            RecordingScale::Half => RecordingScale::Logical,
-            RecordingScale::Logical => RecordingScale::Native,
-            RecordingScale::Native => RecordingScale::Half,
-        };
+        let scale_choices = [
+            RecordingScale::Half,
+            RecordingScale::Logical,
+            RecordingScale::Native,
+        ];
+
+        let gif_fps_opts = GIF_FPS_OPTIONS
+            .into_iter()
+            .map(|fps| {
+                let c = cfg_g_fps.clone();
+                super::DropdownOption {
+                    id: format!("opt-gif-fps-{fps}"),
+                    label: t_args(locale, TextKey::RecordFpsChip, &[("fps", &fps.to_string())]),
+                    selected: rec.gif_fps == fps,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.gif_fps = fps, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let gif_scale_opts = scale_choices
+            .into_iter()
+            .map(|sc| {
+                let c = cfg_g_scale.clone();
+                super::DropdownOption {
+                    id: format!("opt-gif-scale-{sc:?}"),
+                    label: scale_label(sc).to_string(),
+                    selected: rec.gif_scale == sc,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.gif_scale = sc, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let gif_edge_opts = GIF_MAX_EDGE_OPTIONS
+            .into_iter()
+            .map(|edge| {
+                let c = cfg_g_edge.clone();
+                let label = if edge == 0 {
+                    t(locale, TextKey::RecordDurationUnlimited).to_string()
+                } else {
+                    t_args(
+                        locale,
+                        TextKey::RecordMaxEdgeChip,
+                        &[("px", &edge.to_string())],
+                    )
+                };
+                super::DropdownOption {
+                    id: format!("opt-gif-edge-{edge}"),
+                    label,
+                    selected: rec.gif_max_edge == edge,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.gif_max_edge = edge, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let gif_secs_opts = GIF_MAX_SECS_OPTIONS
+            .into_iter()
+            .map(|secs| {
+                let c = cfg_g_sec.clone();
+                super::DropdownOption {
+                    id: format!("opt-gif-secs-{secs}"),
+                    label: dur_label(secs),
+                    selected: rec.gif_max_secs == secs,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.gif_max_secs = secs, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let gif_mb_opts = GIF_MAX_MB_OPTIONS
+            .into_iter()
+            .map(|mb| {
+                let c = cfg_g_mb.clone();
+                let label = if mb == 0 {
+                    t(locale, TextKey::RecordDurationUnlimited).to_string()
+                } else {
+                    format!("{mb} MB")
+                };
+                super::DropdownOption {
+                    id: format!("opt-gif-mb-{mb}"),
+                    label,
+                    selected: rec.gif_max_mb == mb,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.gif_max_mb = mb, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let mp4_fps_opts = MP4_FPS_OPTIONS
+            .into_iter()
+            .map(|fps| {
+                let c = cfg_m_fps.clone();
+                super::DropdownOption {
+                    id: format!("opt-mp4-fps-{fps}"),
+                    label: t_args(locale, TextKey::RecordFpsChip, &[("fps", &fps.to_string())]),
+                    selected: rec.mp4_fps == fps,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.mp4_fps = fps, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let mp4_scale_opts = scale_choices
+            .into_iter()
+            .map(|sc| {
+                let c = cfg_m_scale.clone();
+                super::DropdownOption {
+                    id: format!("opt-mp4-scale-{sc:?}"),
+                    label: scale_label(sc).to_string(),
+                    selected: rec.mp4_scale == sc,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.mp4_scale = sc, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let mp4_q_opts = [Mp4Quality::Low, Mp4Quality::Standard, Mp4Quality::High]
+            .into_iter()
+            .map(|q| {
+                let c = cfg_m_q.clone();
+                let label = match q {
+                    Mp4Quality::Low => t(locale, TextKey::RecordQualityLow).to_string(),
+                    Mp4Quality::Standard => t(locale, TextKey::RecordQualityStandard).to_string(),
+                    Mp4Quality::High => t(locale, TextKey::RecordQualityHigh).to_string(),
+                };
+                super::DropdownOption {
+                    id: format!("opt-mp4-q-{q:?}"),
+                    label,
+                    selected: rec.mp4_quality == q,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.mp4_quality = q, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+
+        let mp4_secs_opts = MP4_MAX_SECS_OPTIONS
+            .into_iter()
+            .map(|secs| {
+                let c = cfg_m_sec.clone();
+                super::DropdownOption {
+                    id: format!("opt-mp4-secs-{secs}"),
+                    label: dur_label(secs),
+                    selected: rec.mp4_max_secs == secs,
+                    on_select: Rc::new(move |cx| {
+                        c.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.record.mp4_max_secs = secs, false, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
 
         let rows = vec![
             format_row,
-            cycle_row(
+            dropdown_row(
                 "rec-opt-gif-fps",
                 t(locale, TextKey::SettingRecordGifFps),
                 t_args(
@@ -1540,75 +1827,33 @@ impl SettingsWindowView {
                     TextKey::RecordFpsChip,
                     &[("fps", &rec.gif_fps.to_string())],
                 ),
-                Rc::new(move |cx| {
-                    cfg_g_fps.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.gif_fps;
-                        let idx = GIF_FPS_OPTIONS.iter().position(|&v| v == cur).unwrap_or(0);
-                        let nxt = GIF_FPS_OPTIONS[(idx + 1) % GIF_FPS_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.gif_fps = nxt, false, cx);
-                    });
-                }),
+                gif_fps_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-gif-scale",
                 t(locale, TextKey::SettingRecordGifScale),
                 scale_label(rec.gif_scale).to_string(),
-                Rc::new(move |cx| {
-                    cfg_g_scale.update(cx, |cfg, cx| {
-                        let nxt = next_scale(cfg.settings.capture.record.gif_scale);
-                        cfg.update_setting(|s| s.capture.record.gif_scale = nxt, false, cx);
-                    });
-                }),
+                gif_scale_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-gif-edge",
                 t(locale, TextKey::SettingRecordGifMaxEdge),
                 gif_edge_str,
-                Rc::new(move |cx| {
-                    cfg_g_edge.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.gif_max_edge;
-                        let idx = GIF_MAX_EDGE_OPTIONS
-                            .iter()
-                            .position(|&v| v == cur)
-                            .unwrap_or(0);
-                        let nxt = GIF_MAX_EDGE_OPTIONS[(idx + 1) % GIF_MAX_EDGE_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.gif_max_edge = nxt, false, cx);
-                    });
-                }),
+                gif_edge_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-gif-secs",
                 t(locale, TextKey::SettingRecordGifMaxSecs),
                 dur_label(rec.gif_max_secs),
-                Rc::new(move |cx| {
-                    cfg_g_sec.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.gif_max_secs;
-                        let idx = GIF_MAX_SECS_OPTIONS
-                            .iter()
-                            .position(|&v| v == cur)
-                            .unwrap_or(0);
-                        let nxt = GIF_MAX_SECS_OPTIONS[(idx + 1) % GIF_MAX_SECS_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.gif_max_secs = nxt, false, cx);
-                    });
-                }),
+                gif_secs_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-gif-mb",
                 t(locale, TextKey::SettingRecordGifMaxMb),
                 gif_mb_str,
-                Rc::new(move |cx| {
-                    cfg_g_mb.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.gif_max_mb;
-                        let idx = GIF_MAX_MB_OPTIONS
-                            .iter()
-                            .position(|&v| v == cur)
-                            .unwrap_or(0);
-                        let nxt = GIF_MAX_MB_OPTIONS[(idx + 1) % GIF_MAX_MB_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.gif_max_mb = nxt, false, cx);
-                    });
-                }),
+                gif_mb_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-mp4-fps",
                 t(locale, TextKey::SettingRecordMp4Fps),
                 t_args(
@@ -1616,56 +1861,25 @@ impl SettingsWindowView {
                     TextKey::RecordFpsChip,
                     &[("fps", &rec.mp4_fps.to_string())],
                 ),
-                Rc::new(move |cx| {
-                    cfg_m_fps.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.mp4_fps;
-                        let idx = MP4_FPS_OPTIONS.iter().position(|&v| v == cur).unwrap_or(0);
-                        let nxt = MP4_FPS_OPTIONS[(idx + 1) % MP4_FPS_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.mp4_fps = nxt, false, cx);
-                    });
-                }),
+                mp4_fps_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-mp4-scale",
                 t(locale, TextKey::SettingRecordMp4Scale),
                 scale_label(rec.mp4_scale).to_string(),
-                Rc::new(move |cx| {
-                    cfg_m_scale.update(cx, |cfg, cx| {
-                        let nxt = next_scale(cfg.settings.capture.record.mp4_scale);
-                        cfg.update_setting(|s| s.capture.record.mp4_scale = nxt, false, cx);
-                    });
-                }),
+                mp4_scale_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-mp4-q",
                 t(locale, TextKey::SettingRecordMp4Quality),
                 mp4_q_str,
-                Rc::new(move |cx| {
-                    cfg_m_q.update(cx, |cfg, cx| {
-                        let nxt = match cfg.settings.capture.record.mp4_quality {
-                            Mp4Quality::Low => Mp4Quality::Standard,
-                            Mp4Quality::Standard => Mp4Quality::High,
-                            Mp4Quality::High => Mp4Quality::Low,
-                        };
-                        cfg.update_setting(|s| s.capture.record.mp4_quality = nxt, false, cx);
-                    });
-                }),
+                mp4_q_opts,
             ),
-            cycle_row(
+            dropdown_row(
                 "rec-opt-mp4-secs",
                 t(locale, TextKey::SettingRecordMp4MaxSecs),
                 dur_label(rec.mp4_max_secs),
-                Rc::new(move |cx| {
-                    cfg_m_sec.update(cx, |cfg, cx| {
-                        let cur = cfg.settings.capture.record.mp4_max_secs;
-                        let idx = MP4_MAX_SECS_OPTIONS
-                            .iter()
-                            .position(|&v| v == cur)
-                            .unwrap_or(0);
-                        let nxt = MP4_MAX_SECS_OPTIONS[(idx + 1) % MP4_MAX_SECS_OPTIONS.len()];
-                        cfg.update_setting(|s| s.capture.record.mp4_max_secs = nxt, false, cx);
-                    });
-                }),
+                mp4_secs_opts,
             ),
             toggle_card_row(
                 "toggle-rec-cursor",

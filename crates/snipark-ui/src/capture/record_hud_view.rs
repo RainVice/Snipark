@@ -1,9 +1,12 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, ObjectFit,
-    Render, RenderImage, SharedString, Window, div, img, prelude::*, px, rgb, rgba,
+    AnimationExt, App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
+    ObjectFit, Render, RenderImage, SharedString, SpringAnimation, Window, canvas, div, img,
+    prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
     PixelBuffer, RecordingControl, RecordingPhase, RecordingStopReason, RecordingSummary,
@@ -14,6 +17,10 @@ use snipark_domain::{
     RecordingFormat, RecordingScale, RecordingSettings, Rect, ResolvedLocale, ThemeMode,
 };
 use snipark_i18n::{TextKey, t, t_args};
+use snipark_platform::{
+    is_macos, is_windows, native_window_logical_origin, position_floating_window,
+    prefers_reduced_motion,
+};
 
 use crate::capture::controller::CaptureCoordinator;
 use crate::capture::overlay_view::EDITOR_GLASS_PAD;
@@ -24,15 +31,37 @@ use crate::shared::glass_controls::{
     synthetic_fallback_backdrop,
 };
 use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{SPRING_POPOVER_ENTER, spring_for_motion};
 use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_CARD, RADIUS_CHIP, ThemeTokens};
 use crate::shared::ui_kit::{
-    BannerTone, SolidButtonTone, attach_window_drag, format_keycap_label, simple_tooltip,
-    simple_tooltip_with_shortcut, solid_button, status_banner, subtle_button,
+    BannerTone, SolidButtonTone, attach_window_drag, format_keycap_label, raw_window_handle_of,
+    simple_tooltip, simple_tooltip_with_shortcut, solid_button, status_banner, subtle_button,
 };
 
 pub const RECORD_TOOLBAR_PILL_H: f32 = 46.0;
+const RECORD_MENU_ROW_H: f32 = 30.0;
+const RECORD_MENU_PAD_Y: f32 = 5.0;
+const RECORD_MENU_GAP: f32 = 2.0;
+const RECORD_MENU_ANCHOR_GAP: f32 = 8.0;
 const RESULT_CARD_W: f32 = 432.0;
 const RESULT_CARD_H: f32 = 248.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordHudMenu {
+    Fps,
+    Scale,
+    QualityOrEdge,
+}
+
+impl RecordHudMenu {
+    fn slot(self) -> usize {
+        match self {
+            Self::Fps => 0,
+            Self::Scale => 1,
+            Self::QualityOrEdge => 2,
+        }
+    }
+}
 
 pub fn compute_record_toolbar_pill_size(
     locale: ResolvedLocale,
@@ -40,8 +69,8 @@ pub fn compute_record_toolbar_pill_size(
 ) -> (f32, f32) {
     let w = match phase {
         RecordingPhase::Preparing => match locale {
-            ResolvedLocale::ZhCn => 664.0,
-            ResolvedLocale::EnUs => 692.0,
+            ResolvedLocale::ZhCn => 712.0,
+            ResolvedLocale::EnUs => 740.0,
         },
         RecordingPhase::Countdown => 260.0,
         RecordingPhase::Recording | RecordingPhase::Paused => 360.0,
@@ -94,6 +123,9 @@ pub struct RecordToolbarConfig {
     pub coordinator: Entity<CaptureCoordinator>,
     pub control: Arc<RecordingControl>,
     pub initial_settings: RecordingSettings,
+    pub anchor_win_rect: Rect,
+    pub display_logical: Rect,
+    pub scale_factor: f32,
     pub locale: ResolvedLocale,
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
@@ -105,11 +137,18 @@ pub struct RecordToolbarView {
     coordinator: Entity<CaptureCoordinator>,
     control: Arc<RecordingControl>,
     pub settings: RecordingSettings,
+    anchor_win_rect: Rect,
+    display_logical: Rect,
+    scale_factor: f32,
     locale: ResolvedLocale,
     theme_mode: ThemeMode,
     glass: GlassSettings,
     backdrop: Option<Arc<PixelBuffer>>,
     pill_glass: CachedDockGlass,
+    dropdown_glass: CachedDockGlass,
+    open_menu: Option<RecordHudMenu>,
+    expand_upward: bool,
+    menu_btn_left_x: [Rc<Cell<f32>>; 3],
     focus_handle: FocusHandle,
 }
 
@@ -119,13 +158,32 @@ impl RecordToolbarView {
             coordinator: cfg.coordinator,
             control: cfg.control,
             settings: cfg.initial_settings,
+            anchor_win_rect: cfg.anchor_win_rect,
+            display_logical: cfg.display_logical,
+            scale_factor: cfg.scale_factor,
             locale: cfg.locale,
             theme_mode: cfg.theme_mode,
             glass: cfg.glass,
             backdrop: cfg.backdrop,
             pill_glass: CachedDockGlass::default(),
+            dropdown_glass: CachedDockGlass::default(),
+            open_menu: None,
+            expand_upward: false,
+            menu_btn_left_x: [
+                Rc::new(Cell::new(112.0)),
+                Rc::new(Cell::new(192.0)),
+                Rc::new(Cell::new(260.0)),
+            ],
             focus_handle: cx.focus_handle(),
         }
+    }
+
+    pub fn sync_anchor_rect(&mut self, next: Rect) {
+        self.anchor_win_rect = next;
+        self.open_menu = None;
+        self.expand_upward = false;
+        self.pill_glass.key = None;
+        self.dropdown_glass.key = None;
     }
 
     pub fn sync_appearance(
@@ -139,18 +197,20 @@ impl RecordToolbarView {
         self.theme_mode = theme_mode;
         self.glass = glass;
         self.pill_glass.key = None;
+        self.dropdown_glass.key = None;
         cx.notify();
     }
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pill_glass.release(Some(window), cx);
+        self.dropdown_glass.release(Some(window), cx);
         self.backdrop = None;
     }
 
-    fn resolve_glass(
+    fn resolve_surface(
         &mut self,
-        pill_w: f32,
-        pill_h: f32,
+        is_dropdown: bool,
+        (w, h, radius): (f32, f32, f32),
         os_dark: bool,
         window: &mut Window,
         cx: &mut App,
@@ -168,10 +228,15 @@ impl RecordToolbarView {
             fallback_rgba = synthetic_fallback_backdrop(64, 64, dark_hint);
             (&fallback_rgba, 64, 64)
         };
-        let win_w = pill_w + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
-        let win_h = pill_h + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
+        let win_w = w + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
+        let win_h = h + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
+        let cache = if is_dropdown {
+            &mut self.dropdown_glass
+        } else {
+            &mut self.pill_glass
+        };
         resolve_dock_glass_surface(
-            &mut self.pill_glass,
+            cache,
             DockSurfaceRequest {
                 src_rgba,
                 src_w,
@@ -179,13 +244,8 @@ impl RecordToolbarView {
                 image_rect: Rect::new(0.0, 0.0, win_w, win_h),
                 scale_x: src_w as f32 / win_w.max(1.0),
                 scale_y: src_h as f32 / win_h.max(1.0),
-                ui_rect: Rect::new(
-                    SCROLL_TOOLBAR_GLASS_PAD,
-                    SCROLL_TOOLBAR_GLASS_PAD,
-                    pill_w,
-                    pill_h,
-                ),
-                corner_radius: pill_h * 0.5,
+                ui_rect: Rect::new(SCROLL_TOOLBAR_GLASS_PAD, SCROLL_TOOLBAR_GLASS_PAD, w, h),
+                corner_radius: radius,
                 shadow_pad: SCROLL_TOOLBAR_GLASS_PAD,
                 theme_mode: self.theme_mode,
                 os_dark,
@@ -197,80 +257,127 @@ impl RecordToolbarView {
         )
     }
 
-    fn cycle_fps(&mut self, cx: &mut Context<Self>) {
-        match self.settings.format {
-            RecordingFormat::Mp4 => {
-                let idx = MP4_FPS_OPTIONS
-                    .iter()
-                    .position(|&v| v == self.settings.mp4_fps)
-                    .unwrap_or(0);
-                self.settings.mp4_fps = MP4_FPS_OPTIONS[(idx + 1) % MP4_FPS_OPTIONS.len()];
-            }
-            RecordingFormat::Gif => {
-                let idx = GIF_FPS_OPTIONS
-                    .iter()
-                    .position(|&v| v == self.settings.gif_fps)
-                    .unwrap_or(0);
-                self.settings.gif_fps = GIF_FPS_OPTIONS[(idx + 1) % GIF_FPS_OPTIONS.len()];
-            }
+    fn menu_item_count(&self, menu: RecordHudMenu) -> usize {
+        match (menu, self.settings.format) {
+            (RecordHudMenu::Fps, RecordingFormat::Mp4) => MP4_FPS_OPTIONS.len(),
+            (RecordHudMenu::Fps, RecordingFormat::Gif) => GIF_FPS_OPTIONS.len(),
+            (RecordHudMenu::Scale, _) => 3,
+            (RecordHudMenu::QualityOrEdge, RecordingFormat::Mp4) => 3,
+            (RecordHudMenu::QualityOrEdge, RecordingFormat::Gif) => GIF_MAX_EDGE_OPTIONS.len(),
         }
-        cx.notify();
     }
 
-    fn cycle_scale(&mut self, cx: &mut Context<Self>) {
-        let next = match self.settings.active_scale() {
-            RecordingScale::Half => RecordingScale::Logical,
-            RecordingScale::Logical => RecordingScale::Native,
-            RecordingScale::Native => RecordingScale::Half,
+    fn menu_box_size(&self, menu: RecordHudMenu) -> (f32, f32) {
+        let count = self.menu_item_count(menu).max(1) as f32;
+        let h =
+            RECORD_MENU_PAD_Y * 2.0 + count * RECORD_MENU_ROW_H + (count - 1.0) * RECORD_MENU_GAP;
+        let w = match menu {
+            RecordHudMenu::Fps => 116.0,
+            RecordHudMenu::Scale => 118.0,
+            RecordHudMenu::QualityOrEdge => 136.0,
         };
-        match self.settings.format {
-            RecordingFormat::Mp4 => self.settings.mp4_scale = next,
-            RecordingFormat::Gif => self.settings.gif_scale = next,
+        (w, h)
+    }
+
+    fn set_open_menu(
+        &mut self,
+        next: Option<RecordHudMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu == next {
+            return;
+        }
+        let win_w = self.anchor_win_rect.size.width;
+        let win_h = self.anchor_win_rect.size.height;
+
+        if let Some(menu) = next {
+            let (cur_x, cur_y) = raw_window_handle_of(window)
+                .and_then(native_window_logical_origin)
+                .unwrap_or_else(|| {
+                    let wb = window.bounds();
+                    (wb.origin.x.as_f32(), wb.origin.y.as_f32())
+                });
+            let cur_rect = if self.open_menu.is_none() {
+                let r = Rect::new(cur_x, cur_y, win_w, win_h);
+                self.anchor_win_rect = r;
+                r
+            } else {
+                self.anchor_win_rect
+            };
+            let (_, dd_h) = self.menu_box_size(menu);
+            let extra_h = dd_h + RECORD_MENU_ANCHOR_GAP + 6.0;
+            let supports_reposition = is_windows() || is_macos();
+            let expand_up = supports_reposition
+                && cur_rect.bottom() + extra_h > self.display_logical.bottom() - 8.0
+                && cur_rect.top() - extra_h >= self.display_logical.top() + 4.0;
+            self.expand_upward = expand_up;
+            self.open_menu = Some(menu);
+            self.dropdown_glass.key = None;
+
+            let expanded = if expand_up {
+                Rect::new(
+                    cur_rect.origin.x,
+                    cur_rect.origin.y - extra_h,
+                    win_w,
+                    win_h + extra_h,
+                )
+            } else {
+                Rect::new(cur_rect.origin.x, cur_rect.origin.y, win_w, win_h + extra_h)
+            };
+            self.apply_window_rect(window, expanded, cx);
+        } else {
+            self.open_menu = None;
+            self.expand_upward = false;
+            let restore = self.anchor_win_rect;
+            self.apply_window_rect(window, restore, cx);
         }
         cx.notify();
     }
 
-    fn cycle_quality_or_edge(&mut self, cx: &mut Context<Self>) {
-        match self.settings.format {
-            RecordingFormat::Mp4 => {
-                self.settings.mp4_quality = match self.settings.mp4_quality {
-                    Mp4Quality::Low => Mp4Quality::Standard,
-                    Mp4Quality::Standard => Mp4Quality::High,
-                    Mp4Quality::High => Mp4Quality::Low,
-                };
+    fn apply_window_rect(&self, window: &mut Window, rect: Rect, cx: &mut Context<Self>) {
+        if is_windows() || is_macos() {
+            if let Some(raw) = raw_window_handle_of(window) {
+                position_floating_window(raw, rect, self.scale_factor);
             }
-            RecordingFormat::Gif => {
-                let idx = GIF_MAX_EDGE_OPTIONS
-                    .iter()
-                    .position(|&v| v == self.settings.gif_max_edge)
-                    .unwrap_or(0);
-                self.settings.gif_max_edge =
-                    GIF_MAX_EDGE_OPTIONS[(idx + 1) % GIF_MAX_EDGE_OPTIONS.len()];
-            }
+        } else {
+            window.resize(gpui::size(px(rect.size.width), px(rect.size.height)));
         }
-        cx.notify();
+        window.bounds_changed(cx);
     }
 
     fn handle_dismiss_action(
         &mut self,
         _: &DismissPanel,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_menu.is_some() {
+            self.set_open_menu(None, window, cx);
+            return;
+        }
         let coord = self.coordinator.clone();
         coord.update(cx, |c, cx| c.cancel_recording(cx));
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let phase = self.control.phase();
         match ev.keystroke.key.to_ascii_lowercase().as_str() {
             "escape" => {
                 cx.stop_propagation();
-                let coord = self.coordinator.clone();
-                coord.update(cx, |c, cx| c.cancel_recording(cx));
+                if self.open_menu.is_some() {
+                    self.set_open_menu(None, window, cx);
+                } else {
+                    let coord = self.coordinator.clone();
+                    coord.update(cx, |c, cx| c.cancel_recording(cx));
+                }
             }
             "enter" | "return" => {
                 cx.stop_propagation();
+                if self.open_menu.is_some() {
+                    self.set_open_menu(None, window, cx);
+                    return;
+                }
                 let coord = self.coordinator.clone();
                 if phase == RecordingPhase::Preparing {
                     let s = self.settings.clone();
@@ -300,6 +407,7 @@ impl Focusable for RecordToolbarView {
 impl Drop for RecordToolbarView {
     fn drop(&mut self) {
         self.pill_glass.image = None;
+        self.dropdown_glass.image = None;
         self.backdrop = None;
     }
 }
@@ -307,13 +415,15 @@ impl Drop for RecordToolbarView {
 impl Render for RecordToolbarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.control.phase();
-        let vp = window.viewport_size();
-        let pill_w = (f32::from(vp.width) - SCROLL_TOOLBAR_GLASS_PAD * 2.0).max(200.0);
-        let pill_h =
-            (f32::from(vp.height) - SCROLL_TOOLBAR_GLASS_PAD * 2.0).max(RECORD_TOOLBAR_PILL_H);
+        let pad = SCROLL_TOOLBAR_GLASS_PAD;
+        let menu_open = self.open_menu;
+        let expand_up = self.expand_upward;
+        let pill_w = (self.anchor_win_rect.size.width - pad * 2.0).max(200.0);
+        let pill_h = (self.anchor_win_rect.size.height - pad * 2.0).max(RECORD_TOOLBAR_PILL_H);
         let os_dark = ThemeTokens::is_dark_mode(ThemeMode::System, window.appearance());
         let glass = self.glass.clamped();
-        let (glass_img, dock_dark) = self.resolve_glass(pill_w, pill_h, os_dark, window, cx);
+        let (glass_img, dock_dark) =
+            self.resolve_surface(false, (pill_w, pill_h, pill_h * 0.5), os_dark, window, cx);
         let theme = if dock_dark {
             ThemeTokens::dark()
         } else {
@@ -330,30 +440,38 @@ impl Render for RecordToolbarView {
         };
         let rec_red: Hsla = rgb(0xEF4444).into();
 
-        let mut pill = attach_window_drag(
-            div()
-                .id("rec-toolbar-pill")
-                .relative()
-                .w(px(pill_w))
-                .h(px(pill_h))
-                .rounded_full()
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .overflow_hidden(),
-        )
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        let mut pill = div()
+            .id("rec-toolbar-pill")
+            .absolute()
+            .left(px(pad))
+            .w(px(pill_w))
+            .h(px(pill_h))
+            .rounded_full()
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        pill = if menu_open.is_some() && expand_up {
+            pill.bottom(px(pad))
+        } else {
+            pill.top(px(pad))
+        };
+        if menu_open.is_none() {
+            pill = attach_window_drag(pill);
+        }
 
         if let Some(img_arc) = glass_img {
             pill = pill.child(
                 div()
                     .absolute()
-                    .left(px(-SCROLL_TOOLBAR_GLASS_PAD))
-                    .top(px(-SCROLL_TOOLBAR_GLASS_PAD))
-                    .w(px(pill_w + SCROLL_TOOLBAR_GLASS_PAD * 2.0))
-                    .h(px(pill_h + SCROLL_TOOLBAR_GLASS_PAD * 2.0))
+                    .left(px(-pad))
+                    .top(px(-pad))
+                    .w(px(pill_w + pad * 2.0))
+                    .h(px(pill_h + pad * 2.0))
                     .child(img(img_arc).size_full().object_fit(ObjectFit::Fill)),
             );
         } else {
@@ -368,28 +486,61 @@ impl Render for RecordToolbarView {
 
         match phase {
             RecordingPhase::Preparing => {
-                let chip_btn = |id: &'static str, label: String, active: bool| {
-                    div()
-                        .id(id)
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .rounded_full()
-                        .bg(if active {
-                            pal.active_btn_bg
-                        } else {
-                            pal.track_bg
-                        })
-                        .hover(move |st| st.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(pal.ink_primary)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(label)
-                };
+                let btn_x_cells = self.menu_btn_left_x.clone();
+                let dropdown_btn =
+                    |id: &'static str, label: String, menu: RecordHudMenu, open: bool| {
+                        let x_cell = btn_x_cells[menu.slot()].clone();
+                        div()
+                            .id(id)
+                            .relative()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(if open {
+                                pal.active_btn_bg
+                            } else {
+                                pal.track_bg
+                            })
+                            .when(open, |el| el.border_1().border_color(pal.pill_border))
+                            .hover(move |st| st.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(pal.ink_primary)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                let next = if v.open_menu == Some(menu) {
+                                    None
+                                } else {
+                                    Some(menu)
+                                };
+                                v.set_open_menu(next, window, cx);
+                            }))
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, _, _| {
+                                        x_cell.set(bounds.origin.x.as_f32());
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(div().whitespace_nowrap().child(label))
+                            .child(icon(
+                                if open {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                10.0,
+                                pal.ink_muted,
+                            ))
+                    };
 
                 let icon_toggle =
                     |id: &'static str, ic: Icon, on: bool, enabled: bool, tip: TextKey| {
@@ -486,9 +637,13 @@ impl Render for RecordToolbarView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(pal.ink_primary)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .on_click(cx.listener(|v, _, window, cx| {
                                 v.settings.format = RecordingFormat::Mp4;
-                                cx.notify();
+                                if v.open_menu.is_some() {
+                                    v.set_open_menu(None, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }))
                             .child(t(locale, TextKey::RecordFormatMp4)),
                     )
@@ -511,9 +666,13 @@ impl Render for RecordToolbarView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(pal.ink_primary)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|v, _, _, cx| {
+                            .on_click(cx.listener(|v, _, window, cx| {
                                 v.settings.format = RecordingFormat::Gif;
-                                cx.notify();
+                                if v.open_menu.is_some() {
+                                    v.set_open_menu(None, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }))
                             .child(t(locale, TextKey::RecordFormatGif)),
                     );
@@ -524,18 +683,24 @@ impl Render for RecordToolbarView {
                     .items_center()
                     .gap(px(5.0))
                     .child(format_seg)
-                    .child(
-                        chip_btn("rec-fps", fps_label, false)
-                            .on_click(cx.listener(|v, _, _, cx| v.cycle_fps(cx))),
-                    )
-                    .child(
-                        chip_btn("rec-scale", scale_label.to_string(), false)
-                            .on_click(cx.listener(|v, _, _, cx| v.cycle_scale(cx))),
-                    )
-                    .child(
-                        chip_btn("rec-quality", q_or_edge, false)
-                            .on_click(cx.listener(|v, _, _, cx| v.cycle_quality_or_edge(cx))),
-                    );
+                    .child(dropdown_btn(
+                        "rec-fps",
+                        fps_label,
+                        RecordHudMenu::Fps,
+                        menu_open == Some(RecordHudMenu::Fps),
+                    ))
+                    .child(dropdown_btn(
+                        "rec-scale",
+                        scale_label.to_string(),
+                        RecordHudMenu::Scale,
+                        menu_open == Some(RecordHudMenu::Scale),
+                    ))
+                    .child(dropdown_btn(
+                        "rec-quality",
+                        q_or_edge,
+                        RecordHudMenu::QualityOrEdge,
+                        menu_open == Some(RecordHudMenu::QualityOrEdge),
+                    ));
 
                 let mic_tip = if is_gif {
                     TextKey::RecordAudioGifDisabled
@@ -931,34 +1096,236 @@ impl Render for RecordToolbarView {
             }
         }
 
-        div()
+        let mut host = div()
             .id("rec-toolbar-host")
+            .relative()
             .size_full()
-            .p(px(SCROLL_TOOLBAR_GLASS_PAD))
             .bg(gpui::transparent_black())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_dismiss_action))
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .child(pill)
+            .on_key_down(cx.listener(Self::handle_key_down));
+
+        if menu_open.is_some() {
+            host = host.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, window, cx| {
+                    v.set_open_menu(None, window, cx);
+                }),
+            );
+        }
+
+        host = host.child(pill);
+
+        if let Some(active_menu) = menu_open {
+            let (dd_w, dd_h) = self.menu_box_size(active_menu);
+            let dd_x = self.menu_btn_left_x[active_menu.slot()]
+                .get()
+                .clamp(pad, (pad + pill_w - dd_w).max(pad));
+            let (dd_glass, _) = self.resolve_surface(true, (dd_w, dd_h, 14.0), os_dark, window, cx);
+            let mut dropdown = div()
+                .id("rec-hud-dropdown")
+                .absolute()
+                .left(px(dd_x))
+                .w(px(dd_w))
+                .h(px(dd_h))
+                .rounded(px(14.0))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            let dd_y_anchor = pad + pill_h + RECORD_MENU_ANCHOR_GAP;
+            dropdown = if expand_up {
+                dropdown.bottom(px(dd_y_anchor))
+            } else {
+                dropdown.top(px(dd_y_anchor))
+            };
+
+            if let Some(gimg) = dd_glass {
+                dropdown = dropdown.child(
+                    div()
+                        .absolute()
+                        .left(px(-pad))
+                        .top(px(-pad))
+                        .w(px(dd_w + pad * 2.0))
+                        .h(px(dd_h + pad * 2.0))
+                        .child(img(gimg).size_full().object_fit(ObjectFit::Fill)),
+                );
+            } else {
+                dropdown = dropdown
+                    .bg(theme.solid_card_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.popover_shadow());
+            }
+
+            let active_bg = pal.active_btn_bg;
+            let ink_primary = pal.ink_primary;
+            let check_tint = pal.slider_fill_bg;
+            let mut rows: Vec<gpui::AnyElement> = Vec::new();
+            let make_item =
+                |id: String,
+                 label: String,
+                 selected: bool,
+                 on_pick: Box<dyn Fn(&mut RecordToolbarView) + 'static>| {
+                    div()
+                        .id(SharedString::from(id))
+                        .h(px(RECORD_MENU_ROW_H))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(if selected {
+                            active_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(move |s| s.bg(if selected { active_bg } else { hover_bg }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            on_pick(v);
+                            v.set_open_menu(None, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_weight(if selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(ink_primary)
+                                .child(label),
+                        )
+                        .when(selected, |el| el.child(icon(Icon::Check, 12.0, check_tint)))
+                        .into_any_element()
+                };
+
+            match (active_menu, self.settings.format) {
+                (RecordHudMenu::Fps, RecordingFormat::Mp4) => {
+                    for fps in MP4_FPS_OPTIONS {
+                        let lbl =
+                            t_args(locale, TextKey::RecordFpsChip, &[("fps", &fps.to_string())]);
+                        rows.push(make_item(
+                            format!("rec-dd-mp4-fps-{fps}"),
+                            lbl,
+                            self.settings.mp4_fps == fps,
+                            Box::new(move |v| v.settings.mp4_fps = fps),
+                        ));
+                    }
+                }
+                (RecordHudMenu::Fps, RecordingFormat::Gif) => {
+                    for fps in GIF_FPS_OPTIONS {
+                        let lbl =
+                            t_args(locale, TextKey::RecordFpsChip, &[("fps", &fps.to_string())]);
+                        rows.push(make_item(
+                            format!("rec-dd-gif-fps-{fps}"),
+                            lbl,
+                            self.settings.gif_fps == fps,
+                            Box::new(move |v| v.settings.gif_fps = fps),
+                        ));
+                    }
+                }
+                (RecordHudMenu::Scale, fmt) => {
+                    for (sc, key) in [
+                        (RecordingScale::Half, TextKey::RecordScaleHalf),
+                        (RecordingScale::Logical, TextKey::RecordScaleLogical),
+                        (RecordingScale::Native, TextKey::RecordScaleNative),
+                    ] {
+                        rows.push(make_item(
+                            format!("rec-dd-scale-{sc:?}"),
+                            t(locale, key).to_string(),
+                            self.settings.active_scale() == sc,
+                            Box::new(move |v| match fmt {
+                                RecordingFormat::Mp4 => v.settings.mp4_scale = sc,
+                                RecordingFormat::Gif => v.settings.gif_scale = sc,
+                            }),
+                        ));
+                    }
+                }
+                (RecordHudMenu::QualityOrEdge, RecordingFormat::Mp4) => {
+                    for (q, key) in [
+                        (Mp4Quality::Low, TextKey::RecordQualityLow),
+                        (Mp4Quality::Standard, TextKey::RecordQualityStandard),
+                        (Mp4Quality::High, TextKey::RecordQualityHigh),
+                    ] {
+                        rows.push(make_item(
+                            format!("rec-dd-mp4-q-{q:?}"),
+                            t(locale, key).to_string(),
+                            self.settings.mp4_quality == q,
+                            Box::new(move |v| v.settings.mp4_quality = q),
+                        ));
+                    }
+                }
+                (RecordHudMenu::QualityOrEdge, RecordingFormat::Gif) => {
+                    for edge in GIF_MAX_EDGE_OPTIONS {
+                        let lbl = if edge == 0 {
+                            t(locale, TextKey::RecordDurationUnlimited).to_string()
+                        } else {
+                            t_args(
+                                locale,
+                                TextKey::RecordMaxEdgeChip,
+                                &[("px", &edge.to_string())],
+                            )
+                        };
+                        rows.push(make_item(
+                            format!("rec-dd-gif-edge-{edge}"),
+                            lbl,
+                            self.settings.gif_max_edge == edge,
+                            Box::new(move |v| v.settings.gif_max_edge = edge),
+                        ));
+                    }
+                }
+            }
+
+            let dd_list = div()
+                .relative()
+                .size_full()
+                .p(px(RECORD_MENU_PAD_Y))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(RECORD_MENU_GAP))
+                .children(rows);
+
+            let popover_spring = spring_for_motion(SPRING_POPOVER_ENTER, prefers_reduced_motion());
+            let animated_dd = dropdown.child(dd_list).with_spring(
+                SharedString::from(format!("rec-hud-dd-open-{active_menu:?}")),
+                SpringAnimation::new(popover_spring).to(1.0).from(0.0),
+                move |el, p| el.opacity((p * 1.6).clamp(0.0, 1.0)),
+            );
+            host = host.child(animated_dd);
+        }
+
+        host
     }
+}
+
+pub enum RecordResultPayload {
+    Success {
+        summary: RecordingSummary,
+        clipboard_ref_copied: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 pub struct RecordResultWindowConfig {
     pub coordinator: Entity<CaptureCoordinator>,
-    pub summary: RecordingSummary,
-    pub clipboard_ref_copied: bool,
+    pub payload: RecordResultPayload,
     pub backdrop: Option<Arc<PixelBuffer>>,
     pub locale: ResolvedLocale,
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
 }
 
-/// Compact Liquid Glass confirmation popup displayed after saving a GIF/MP4 recording.
+/// Compact Liquid Glass confirmation/error popup displayed after a GIF/MP4 recording session.
 /// Strictly reuses `ocr_window.rs` / `editor_only` studio glass geometry and palette.
 pub struct RecordResultWindowView {
     coordinator: Entity<CaptureCoordinator>,
-    summary: RecordingSummary,
-    clipboard_ref_copied: bool,
+    payload: RecordResultPayload,
     backdrop: Option<Arc<PixelBuffer>>,
     shell_glass: CachedDockGlass,
     locale: ResolvedLocale,
@@ -971,8 +1338,7 @@ impl RecordResultWindowView {
     pub fn new(cfg: RecordResultWindowConfig, cx: &mut Context<Self>) -> Self {
         Self {
             coordinator: cfg.coordinator,
-            summary: cfg.summary,
-            clipboard_ref_copied: cfg.clipboard_ref_copied,
+            payload: cfg.payload,
             backdrop: cfg.backdrop,
             shell_glass: CachedDockGlass::default(),
             locale: cfg.locale,
@@ -1141,6 +1507,21 @@ impl Render for RecordResultWindowView {
                 .shadow(theme.popover_shadow());
         }
 
+        let (header_icon, header_tint, header_title, badge_label) = match &self.payload {
+            RecordResultPayload::Success { summary, .. } => (
+                Icon::Check,
+                theme.success,
+                t(locale, TextKey::RecordResultTitle),
+                Some(summary.format.label()),
+            ),
+            RecordResultPayload::Error { .. } => (
+                Icon::AlertTriangle,
+                theme.danger,
+                t(locale, TextKey::RecordResultErrorTitle),
+                None,
+            ),
+        };
+
         let header = attach_window_drag(
             div()
                 .id("rec-res-header")
@@ -1158,25 +1539,27 @@ impl Render for RecordResultWindowView {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon(Icon::Check, 14.5, theme.success))
+                .child(icon(header_icon, 14.5, header_tint))
                 .child(
                     div()
                         .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(pal.ink_primary)
-                        .child(t(locale, TextKey::RecordResultTitle)),
+                        .child(header_title),
                 )
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(RADIUS_CHIP))
-                        .bg(pal.track_bg)
-                        .text_size(px(10.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(pal.ink_primary)
-                        .child(self.summary.format.label()),
-                ),
+                .when_some(badge_label, |el, lbl| {
+                    el.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(RADIUS_CHIP))
+                            .bg(pal.track_bg)
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.ink_primary)
+                            .child(lbl),
+                    )
+                }),
         )
         .child(
             div()
@@ -1202,34 +1585,6 @@ impl Render for RecordResultWindowView {
                 .child(icon(Icon::Close, 13.5, close_tint)),
         );
 
-        let truncated_key = match self.summary.stop_reason {
-            RecordingStopReason::MaxDuration => Some(TextKey::RecordResultTruncatedDuration),
-            RecordingStopReason::MaxFileSize => Some(TextKey::RecordResultTruncatedSize),
-            RecordingStopReason::LowDiskSpace => Some(TextKey::RecordResultTruncatedDisk),
-            _ => None,
-        };
-
-        let meta_line = {
-            let mut parts = vec![
-                format!("{} × {}", self.summary.width, self.summary.height),
-                format_duration_mmss(self.summary.duration_ms),
-                format_bytes_human(self.summary.bytes),
-            ];
-            if self.summary.dropped_frames > 0 {
-                parts.push(t_args(
-                    locale,
-                    TextKey::RecordResultMetaDropped,
-                    &[("count", &self.summary.dropped_frames.to_string())],
-                ));
-            }
-            parts.join("  ·  ")
-        };
-        let path_display = self.summary.output_path.display().to_string();
-        let path_open = self.summary.output_path.clone();
-        let path_reveal = self.summary.output_path.clone();
-        let path_copy = self.summary.output_path.clone();
-        let path_tip = SharedString::from(path_display.clone());
-
         let mut body = div()
             .relative()
             .flex_1()
@@ -1240,102 +1595,196 @@ impl Render for RecordResultWindowView {
             .justify_between()
             .gap(px(10.0));
 
-        let mut info_card = div()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(RADIUS_CARD))
-            .bg(pal.track_bg)
-            .border_1()
-            .border_color(frame_border)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(pal.ink_primary)
-                    .child(meta_line),
-            )
-            .child(
-                div()
-                    .id("rec-res-path")
-                    .text_size(px(11.0))
-                    .text_color(pal.ink_muted)
-                    .truncate()
-                    .tooltip(move |_w, cx| simple_tooltip(path_tip.clone(), theme, cx))
-                    .child(path_display),
-            );
+        match &self.payload {
+            RecordResultPayload::Success {
+                summary,
+                clipboard_ref_copied,
+            } => {
+                let truncated_key = match summary.stop_reason {
+                    RecordingStopReason::MaxDuration => {
+                        Some(TextKey::RecordResultTruncatedDuration)
+                    }
+                    RecordingStopReason::MaxFileSize => Some(TextKey::RecordResultTruncatedSize),
+                    RecordingStopReason::LowDiskSpace => Some(TextKey::RecordResultTruncatedDisk),
+                    _ => None,
+                };
 
-        if self.clipboard_ref_copied {
-            info_card = info_card.child(
-                div()
-                    .pt(px(2.0))
+                let meta_line = {
+                    let mut parts = vec![
+                        format!("{} × {}", summary.width, summary.height),
+                        format_duration_mmss(summary.duration_ms),
+                        format_bytes_human(summary.bytes),
+                    ];
+                    if summary.dropped_frames > 0 {
+                        parts.push(t_args(
+                            locale,
+                            TextKey::RecordResultMetaDropped,
+                            &[("count", &summary.dropped_frames.to_string())],
+                        ));
+                    }
+                    parts.join("  ·  ")
+                };
+                let path_display = summary.output_path.display().to_string();
+                let path_open = summary.output_path.clone();
+                let path_reveal = summary.output_path.clone();
+                let path_copy = summary.output_path.clone();
+                let path_tip = SharedString::from(path_display.clone());
+
+                let mut info_card = div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_CARD))
+                    .bg(pal.track_bg)
+                    .border_1()
+                    .border_color(frame_border)
                     .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.success)
-                    .child(icon(Icon::Clipboard, 12.0, theme.success))
-                    .child(t(locale, TextKey::RecordResultCopiedRef)),
-            );
-        }
-
-        if let Some(tk) = truncated_key {
-            info_card =
-                info_card.child(status_banner(BannerTone::Info, t(locale, tk), theme, None));
-        }
-
-        let coord_copy = self.coordinator.clone();
-        let footer = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(6.0))
-                    .child(solid_button(
-                        "rec-res-open",
-                        t(locale, TextKey::RecordResultOpenFile),
-                        SolidButtonTone::Primary,
-                        true,
-                        Some(Icon::ExternalLink),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(pal.ink_primary)
+                            .child(meta_line),
+                    )
+                    .child(
+                        div()
+                            .id("rec-res-path")
+                            .text_size(px(11.0))
+                            .text_color(pal.ink_muted)
+                            .truncate()
+                            .tooltip(move |_w, cx| simple_tooltip(path_tip.clone(), theme, cx))
+                            .child(path_display),
+                    );
+
+                if *clipboard_ref_copied {
+                    info_card = info_card.child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.success)
+                            .child(icon(Icon::Clipboard, 12.0, theme.success))
+                            .child(t(locale, TextKey::RecordResultCopiedRef)),
+                    );
+                }
+
+                if let Some(tk) = truncated_key {
+                    info_card = info_card.child(status_banner(
+                        BannerTone::Info,
+                        t(locale, tk),
                         theme,
-                        move |_, _| {
-                            let _ = snipark_platform::open_path_in_os(&path_open);
-                        },
-                    ))
+                        None,
+                    ));
+                }
+
+                let coord_copy = self.coordinator.clone();
+                let footer = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(solid_button(
+                                "rec-res-open",
+                                t(locale, TextKey::RecordResultOpenFile),
+                                SolidButtonTone::Primary,
+                                true,
+                                Some(Icon::ExternalLink),
+                                theme,
+                                move |_, _| {
+                                    let _ = snipark_platform::open_path_in_os(&path_open);
+                                },
+                            ))
+                            .child(subtle_button(
+                                "rec-res-folder",
+                                t(locale, TextKey::RecordResultShowFolder),
+                                true,
+                                Some(Icon::FolderOpen),
+                                Some(frame_border.into()),
+                                theme,
+                                move |_, _| {
+                                    let _ = snipark_platform::reveal_in_file_manager(&path_reveal);
+                                },
+                            )),
+                    )
                     .child(subtle_button(
-                        "rec-res-folder",
-                        t(locale, TextKey::RecordResultShowFolder),
+                        "rec-res-copy-ref",
+                        t(locale, TextKey::RecordResultCopyRef),
                         true,
-                        Some(Icon::FolderOpen),
+                        Some(Icon::Copy),
+                        Some(frame_border.into()),
+                        theme,
+                        move |_, cx| {
+                            let p = path_copy.clone();
+                            coord_copy.update(cx, |c, cx| c.copy_recording_file_ref(&p, cx));
+                        },
+                    ));
+
+                body = body.child(info_card).child(footer);
+            }
+            RecordResultPayload::Error { message } => {
+                let err_copy = message.clone();
+                let err_card = div()
+                    .w_full()
+                    .flex_1()
+                    .p(px(12.0))
+                    .rounded(px(RADIUS_CARD))
+                    .bg(pal.track_bg)
+                    .border_1()
+                    .border_color(frame_border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(status_banner(
+                        BannerTone::Error,
+                        t_args(locale, TextKey::ToastRecordFailed, &[("error", message)]),
+                        theme,
+                        None,
+                    ));
+
+                let view_close = cx.entity();
+                let footer = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(subtle_button(
+                        "rec-err-copy",
+                        t(locale, TextKey::CmdCopy),
+                        true,
+                        Some(Icon::Copy),
                         Some(frame_border.into()),
                         theme,
                         move |_, _| {
-                            let _ = snipark_platform::reveal_in_file_manager(&path_reveal);
+                            let _ = snipark_platform::write_text_to_os_clipboard(&err_copy);
                         },
-                    )),
-            )
-            .child(subtle_button(
-                "rec-res-copy-ref",
-                t(locale, TextKey::RecordResultCopyRef),
-                true,
-                Some(Icon::Copy),
-                Some(frame_border.into()),
-                theme,
-                move |_, cx| {
-                    let p = path_copy.clone();
-                    coord_copy.update(cx, |c, cx| c.copy_recording_file_ref(&p, cx));
-                },
-            ));
+                    ))
+                    .child(solid_button(
+                        "rec-err-close",
+                        t(locale, TextKey::RecordResultClose),
+                        SolidButtonTone::Primary,
+                        true,
+                        None,
+                        theme,
+                        move |window, cx| {
+                            view_close.update(cx, |v, cx| v.close_self(window, cx));
+                        },
+                    ));
 
-        body = body.child(info_card).child(footer);
+                body = body.child(err_card).child(footer);
+            }
+        }
         shell = shell.child(header).child(body);
 
         div()

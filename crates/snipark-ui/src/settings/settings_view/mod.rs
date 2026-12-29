@@ -57,6 +57,18 @@ use self::controls::{
 type WindowGlassCacheKey = (i32, i32, i32, i32, GlassSettings, bool, bool);
 type PreviewCacheKey = (GlassSettings, bool, PreviewBackdropPreset);
 
+pub(super) struct DropdownOption {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) selected: bool,
+    pub(super) on_select: Rc<dyn Fn(&mut App) + 'static>,
+}
+
+pub(super) struct OpenSettingsDropdown {
+    pub(super) id: &'static str,
+    pub(super) options: Vec<DropdownOption>,
+}
+
 pub struct SettingsWindowView {
     pub(super) config: Entity<AppConfigStore>,
     pub(super) focus_handle: FocusHandle,
@@ -95,6 +107,9 @@ pub struct SettingsWindowView {
         HashMap<snipark_domain::OcrEngineChoice, snipark_capture::OcrModelInstallState>,
     pub(super) model_download_cancel:
         HashMap<snipark_domain::OcrEngineChoice, Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) model_download_epoch: HashMap<snipark_domain::OcrEngineChoice, u64>,
+    pub(super) open_dropdown: Option<OpenSettingsDropdown>,
+    pub(super) dropdown_anchors: Rc<RefCell<HashMap<&'static str, Rect>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -393,6 +408,9 @@ impl SettingsWindowView {
             drag: Rc::new(RefCell::new(SettingsDragController::default())),
             model_download_state: HashMap::new(),
             model_download_cancel: HashMap::new(),
+            model_download_epoch: HashMap::new(),
+            open_dropdown: None,
+            dropdown_anchors: Rc::new(RefCell::new(HashMap::new())),
             _subscriptions: vec![cfg_obs, bounds_sub, appearance_sub, act_sub],
         };
         view.refresh_window_glass(window, cx);
@@ -402,6 +420,7 @@ impl SettingsWindowView {
 
     pub(super) fn switch_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.open_dropdown = None;
         self.cancel_hotkey_recording(cx);
         self.renaming_category_id = None;
         self.status_banner = None;
@@ -878,6 +897,10 @@ impl SettingsWindowView {
         }
         if self.recording_command.is_some() {
             self.cancel_hotkey_recording(cx);
+            return;
+        }
+        if self.open_dropdown.take().is_some() {
+            cx.notify();
             return;
         }
         if self.blur_focused_input(window, cx) {
@@ -1458,6 +1481,11 @@ impl Render for SettingsWindowView {
                             .flex_1()
                             .min_w_0()
                             .overflow_y_scroll()
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                if this.open_dropdown.take().is_some() {
+                                    cx.notify();
+                                }
+                            }))
                             .flex()
                             .flex_col()
                             .gap(px(16.0))
@@ -1480,6 +1508,120 @@ impl Render for SettingsWindowView {
                             ),
                     ),
             );
+
+        let dropdown_overlay = self.open_dropdown.as_ref().and_then(|dd| {
+            let anchor = self.dropdown_anchors.borrow().get(dd.id).copied()?;
+            let vp = window.viewport_size();
+            let vp_w = f32::from(vp.width);
+            let vp_h = f32::from(vp.height);
+            let row_h = 30.0f32;
+            let pad_y = 5.0f32;
+            let row_gap = 2.0f32;
+            let count = dd.options.len().max(1) as f32;
+            let menu_h = pad_y * 2.0 + count * row_h + (count - 1.0) * row_gap;
+            let menu_w = anchor.size.width.max(132.0).min((vp_w - 24.0).max(132.0));
+            let left = (anchor.origin.x + anchor.size.width - menu_w)
+                .clamp(12.0, (vp_w - menu_w - 12.0).max(12.0));
+            let open_up =
+                anchor.bottom() + 4.0 + menu_h > vp_h - 12.0 && anchor.top() - 4.0 - menu_h >= 12.0;
+            let top = if open_up {
+                anchor.top() - 4.0 - menu_h
+            } else {
+                anchor.bottom() + 4.0
+            };
+
+            let items: Vec<AnyElement> = dd
+                .options
+                .iter()
+                .map(|opt| {
+                    let on_select = opt.on_select.clone();
+                    let selected = opt.selected;
+                    let lbl = opt.label.clone();
+                    let id = gpui::SharedString::from(opt.id.clone());
+                    let view_pick = cx.entity();
+                    div()
+                        .id(id)
+                        .h(px(row_h))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(if selected {
+                            theme.accent_soft
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(theme.row_hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            on_select(cx);
+                            view_pick.update(cx, |this, cx| {
+                                this.open_dropdown = None;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(if selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if selected {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .whitespace_nowrap()
+                                .child(lbl),
+                        )
+                        .when(selected, |el| {
+                            el.child(icon(Icon::Check, 12.5, theme.accent))
+                        })
+                        .into_any_element()
+                })
+                .collect();
+
+            let view_scrim = cx.entity();
+            Some(
+                div()
+                    .id("settings-dropdown-scrim")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_scrim.update(cx, |this, cx| {
+                            this.open_dropdown = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .id("settings-dropdown-menu")
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(menu_w))
+                            .p(px(pad_y))
+                            .rounded(px(12.0))
+                            .bg(theme.solid_card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .shadow(theme.popover_shadow())
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .gap(px(row_gap))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(items),
+                    )
+                    .into_any_element(),
+            )
+        });
 
         div()
             .id("snipark-settings-window")
@@ -1510,6 +1652,7 @@ impl Render for SettingsWindowView {
                 |el, bg| el.child(bg),
             )
             .child(window_card)
+            .when_some(dropdown_overlay, |el, ov| el.child(ov))
     }
 }
 

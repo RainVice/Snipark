@@ -40,8 +40,9 @@ use crate::capture::overlay_view::{
 };
 use crate::capture::pin_view::{PinWindowConfig, PinWindowView};
 use crate::capture::record_hud_view::{
-    RecordFrameView, RecordResultWindowConfig, RecordResultWindowView, RecordToolbarConfig,
-    RecordToolbarView, compute_record_result_window_rect, compute_record_toolbar_pill_size,
+    RecordFrameView, RecordResultPayload, RecordResultWindowConfig, RecordResultWindowView,
+    RecordToolbarConfig, RecordToolbarView, compute_record_result_window_rect,
+    compute_record_toolbar_pill_size,
 };
 use crate::capture::scroll_hud_view::{
     SCROLL_TOOLBAR_GLASS_PAD, ScrollFrameView, ScrollPreviewView, ScrollToolbarConfig,
@@ -2357,6 +2358,9 @@ impl CaptureCoordinator {
                             coordinator: coord_tb.clone(),
                             control,
                             initial_settings: init_settings,
+                            anchor_win_rect: tb_rect,
+                            display_logical,
+                            scale_factor,
                             locale,
                             theme_mode,
                             glass,
@@ -2662,7 +2666,9 @@ impl CaptureCoordinator {
         };
         let (pw, ph) = compute_record_toolbar_pill_size(self.locale, phase);
         let next = compute_record_toolbar_rect(logical_rect, display_logical, pw, ph);
+        let view = tb.view.clone();
         let _ = tb.handle.update(cx, |_, window, cx| {
+            view.update(cx, |v, _| v.sync_anchor_rect(next));
             if is_windows() || is_macos() {
                 if let Some(raw) = raw_window_handle_of(window) {
                     position_floating_window(raw, next, scale_factor);
@@ -2685,12 +2691,25 @@ impl CaptureCoordinator {
         match outcome {
             Ok(summary) => {
                 let ref_ok = write_file_ref_to_os_clipboard(&summary.output_path).is_ok();
-                self.open_record_result_window(summary, ref_ok, display_logical, scale_factor, cx);
+                self.open_record_result_window(
+                    RecordResultPayload::Success {
+                        summary,
+                        clipboard_ref_copied: ref_ok,
+                    },
+                    display_logical,
+                    scale_factor,
+                    cx,
+                );
             }
             Err(err) if err == "cancelled" => {}
             Err(err) => {
-                let msg = t_args(self.locale, TextKey::ToastRecordFailed, &[("error", &err)]);
-                self.emit_toast(msg, true, cx);
+                tracing::error!("screen recording failed: {err}");
+                self.open_record_result_window(
+                    RecordResultPayload::Error { message: err },
+                    display_logical,
+                    scale_factor,
+                    cx,
+                );
             }
         }
     }
@@ -2733,8 +2752,7 @@ impl CaptureCoordinator {
 
     fn open_record_result_window(
         &mut self,
-        summary: RecordingSummary,
-        clipboard_ref_copied: bool,
+        payload: RecordResultPayload,
         display_logical: Rect,
         scale_factor: f32,
         cx: &mut Context<Self>,
@@ -2781,8 +2799,7 @@ impl CaptureCoordinator {
                     RecordResultWindowView::new(
                         RecordResultWindowConfig {
                             coordinator: coord.clone(),
-                            summary,
-                            clipboard_ref_copied,
+                            payload,
                             backdrop,
                             locale,
                             theme_mode,
