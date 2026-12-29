@@ -17,6 +17,34 @@ use crate::error::StorageError;
 
 pub const CURRENT_SCHEMA_VERSION: &str = "1";
 
+const ENTRY_SELECT_COLS: &str = "e.id, e.kind, e.content_version, e.payload_hash, e.summary, \
+     e.char_count, e.line_count, e.byte_size, e.pinned, e.favorited, e.locked, e.is_sensitive, \
+     e.created_at, e.last_copied_at";
+
+#[derive(Debug)]
+pub struct NewCapturedEntry<'a> {
+    pub kind: ContentKind,
+    pub payload_hash: &'a str,
+    pub summary: &'a str,
+    pub char_count: usize,
+    pub line_count: usize,
+    pub byte_size: u64,
+    pub is_sensitive: bool,
+    pub captured_at: DateTime<Utc>,
+    pub representations: Vec<Representation>,
+    pub source_app: Option<&'a SourceApp>,
+    pub source_method: SourceMethod,
+    pub source_confidence: SourceConfidence,
+    pub deduplicate: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EntryFlag {
+    Pinned,
+    Favorited,
+    Locked,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EntryQuery {
     pub category: CategoryFilter,
@@ -41,7 +69,7 @@ pub enum ClearRange {
     AllUnprotected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct StorageStats {
     pub db_bytes: u64,
     pub attachments_bytes: u64,
@@ -137,6 +165,8 @@ impl Storage {
 
         if !existing_non_empty {
             init_schema(&conn)?;
+        } else {
+            ensure_ocr_results_table(&conn)?;
         }
 
         let attachments = AttachmentStore::new(attachments_dir)?;
@@ -145,16 +175,14 @@ impl Storage {
             db_path,
             attachments,
         };
-        let _ = storage.clean_orphan_attachments();
+        if let Err(err) = storage.clean_orphan_attachments() {
+            tracing::warn!("startup orphan attachment cleanup skipped: {err}");
+        }
         Ok(storage)
     }
 
     pub fn attachments(&self) -> &AttachmentStore {
         &self.attachments
-    }
-
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
     }
 
     pub fn checkpoint_on_shutdown(&self) -> Result<(), StorageError> {
@@ -172,23 +200,26 @@ impl Storage {
 
     /// Inserts a new entry or deduplicates against an existing entry matching `payload_hash`.
     /// Returns `(entry_id, was_deduplicated)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn store_captured_entry(
         &mut self,
-        kind: ContentKind,
-        payload_hash: &str,
-        summary: &str,
-        char_count: usize,
-        line_count: usize,
-        byte_size: u64,
-        is_sensitive: bool,
-        captured_at: DateTime<Utc>,
-        representations: Vec<Representation>,
-        source_app: Option<&SourceApp>,
-        source_method: SourceMethod,
-        source_confidence: SourceConfidence,
-        deduplicate: bool,
+        input: NewCapturedEntry<'_>,
     ) -> Result<(EntryId, bool), StorageError> {
+        let NewCapturedEntry {
+            kind,
+            payload_hash,
+            summary,
+            char_count,
+            line_count,
+            byte_size,
+            is_sensitive,
+            captured_at,
+            representations,
+            source_app,
+            source_method,
+            source_confidence,
+            deduplicate,
+        } = input;
+
         // Publish any raw ImageBytes atomically before opening the SQLite write transaction.
         let mut materialized_reps = Vec::with_capacity(representations.len());
         let mut published_attachments: Vec<ImageAttachment> = Vec::new();
@@ -301,54 +332,12 @@ impl Storage {
             ],
         )?;
 
-        let mut searchable_parts = Vec::new();
-        for rep in &materialized_reps {
-            match &rep.payload {
-                RepresentationPayload::PlainText { text } => {
-                    searchable_parts.push(text.clone());
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'plain_text', ?3, NULL, NULL)",
-                        params![entry_id.as_str(), rep.format, text],
-                    )?;
-                }
-                RepresentationPayload::Html { html } => {
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'html', ?3, NULL, NULL)",
-                        params![entry_id.as_str(), rep.format, html],
-                    )?;
-                }
-                RepresentationPayload::Rtf { rtf } => {
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'rtf', ?3, NULL, NULL)",
-                        params![entry_id.as_str(), rep.format, rtf],
-                    )?;
-                }
-                RepresentationPayload::ImageRef(att) => {
-                    searchable_parts.push(format!("image {}x{}", att.width, att.height));
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'image', NULL, ?3, NULL)",
-                        params![entry_id.as_str(), rep.format, att.attachment_id],
-                    )?;
-                }
-                RepresentationPayload::FileList { files } => {
-                    for f in files {
-                        searchable_parts.push(f.name.clone());
-                        searchable_parts.push(f.path.clone());
-                    }
-                    let json = serde_json::to_string(files)?;
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'file_list', NULL, NULL, ?3)",
-                        params![entry_id.as_str(), rep.format, json],
-                    )?;
-                }
-                RepresentationPayload::ImageBytes { .. } => {}
-            }
-        }
+        let searchable_text = insert_representations_and_searchable(
+            &tx,
+            entry_id.as_str(),
+            &materialized_reps,
+            None,
+        )?;
 
         let occ_id = Uuid::now_v7().to_string();
         tx.execute(
@@ -364,7 +353,6 @@ impl Storage {
             ],
         )?;
 
-        let searchable_text = searchable_parts.join("\n");
         update_search_index(&tx, entry_id.as_str(), &searchable_text)?;
 
         tx.commit()?;
@@ -372,32 +360,26 @@ impl Storage {
     }
 
     pub fn get_entry(&self, id: &EntryId) -> Result<Option<Entry>, StorageError> {
-        let row_opt = self
+        let sql = format!("SELECT {ENTRY_SELECT_COLS} FROM entries e WHERE e.id = ?1");
+        let raw_opt = self
             .conn
-            .query_row(
-                "SELECT id, kind, content_version, payload_hash, summary, char_count, line_count,
-                        byte_size, pinned, favorited, locked, is_sensitive, created_at, last_copied_at
-                 FROM entries WHERE id = ?1",
-                params![id.as_str()],
-                row_to_entry_shell,
-            )
+            .query_row(&sql, params![id.as_str()], read_raw_entry_row)
             .optional()?;
 
-        let Some(mut entry) = row_opt else {
+        let Some(raw) = raw_opt else {
             return Ok(None);
         };
+        let mut entry = parse_entry_shell(raw)?;
         self.hydrate_entries(std::slice::from_mut(&mut entry))?;
         Ok(Some(entry))
     }
 
     pub fn query_entries(&self, query: &EntryQuery) -> Result<Vec<Entry>, StorageError> {
-        let mut sql = String::from(
-            "SELECT e.id, e.kind, e.content_version, e.payload_hash, e.summary, e.char_count,
-                    e.line_count, e.byte_size, e.pinned, e.favorited, e.locked, e.is_sensitive,
-                    e.created_at, e.last_copied_at
+        let mut sql = format!(
+            "SELECT {ENTRY_SELECT_COLS}
              FROM entries e
              LEFT JOIN search_index si ON si.entry_id = e.id
-             WHERE 1=1",
+             WHERE 1=1"
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -467,7 +449,7 @@ impl Storage {
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
-            entries.push(row_to_entry_shell(row)?);
+            entries.push(parse_entry_shell(read_raw_entry_row(row)?)?);
         }
         drop(rows);
         drop(stmt);
@@ -478,21 +460,20 @@ impl Storage {
     }
 
     fn hydrate_entries(&self, entries: &mut [Entry]) -> Result<(), StorageError> {
+        const CHUNK_SIZE: usize = 400;
         if entries.is_empty() {
             return Ok(());
         }
-        const CHUNK_SIZE: usize = 400;
 
         for chunk in entries.chunks_mut(CHUNK_SIZE) {
             let mut idx_by_id = std::collections::HashMap::with_capacity(chunk.len());
             for (idx, entry) in chunk.iter().enumerate() {
-                idx_by_id.insert(entry.id.as_str().to_owned(), idx);
+                idx_by_id.insert(entry.id.0.clone(), idx);
             }
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let id_params: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|e| rusqlite::types::Value::Text(e.id.as_str().to_owned()))
-                .collect();
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let id_params: Vec<String> = chunk.iter().map(|e| e.id.0.clone()).collect();
 
             let rep_sql = format!(
                 "SELECT r.entry_id, r.format, r.kind, r.text_body, r.file_list_json,
@@ -532,6 +513,7 @@ impl Storage {
                         mime,
                     ))
                 })?;
+
             for row in rep_rows {
                 let (
                     entry_id,
@@ -552,39 +534,60 @@ impl Storage {
                 };
                 let payload = match kind.as_str() {
                     "plain_text" => RepresentationPayload::PlainText {
-                        text: text_body.unwrap_or_default(),
+                        text: text_body.ok_or_else(|| {
+                            StorageError::CorruptDatabase(
+                                "plain_text representation missing text_body".into(),
+                            )
+                        })?,
                     },
                     "html" => RepresentationPayload::Html {
-                        html: text_body.unwrap_or_default(),
+                        html: text_body.ok_or_else(|| {
+                            StorageError::CorruptDatabase(
+                                "html representation missing text_body".into(),
+                            )
+                        })?,
                     },
                     "rtf" => RepresentationPayload::Rtf {
-                        rtf: text_body.unwrap_or_default(),
+                        rtf: text_body.ok_or_else(|| {
+                            StorageError::CorruptDatabase(
+                                "rtf representation missing text_body".into(),
+                            )
+                        })?,
                     },
                     "image" => {
-                        if let (Some(attachment_id), Some(rel_path), Some(sha256)) =
-                            (att_id, rel_path, sha256)
-                        {
-                            RepresentationPayload::ImageRef(ImageAttachment {
-                                attachment_id,
-                                rel_path,
-                                sha256,
-                                byte_size: byte_size.unwrap_or(0).max(0) as u64,
-                                width: width.unwrap_or(0).max(0) as u32,
-                                height: height.unwrap_or(0).max(0) as u32,
-                                mime: mime.unwrap_or_else(|| "image/png".into()),
-                            })
-                        } else {
-                            continue;
-                        }
+                        let (Some(attachment_id), Some(rel_path), Some(sha256), Some(mime)) =
+                            (att_id, rel_path, sha256, mime)
+                        else {
+                            return Err(StorageError::CorruptDatabase(
+                                "image representation missing attachment row".into(),
+                            ));
+                        };
+                        RepresentationPayload::ImageRef(ImageAttachment {
+                            attachment_id,
+                            rel_path,
+                            sha256,
+                            byte_size: byte_size.unwrap_or(0).max(0) as u64,
+                            width: width.unwrap_or(0).max(0) as u32,
+                            height: height.unwrap_or(0).max(0) as u32,
+                            mime,
+                        })
                     }
                     "file_list" => {
-                        let files: Vec<FileRef> = file_list_json
-                            .as_deref()
-                            .and_then(|j| serde_json::from_str(j).ok())
-                            .unwrap_or_default();
+                        let json = file_list_json.as_deref().ok_or_else(|| {
+                            StorageError::CorruptDatabase(
+                                "file_list representation missing file_list_json".into(),
+                            )
+                        })?;
+                        let files: Vec<FileRef> = serde_json::from_str(json).map_err(|e| {
+                            StorageError::CorruptDatabase(format!("invalid file_list_json: {e}"))
+                        })?;
                         RepresentationPayload::FileList { files }
                     }
-                    _ => continue,
+                    other => {
+                        return Err(StorageError::CorruptDatabase(format!(
+                            "unknown representation kind: {other}"
+                        )));
+                    }
                 };
                 chunk[idx]
                     .representations
@@ -643,16 +646,23 @@ impl Storage {
                     }),
                     _ => None,
                 };
-                let parsed_time = DateTime::parse_from_rfc3339(&captured_at)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let parsed_method = SourceMethod::parse_str(&method).ok_or_else(|| {
+                    StorageError::CorruptDatabase(format!("invalid source method: {method}"))
+                })?;
+                let parsed_confidence =
+                    SourceConfidence::parse_str(&confidence).ok_or_else(|| {
+                        StorageError::CorruptDatabase(format!(
+                            "invalid source confidence: {confidence}"
+                        ))
+                    })?;
+                let parsed_time = parse_rfc3339_utc(&captured_at, "occurrences.captured_at")?;
                 let eid = chunk[idx].id.clone();
                 chunk[idx].occurrences.push(Occurrence {
                     id,
                     entry_id: eid,
                     app,
-                    method: SourceMethod::parse_str(&method),
-                    confidence: SourceConfidence::parse_str(&confidence),
+                    method: parsed_method,
+                    confidence: parsed_confidence,
                     captured_at: parsed_time,
                 });
             }
@@ -673,9 +683,98 @@ impl Storage {
                     chunk[idx].category_ids.push(cid);
                 }
             }
+
+            let ocr_sql = format!(
+                "SELECT entry_id, content_version, text_body FROM ocr_results
+                 WHERE entry_id IN ({placeholders})"
+            );
+            let mut ocr_stmt = self.conn.prepare(&ocr_sql)?;
+            let ocr_rows =
+                ocr_stmt.query_map(rusqlite::params_from_iter(id_params.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+            for row in ocr_rows {
+                let (entry_id, ver, text_body) = row?;
+                if let Some(&idx) = idx_by_id.get(&entry_id)
+                    && ver >= 0
+                    && chunk[idx].content_version == ver as u64
+                {
+                    chunk[idx].ocr_text = Some(text_body);
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Saves derived OCR text strictly linked to `(entry_id, expected_version)` (`doc/04-architecture.md` & `G07`).
+    /// Returns `Ok(false)` (silently dropping the late result) if the entry was deleted or its
+    /// `content_version` changed, guaranteeing OCR never resurrects deleted items or replaces images.
+    pub fn save_ocr_result(
+        &mut self,
+        entry_id: &EntryId,
+        expected_version: u64,
+        text: &str,
+        engine_id: &str,
+    ) -> Result<bool, StorageError> {
+        let tx = self.conn.transaction()?;
+        let current_version: Option<i64> = tx
+            .query_row(
+                "SELECT content_version FROM entries WHERE id = ?1",
+                params![entry_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(ver) = current_version else {
+            return Ok(false);
+        };
+        if ver.max(1) as u64 != expected_version {
+            return Ok(false);
+        }
+
+        let trimmed = text.trim();
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO ocr_results (entry_id, content_version, text_body, engine_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(entry_id) DO UPDATE SET
+                content_version = excluded.content_version,
+                text_body = excluded.text_body,
+                engine_id = excluded.engine_id,
+                created_at = excluded.created_at",
+            params![
+                entry_id.as_str(),
+                expected_version as i64,
+                trimmed,
+                engine_id,
+                now
+            ],
+        )?;
+
+        let existing_search: String = tx
+            .query_row(
+                "SELECT searchable_text FROM search_index WHERE entry_id = ?1",
+                params![entry_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let base_search = existing_search
+            .split("\n[ocr]\n")
+            .next()
+            .unwrap_or(&existing_search);
+        let next_search = if trimmed.is_empty() {
+            base_search.to_string()
+        } else {
+            format!("{base_search}\n[ocr]\n{trimmed}")
+        };
+        update_search_index(&tx, entry_id.as_str(), &next_search)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_source_facets(&self) -> Result<Vec<SourceFacet>, StorageError> {
@@ -701,28 +800,32 @@ impl Storage {
         Ok(result)
     }
 
-    pub fn set_pin(&mut self, id: &EntryId, pinned: bool) -> Result<(), StorageError> {
-        self.conn.execute(
-            "UPDATE entries SET pinned = ?1 WHERE id = ?2",
-            params![i32::from(pinned), id.as_str()],
-        )?;
+    fn set_entry_flag(
+        &mut self,
+        id: &EntryId,
+        flag: EntryFlag,
+        value: bool,
+    ) -> Result<(), StorageError> {
+        let sql = match flag {
+            EntryFlag::Pinned => "UPDATE entries SET pinned = ?1 WHERE id = ?2",
+            EntryFlag::Favorited => "UPDATE entries SET favorited = ?1 WHERE id = ?2",
+            EntryFlag::Locked => "UPDATE entries SET locked = ?1 WHERE id = ?2",
+        };
+        self.conn
+            .execute(sql, params![i32::from(value), id.as_str()])?;
         Ok(())
+    }
+
+    pub fn set_pin(&mut self, id: &EntryId, pinned: bool) -> Result<(), StorageError> {
+        self.set_entry_flag(id, EntryFlag::Pinned, pinned)
     }
 
     pub fn set_favorite(&mut self, id: &EntryId, favorited: bool) -> Result<(), StorageError> {
-        self.conn.execute(
-            "UPDATE entries SET favorited = ?1 WHERE id = ?2",
-            params![i32::from(favorited), id.as_str()],
-        )?;
-        Ok(())
+        self.set_entry_flag(id, EntryFlag::Favorited, favorited)
     }
 
     pub fn set_lock(&mut self, id: &EntryId, locked: bool) -> Result<(), StorageError> {
-        self.conn.execute(
-            "UPDATE entries SET locked = ?1 WHERE id = ?2",
-            params![i32::from(locked), id.as_str()],
-        )?;
-        Ok(())
+        self.set_entry_flag(id, EntryFlag::Locked, locked)
     }
 
     pub fn reclassify_entry(
@@ -752,14 +855,11 @@ impl Storage {
         }
 
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM search_fts WHERE entry_id = ?1",
-            params![id.as_str()],
-        )?;
         tx.execute("DELETE FROM entries WHERE id = ?1", params![id.as_str()])?;
         let unreferenced = sweep_unreferenced_attachment_rows(&tx)?;
         tx.commit()?;
 
+        // Best-effort post-commit disk cleanup; any locked file is reaped on next open/vacuum.
         for rel in unreferenced {
             let _ = self.attachments.remove_file(&rel);
         }
@@ -795,67 +895,12 @@ impl Storage {
             ],
         )?;
 
-        let mut searchable_parts = Vec::new();
-        for rep in &entry.representations {
-            match &rep.payload {
-                RepresentationPayload::PlainText { text } => {
-                    searchable_parts.push(text.clone());
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'plain_text', ?3, NULL, NULL)",
-                        params![entry.id.as_str(), rep.format, text],
-                    )?;
-                }
-                RepresentationPayload::Html { html } => {
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'html', ?3, NULL, NULL)",
-                        params![entry.id.as_str(), rep.format, html],
-                    )?;
-                }
-                RepresentationPayload::Rtf { rtf } => {
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'rtf', ?3, NULL, NULL)",
-                        params![entry.id.as_str(), rep.format, rtf],
-                    )?;
-                }
-                RepresentationPayload::ImageRef(att) => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO attachments (id, rel_path, sha256, byte_size, width, height, mime, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            att.attachment_id,
-                            att.rel_path,
-                            att.sha256,
-                            att.byte_size as i64,
-                            att.width as i64,
-                            att.height as i64,
-                            att.mime,
-                            created
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'image', NULL, ?3, NULL)",
-                        params![entry.id.as_str(), rep.format, att.attachment_id],
-                    )?;
-                }
-                RepresentationPayload::FileList { files } => {
-                    for f in files {
-                        searchable_parts.push(f.name.clone());
-                        searchable_parts.push(f.path.clone());
-                    }
-                    let json = serde_json::to_string(files)?;
-                    tx.execute(
-                        "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
-                         VALUES (?1, ?2, 'file_list', NULL, NULL, ?3)",
-                        params![entry.id.as_str(), rep.format, json],
-                    )?;
-                }
-                RepresentationPayload::ImageBytes { .. } => {}
-            }
-        }
+        let searchable = insert_representations_and_searchable(
+            &tx,
+            entry.id.as_str(),
+            &entry.representations,
+            Some(&created),
+        )?;
 
         for occ in &entry.occurrences {
             let app_key = if let Some(app) = &occ.app {
@@ -889,7 +934,7 @@ impl Storage {
             )?;
         }
 
-        update_search_index(&tx, entry.id.as_str(), &searchable_parts.join("\n"))?;
+        update_search_index(&tx, entry.id.as_str(), &searchable)?;
         tx.commit()?;
         Ok(())
     }
@@ -997,21 +1042,6 @@ impl Storage {
         Ok(())
     }
 
-    pub fn reorder_custom_categories(
-        &mut self,
-        ordered_ids: &[String],
-    ) -> Result<(), StorageError> {
-        let tx = self.conn.transaction()?;
-        for (idx, id) in ordered_ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE categories SET sort_order = ?1 WHERE id = ?2 AND is_system = 0",
-                params![((idx as i32) + 1) * 10, id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn add_entry_to_category(
         &mut self,
         entry_id: &EntryId,
@@ -1069,9 +1099,7 @@ impl Storage {
 
         for row in rows {
             let (id, copied_str, bytes) = row?;
-            let copied_at = DateTime::parse_from_rfc3339(&copied_str)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or(now);
+            let copied_at = parse_rfc3339_utc(&copied_str, "entries.last_copied_at")?;
 
             let expired = cutoff.is_some_and(|c| copied_at < c);
             let over_count = limits.max_entries.is_some_and(|max_c| kept_count >= max_c);
@@ -1136,9 +1164,7 @@ impl Storage {
         let mut ids = Vec::new();
         for row in rows {
             let (id, copied_str) = row?;
-            let copied = DateTime::parse_from_rfc3339(&copied_str)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or(now);
+            let copied = parse_rfc3339_utc(&copied_str, "entries.last_copied_at")?;
             let matches = match threshold {
                 Some(t) => copied >= t,
                 None => true,
@@ -1173,7 +1199,6 @@ impl Storage {
     fn delete_entry_ids_batch(&mut self, ids: &[String]) -> Result<usize, StorageError> {
         let tx = self.conn.transaction()?;
         for id in ids {
-            tx.execute("DELETE FROM search_fts WHERE entry_id = ?1", params![id])?;
             tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
         }
         let unreferenced = sweep_unreferenced_attachment_rows(&tx)?;
@@ -1290,7 +1315,6 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        INSERT INTO meta (key, value) VALUES ('schema_version', '1');
         INSERT INTO meta (key, value) VALUES ('app_name', 'Snipark');
 
         CREATE TABLE entries (
@@ -1384,15 +1408,101 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE TABLE search_index (
             entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
             searchable_text TEXT NOT NULL
-        );
-
-        CREATE VIRTUAL TABLE search_fts USING fts5(
-            entry_id UNINDEXED,
-            searchable_text,
-            tokenize='unicode61'
         );",
     )?;
+    ensure_ocr_results_table(conn)?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
+        params![CURRENT_SCHEMA_VERSION],
+    )?;
     Ok(())
+}
+
+fn ensure_ocr_results_table(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ocr_results (
+            entry_id TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+            content_version INTEGER NOT NULL,
+            text_body TEXT NOT NULL,
+            engine_id TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ocr_version ON ocr_results(entry_id, content_version);",
+    )?;
+    Ok(())
+}
+
+fn insert_representations_and_searchable(
+    tx: &Transaction<'_>,
+    entry_id: &str,
+    representations: &[Representation],
+    attachment_created_at: Option<&str>,
+) -> Result<String, StorageError> {
+    let mut searchable_parts = Vec::new();
+    for rep in representations {
+        match &rep.payload {
+            RepresentationPayload::PlainText { text } => {
+                searchable_parts.push(text.clone());
+                tx.execute(
+                    "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
+                     VALUES (?1, ?2, 'plain_text', ?3, NULL, NULL)",
+                    params![entry_id, rep.format, text],
+                )?;
+            }
+            RepresentationPayload::Html { html } => {
+                tx.execute(
+                    "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
+                     VALUES (?1, ?2, 'html', ?3, NULL, NULL)",
+                    params![entry_id, rep.format, html],
+                )?;
+            }
+            RepresentationPayload::Rtf { rtf } => {
+                tx.execute(
+                    "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
+                     VALUES (?1, ?2, 'rtf', ?3, NULL, NULL)",
+                    params![entry_id, rep.format, rtf],
+                )?;
+            }
+            RepresentationPayload::ImageRef(att) => {
+                searchable_parts.push(format!("image {}x{}", att.width, att.height));
+                if let Some(created_at) = attachment_created_at {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO attachments (id, rel_path, sha256, byte_size, width, height, mime, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            att.attachment_id,
+                            att.rel_path,
+                            att.sha256,
+                            att.byte_size as i64,
+                            att.width as i64,
+                            att.height as i64,
+                            att.mime,
+                            created_at,
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
+                     VALUES (?1, ?2, 'image', NULL, ?3, NULL)",
+                    params![entry_id, rep.format, att.attachment_id],
+                )?;
+            }
+            RepresentationPayload::FileList { files } => {
+                for f in files {
+                    searchable_parts.push(f.name.clone());
+                    searchable_parts.push(f.path.clone());
+                }
+                let json = serde_json::to_string(files)?;
+                tx.execute(
+                    "INSERT INTO representations (entry_id, format, kind, text_body, attachment_id, file_list_json)
+                     VALUES (?1, ?2, 'file_list', NULL, NULL, ?3)",
+                    params![entry_id, rep.format, json],
+                )?;
+            }
+            RepresentationPayload::ImageBytes { .. } => {}
+        }
+    }
+    Ok(searchable_parts.join("\n"))
 }
 
 fn update_search_index(
@@ -1403,14 +1513,6 @@ fn update_search_index(
     tx.execute(
         "INSERT INTO search_index (entry_id, searchable_text) VALUES (?1, ?2)
          ON CONFLICT(entry_id) DO UPDATE SET searchable_text = excluded.searchable_text",
-        params![entry_id, searchable_text],
-    )?;
-    tx.execute(
-        "DELETE FROM search_fts WHERE entry_id = ?1",
-        params![entry_id],
-    )?;
-    tx.execute(
-        "INSERT INTO search_fts (entry_id, searchable_text) VALUES (?1, ?2)",
         params![entry_id, searchable_text],
     )?;
     Ok(())
@@ -1439,47 +1541,76 @@ fn sweep_unreferenced_attachment_rows(tx: &Transaction<'_>) -> Result<Vec<String
     Ok(rels)
 }
 
-fn row_to_entry_shell(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
-    let id: String = row.get(0)?;
-    let kind_str: String = row.get(1)?;
-    let content_version: i64 = row.get(2)?;
-    let payload_hash: String = row.get(3)?;
-    let summary: String = row.get(4)?;
-    let char_count: i64 = row.get(5)?;
-    let line_count: i64 = row.get(6)?;
-    let byte_size: i64 = row.get(7)?;
-    let pinned: i32 = row.get(8)?;
-    let favorited: i32 = row.get(9)?;
-    let locked: i32 = row.get(10)?;
-    let is_sensitive: i32 = row.get(11)?;
-    let created_str: String = row.get(12)?;
-    let copied_str: String = row.get(13)?;
+fn parse_rfc3339_utc(raw: &str, column: &str) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|e| {
+            StorageError::CorruptDatabase(format!("invalid {column} timestamp {raw:?}: {e}"))
+        })
+}
 
-    let created_at = DateTime::parse_from_rfc3339(&created_str)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let last_copied_at = DateTime::parse_from_rfc3339(&copied_str)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or(created_at);
+struct RawEntryRow {
+    id: String,
+    kind_str: String,
+    content_version: i64,
+    payload_hash: String,
+    summary: String,
+    char_count: i64,
+    line_count: i64,
+    byte_size: i64,
+    pinned: i32,
+    favorited: i32,
+    locked: i32,
+    is_sensitive: i32,
+    created_str: String,
+    copied_str: String,
+}
+
+fn read_raw_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntryRow> {
+    Ok(RawEntryRow {
+        id: row.get(0)?,
+        kind_str: row.get(1)?,
+        content_version: row.get(2)?,
+        payload_hash: row.get(3)?,
+        summary: row.get(4)?,
+        char_count: row.get(5)?,
+        line_count: row.get(6)?,
+        byte_size: row.get(7)?,
+        pinned: row.get(8)?,
+        favorited: row.get(9)?,
+        locked: row.get(10)?,
+        is_sensitive: row.get(11)?,
+        created_str: row.get(12)?,
+        copied_str: row.get(13)?,
+    })
+}
+
+fn parse_entry_shell(raw: RawEntryRow) -> Result<Entry, StorageError> {
+    let kind = ContentKind::parse_str(&raw.kind_str).ok_or_else(|| {
+        StorageError::CorruptDatabase(format!("invalid entries.kind: {}", raw.kind_str))
+    })?;
+    let created_at = parse_rfc3339_utc(&raw.created_str, "entries.created_at")?;
+    let last_copied_at = parse_rfc3339_utc(&raw.copied_str, "entries.last_copied_at")?;
 
     Ok(Entry {
-        id: EntryId(id),
-        kind: ContentKind::parse_str(&kind_str).unwrap_or(ContentKind::Text),
-        content_version: content_version.max(1) as u64,
-        payload_hash,
-        summary,
-        char_count: char_count.max(0) as usize,
-        line_count: line_count.max(0) as usize,
-        byte_size: byte_size.max(0) as u64,
-        pinned: pinned != 0,
-        favorited: favorited != 0,
-        locked: locked != 0,
-        is_sensitive: is_sensitive != 0,
+        id: EntryId(raw.id),
+        kind,
+        content_version: raw.content_version.max(1) as u64,
+        payload_hash: raw.payload_hash,
+        summary: raw.summary,
+        char_count: raw.char_count.max(0) as usize,
+        line_count: raw.line_count.max(0) as usize,
+        byte_size: raw.byte_size.max(0) as u64,
+        pinned: raw.pinned != 0,
+        favorited: raw.favorited != 0,
+        locked: raw.locked != 0,
+        is_sensitive: raw.is_sensitive != 0,
         created_at,
         last_copied_at,
         representations: Vec::new(),
         occurrences: Vec::new(),
         category_ids: Vec::new(),
+        ocr_text: None,
     })
 }
 
@@ -1489,25 +1620,166 @@ mod tests {
     use snipark_domain::{build_summary, compute_payload_hash};
 
     #[test]
-    fn refuses_legacy_schema_without_modifying_bytes() {
+    fn refuses_legacy_and_future_schema_without_modifying_bytes() {
+        for bad_version in ["0", "2", "99"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("snipark.db");
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     INSERT INTO meta (key, value) VALUES ('schema_version', '{bad_version}');"
+                ))
+                .unwrap();
+            }
+            let before = fs::read(&db_path).unwrap();
+            let res = Storage::open(dir.path());
+            assert!(matches!(
+                res,
+                Err(StorageError::UnsupportedFormatVersion { .. })
+            ));
+            let after = fs::read(&db_path).unwrap();
+            assert_eq!(
+                before, after,
+                "unsupported schema v{bad_version} DB bytes must never be altered"
+            );
+        }
+    }
+
+    #[test]
+    fn opens_existing_v1_db_with_legacy_settings_and_missing_ocr_table() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("snipark.db");
         {
             let conn = Connection::open(&db_path).unwrap();
+            init_schema(&conn).unwrap();
             conn.execute_batch(
-                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO meta (key, value) VALUES ('schema_version', '99');",
+                "DROP TABLE ocr_results;
+                 CREATE VIRTUAL TABLE search_fts USING fts5(entry_id UNINDEXED, searchable_text);",
+            )
+            .unwrap();
+            // Simulate pre-D35 settings JSON missing `glass.allow_screen_capture` and `capture`.
+            let partial_settings = serde_json::json!({
+                "language": "system",
+                "theme": "system",
+                "glass": {
+                    "engine": "liquid_gl",
+                    "refraction": 74,
+                    "bevel_width": 22,
+                    "core_legibility": 76,
+                    "dispersion": 65
+                },
+                "launch_at_login": false,
+                "remember_last_category": false,
+                "last_category_id": null,
+                "deduplicate": true,
+                "placement": { "mode": "caret_first" },
+                "preview_mode": "floating_bubble",
+                "panel_width": 480.0,
+                "panel_height": 440.0,
+                "preview_width": 328.0,
+                "row_height": 46.0,
+                "pinned_window": false,
+                "last_window_pos": null,
+                "onboarding_completed": true,
+                "retention": {
+                    "retention_days": 30,
+                    "max_entries": 1000,
+                    "max_total_bytes": 1073741824,
+                    "max_text_bytes": 5242880,
+                    "max_image_bytes": 31457280
+                },
+                "privacy": {
+                    "skip_sensitive_content": false,
+                    "app_blacklist": [],
+                    "hide_preview_content": false,
+                    "paused_until": null,
+                    "paused_indefinitely": false
+                },
+                "translation": {
+                    "enabled": false,
+                    "offline_only": false,
+                    "endpoint_url": "",
+                    "model": "gpt-4o-mini",
+                    "target_language": "follow_ui",
+                    "timeout_secs": 15,
+                    "consent_accepted": false,
+                    "require_sensitive_confirm": true
+                }
+            });
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)",
+                params![partial_settings.to_string()],
             )
             .unwrap();
         }
-        let before = fs::read(&db_path).unwrap();
-        let res = Storage::open(dir.path());
+
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let settings = storage.load_settings().unwrap();
+        assert!(!settings.glass.allow_screen_capture);
+        assert_eq!(settings.capture, snipark_domain::CaptureSettings::default());
+
+        let text = "still works after upgrade";
+        let reps = vec![Representation::plain_text(text)];
+        let hash = compute_payload_hash(ContentKind::Text, &reps);
+        let (id, _) = storage
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: text,
+                char_count: text.len(),
+                line_count: 1,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: Utc::now(),
+                representations: reps,
+                source_app: None,
+                source_method: SourceMethod::Unknown,
+                source_confidence: SourceConfidence::Unknown,
+                deduplicate: true,
+            })
+            .unwrap();
+        let entry = storage.get_entry(&id).unwrap().unwrap();
+        assert!(entry.ocr_text.is_none());
+    }
+
+    #[test]
+    fn fails_fast_on_corrupt_enum_values_without_default_masking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+
+        let text = "hello";
+        let reps = vec![Representation::plain_text(text)];
+        let hash = compute_payload_hash(ContentKind::Text, &reps);
+        let (id, _) = storage
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: text,
+                char_count: text.len(),
+                line_count: 1,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: Utc::now(),
+                representations: reps,
+                source_app: None,
+                source_method: SourceMethod::Unknown,
+                source_confidence: SourceConfidence::Unknown,
+                deduplicate: true,
+            })
+            .unwrap();
+
+        storage
+            .conn
+            .execute(
+                "UPDATE entries SET kind = 'corrupted_kind' WHERE id = ?1",
+                params![id.as_str()],
+            )
+            .unwrap();
         assert!(matches!(
-            res,
-            Err(StorageError::UnsupportedFormatVersion { .. })
+            storage.get_entry(&id),
+            Err(StorageError::CorruptDatabase(_))
         ));
-        let after = fs::read(&db_path).unwrap();
-        assert_eq!(before, after, "legacy DB bytes must never be altered");
     }
 
     #[test]
@@ -1533,40 +1805,40 @@ mod tests {
 
         let t1 = Utc::now();
         let (id1, dedup1) = storage
-            .store_captured_entry(
-                ContentKind::Text,
-                &hash,
-                &summary,
-                chars,
-                lines,
-                text.len() as u64,
-                false,
-                t1,
-                reps.clone(),
-                Some(&app1),
-                SourceMethod::ClipboardOwner,
-                SourceConfidence::Exact,
-                true,
-            )
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: &summary,
+                char_count: chars,
+                line_count: lines,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: t1,
+                representations: reps.clone(),
+                source_app: Some(&app1),
+                source_method: SourceMethod::ClipboardOwner,
+                source_confidence: SourceConfidence::Exact,
+                deduplicate: true,
+            })
             .unwrap();
         assert!(!dedup1);
 
         let (id2, dedup2) = storage
-            .store_captured_entry(
-                ContentKind::Text,
-                &hash,
-                &summary,
-                chars,
-                lines,
-                text.len() as u64,
-                false,
-                t1 + Duration::seconds(5),
-                reps,
-                Some(&app2),
-                SourceMethod::ForegroundWindow,
-                SourceConfidence::Inferred,
-                true,
-            )
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: &summary,
+                char_count: chars,
+                line_count: lines,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: t1 + Duration::seconds(5),
+                representations: reps,
+                source_app: Some(&app2),
+                source_method: SourceMethod::ForegroundWindow,
+                source_confidence: SourceConfidence::Inferred,
+                deduplicate: true,
+            })
             .unwrap();
         assert!(dedup2);
         assert_eq!(id1, id2);
@@ -1602,21 +1874,21 @@ mod tests {
         let reps = vec![Representation::plain_text(text)];
         let hash = compute_payload_hash(ContentKind::Text, &reps);
         let (id, _) = storage
-            .store_captured_entry(
-                ContentKind::Text,
-                &hash,
-                text,
-                text.len(),
-                1,
-                text.len() as u64,
-                false,
-                Utc::now(),
-                reps,
-                None,
-                SourceMethod::Unknown,
-                SourceConfidence::Unknown,
-                true,
-            )
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash,
+                summary: text,
+                char_count: text.len(),
+                line_count: 1,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: Utc::now(),
+                representations: reps,
+                source_app: None,
+                source_method: SourceMethod::Unknown,
+                source_confidence: SourceConfidence::Unknown,
+                deduplicate: true,
+            })
             .unwrap();
 
         let c1 = storage
@@ -1634,12 +1906,80 @@ mod tests {
     }
 
     #[test]
-    fn batch_hydrates_multiple_entries_with_reps_occurrences_and_categories() {
+    fn save_ocr_result_respects_version_deletion_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let (id, _) = storage
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Image,
+                payload_hash: "img-hash-ocr",
+                summary: "image 100x80",
+                char_count: 0,
+                line_count: 0,
+                byte_size: 4,
+                is_sensitive: false,
+                captured_at: Utc::now(),
+                representations: vec![Representation::image_bytes(
+                    vec![1, 2, 3, 4],
+                    100,
+                    80,
+                    "image/png",
+                )],
+                source_app: None,
+                source_method: SourceMethod::InternalAction,
+                source_confidence: SourceConfidence::Exact,
+                deduplicate: true,
+            })
+            .unwrap();
+
+        // Stale content_version is silently dropped
+        assert!(
+            !storage
+                .save_ocr_result(&id, 99, "stale text", "test")
+                .unwrap()
+        );
+        assert_eq!(storage.get_entry(&id).unwrap().unwrap().ocr_text, None);
+
+        // Matching version attaches OCR text and indexes it for search
+        assert!(
+            storage
+                .save_ocr_result(&id, 1, "Invoice #2026 总计", "test")
+                .unwrap()
+        );
+        let hydrated = storage.get_entry(&id).unwrap().unwrap();
+        assert_eq!(hydrated.ocr_text.as_deref(), Some("Invoice #2026 总计"));
+
+        let hits = storage
+            .query_entries(&EntryQuery {
+                search_query: "Invoice".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+
+        // After delete, late OCR arrives and must NOT resurrect the deleted entry
+        storage.delete_entry(&id, false).unwrap();
+        assert!(
+            !storage
+                .save_ocr_result(&id, 1, "late text", "test")
+                .unwrap()
+        );
+        assert!(storage.get_entry(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_hydrates_multiple_entries_with_reps_occurrences_categories_and_ocr() {
         let dir = tempfile::tempdir().unwrap();
         let mut storage = Storage::open(dir.path()).unwrap();
 
-        let empty = storage.query_entries(&EntryQuery::default()).unwrap();
-        assert!(empty.is_empty());
+        assert!(
+            storage
+                .query_entries(&EntryQuery::default())
+                .unwrap()
+                .is_empty()
+        );
 
         let c_alpha = storage
             .create_custom_category("Alpha", "#1854B4", "tag")
@@ -1672,26 +2012,25 @@ mod tests {
             ];
             let hash = compute_payload_hash(ContentKind::Text, &reps);
             let (id, _) = storage
-                .store_captured_entry(
-                    ContentKind::Text,
-                    &hash,
-                    &text,
-                    text.len(),
-                    1,
-                    text.len() as u64,
-                    false,
-                    base + Duration::seconds(i),
-                    reps,
-                    Some(&app1),
-                    SourceMethod::ClipboardOwner,
-                    SourceConfidence::Exact,
-                    true,
-                )
+                .store_captured_entry(NewCapturedEntry {
+                    kind: ContentKind::Text,
+                    payload_hash: &hash,
+                    summary: &text,
+                    char_count: text.len(),
+                    line_count: 1,
+                    byte_size: text.len() as u64,
+                    is_sensitive: false,
+                    captured_at: base + Duration::seconds(i),
+                    representations: reps,
+                    source_app: Some(&app1),
+                    source_method: SourceMethod::ClipboardOwner,
+                    source_confidence: SourceConfidence::Exact,
+                    deduplicate: true,
+                })
                 .unwrap();
             ids.push(id);
         }
 
-        // Add a second occurrence to entry 1 (making it newest and having 2 occurrences)
         let text1 = "batch entry 1";
         let reps1 = vec![
             Representation::plain_text(text1),
@@ -1704,27 +2043,32 @@ mod tests {
         ];
         let hash1 = compute_payload_hash(ContentKind::Text, &reps1);
         let (_, dedup) = storage
-            .store_captured_entry(
-                ContentKind::Text,
-                &hash1,
-                text1,
-                text1.len(),
-                1,
-                text1.len() as u64,
-                false,
-                base + Duration::seconds(10),
-                reps1,
-                Some(&app2),
-                SourceMethod::ForegroundWindow,
-                SourceConfidence::Inferred,
-                true,
-            )
+            .store_captured_entry(NewCapturedEntry {
+                kind: ContentKind::Text,
+                payload_hash: &hash1,
+                summary: text1,
+                char_count: text1.len(),
+                line_count: 1,
+                byte_size: text1.len() as u64,
+                is_sensitive: false,
+                captured_at: base + Duration::seconds(10),
+                representations: reps1,
+                source_app: Some(&app2),
+                source_method: SourceMethod::ForegroundWindow,
+                source_confidence: SourceConfidence::Inferred,
+                deduplicate: true,
+            })
             .unwrap();
         assert!(dedup);
 
         storage.add_entry_to_category(&ids[1], &c_beta.id).unwrap();
         storage.add_entry_to_category(&ids[1], &c_alpha.id).unwrap();
         storage.add_entry_to_category(&ids[2], &c_alpha.id).unwrap();
+        assert!(
+            storage
+                .save_ocr_result(&ids[2], 1, "OCR batch 2", "test")
+                .unwrap()
+        );
 
         let entries = storage.query_entries(&EntryQuery::default()).unwrap();
         assert_eq!(entries.len(), 3);
@@ -1745,13 +2089,16 @@ mod tests {
         assert_eq!(entries[0].category_ids.len(), 2);
         assert!(entries[0].category_ids.contains(&c_alpha.id));
         assert!(entries[0].category_ids.contains(&c_beta.id));
+        assert_eq!(entries[0].ocr_text, None);
 
         assert_eq!(entries[1].representations.len(), 2);
         assert_eq!(entries[1].occurrences.len(), 1);
         assert_eq!(entries[1].category_ids, vec![c_alpha.id]);
+        assert_eq!(entries[1].ocr_text.as_deref(), Some("OCR batch 2"));
 
         assert_eq!(entries[2].representations.len(), 2);
         assert_eq!(entries[2].occurrences.len(), 1);
         assert!(entries[2].category_ids.is_empty());
+        assert_eq!(entries[2].ocr_text, None);
     }
 }

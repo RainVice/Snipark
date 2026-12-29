@@ -11,6 +11,9 @@ pub use ports::{
 };
 pub use positioner::{
     CARET_GAP_PX, PREVIEW_GAP_PX, SCREEN_MARGIN_PX, compute_panel_bounds, compute_preview_bounds,
+    find_display_for_point, resolve_display_for_panel,
 };
-pub use service::{CaptureMetrics, ClipboardService, DiagnosticReport, RetentionApplyResult};
+pub use service::{
+    CaptureMetrics, ClipboardService, DiagnosticReport, EntryImagePayload, RetentionApplyResult,
+};
 pub use session::{TranslationSession, TranslationViewState};

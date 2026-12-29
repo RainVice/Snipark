@@ -1,0 +1,1550 @@
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, ObjectFit, ScrollHandle, Subscription, Window, div, img, prelude::*, px, rgba,
+    sampled_easing,
+};
+use snipark_application::TranslationViewState;
+use snipark_domain::{ContentKind, Entry, EntryId, GlassEngine, PlacementSide, ResolvedLocale};
+use snipark_i18n::{TextKey, t, t_args};
+
+use crate::clipboard::workspace::{
+    BubbleAnimPhase, WorkspaceModel, close_panel_and_preview_from, match_panel_shortcut,
+    request_open_settings_at, schedule_dual_window_blur_check, spawn_idle_memory_trim,
+};
+use crate::shared::config_store::{DismissPanel, SettingsTab};
+use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
+use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{
+    GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP, motion_duration_ms, spring_for_motion,
+};
+use crate::shared::rich_text::parse_rich_entry;
+use crate::shared::theme::{
+    RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
+};
+use crate::shared::translation::localized_lang_name;
+use crate::shared::ui_kit::{
+    SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
+};
+
+const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const PREVIEW_CHAR_LIMIT: usize = 12_000;
+const PAGE_SCROLL_STEP_PX: f32 = 180.0;
+
+/// Pure content-only floating Liquid Glass side preview bubble (`D13 / D17 / G07`).
+/// Supports full keyboard forwarding, cached file/image existence probes, M7 OCR actions, and
+/// OS reduced-motion transitions.
+pub struct PreviewBubbleView {
+    workspace: Entity<WorkspaceModel>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    cached_entry_key: Option<(EntryId, u64)>,
+    cached_file_exists: Vec<bool>,
+    cached_image_exists: Option<bool>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PreviewBubbleView {
+    pub fn new(
+        workspace: Entity<WorkspaceModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let scroll_handle = ScrollHandle::new();
+
+        let ws_obs = cx.observe(&workspace, |this, _, cx| {
+            this.sync_fs_caches(cx);
+            cx.notify();
+        });
+
+        let ws_act = workspace.clone();
+        let act_obs = cx.observe_window_activation(window, move |_, window, cx| {
+            let active = window.is_window_active();
+            let ws_for_blur = ws_act.clone();
+            ws_act.update(cx, |ws, _| {
+                ws.preview_active = active;
+            });
+            if !active {
+                schedule_dual_window_blur_check(ws_for_blur, cx);
+            }
+        });
+
+        let ws_app = workspace.clone();
+        let app_obs = cx.observe_window_appearance(window, move |_, window, cx| {
+            let app = window.appearance();
+            ws_app.update(cx, |ws, cx| {
+                ws.sync_resolved_appearance(app, cx);
+                cx.notify();
+            });
+        });
+
+        // Do NOT call `window.focus` here: PreviewBubble is non-activating (`WS_EX_NOACTIVATE` /
+        // `NonactivatingPanel`) so opening/switching bubbles never steals focus from MainPanelView.
+        let mut view = Self {
+            workspace,
+            focus_handle,
+            scroll_handle,
+            cached_entry_key: None,
+            cached_file_exists: Vec::new(),
+            cached_image_exists: None,
+            _subscriptions: vec![ws_obs, act_obs, app_obs],
+        };
+        view.sync_fs_caches(cx);
+        view
+    }
+
+    /// Probes local file/image existence ONLY when the displayed entry identity or version changes,
+    /// avoiding synchronous filesystem syscalls on every render frame.
+    fn sync_fs_caches(&mut self, cx: &mut Context<Self>) {
+        let (key, file_paths, image_path) = {
+            let ws = self.workspace.read(cx);
+            let Some(entry) = ws.displayed_bubble_entry() else {
+                self.cached_entry_key = None;
+                self.cached_file_exists.clear();
+                self.cached_image_exists = None;
+                return;
+            };
+            let key = (entry.id.clone(), entry.content_version);
+            if self.cached_entry_key.as_ref() == Some(&key) {
+                return;
+            }
+            let files: Vec<String> = entry
+                .file_refs()
+                .map(|refs| refs.iter().map(|f| f.path.clone()).collect())
+                .unwrap_or_default();
+            let img_path = entry
+                .image_attachment()
+                .map(|att| ws.data_dir.join("attachments").join(&att.rel_path));
+            (key, files, img_path)
+        };
+        self.cached_entry_key = Some(key);
+        self.cached_file_exists = file_paths.iter().map(|p| Path::new(p).exists()).collect();
+        self.cached_image_exists = image_path.map(|p| p.is_file());
+    }
+
+    fn dismiss_or_return_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_trans = !matches!(
+            self.workspace.read(cx).translation.state(),
+            TranslationViewState::Idle
+        );
+        if in_trans {
+            self.workspace
+                .update(cx, |ws, cx| ws.return_translation_to_original(cx));
+            return;
+        }
+        let trim_gen = self.workspace.update(cx, |ws, cx| {
+            close_panel_and_preview_from(ws, Some(window), true, cx);
+            ws.bump_idle_trim_generation()
+        });
+        spawn_idle_memory_trim(self.workspace.clone(), trim_gen, cx);
+    }
+
+    fn on_dismiss_action(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_or_return_original(window, cx);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let is_macos = snipark_platform::is_macos();
+        let primary = if is_macos {
+            ks.modifiers.platform
+        } else {
+            ks.modifiers.control
+        };
+
+        if ks.key == "escape" {
+            self.dismiss_or_return_original(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ks.key == "," && primary {
+            request_open_settings_at(&self.workspace, None, cx);
+            cx.stop_propagation();
+            return;
+        }
+        match ks.key.as_str() {
+            "up" => {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.select_prev(cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+            "down" => {
+                self.workspace.update(cx, |ws, cx| {
+                    ws.select_next(cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+            "pageup" => {
+                let cur = self.scroll_handle.offset().y.as_f32();
+                let next = (cur + PAGE_SCROLL_STEP_PX).min(0.0);
+                self.scroll_handle
+                    .set_offset(gpui::point(px(0.0), px(next)));
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            "pagedown" => {
+                let cur = self.scroll_handle.offset().y.as_f32();
+                let max_y = self.scroll_handle.max_offset().y.as_f32().max(0.0);
+                let next = (cur - PAGE_SCROLL_STEP_PX).clamp(-max_y, 0.0);
+                self.scroll_handle
+                    .set_offset(gpui::point(px(0.0), px(next)));
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
+        }
+
+        let chord = keystroke_to_chord(ks);
+        let matched = {
+            let ws = self.workspace.read(cx);
+            match_panel_shortcut(&ws.keybindings, chord.modifiers, &chord.key, false)
+        };
+        if let Some(cmd) = matched {
+            let handled = self.workspace.update(cx, |ws, cx| {
+                ws.dispatch_panel_command(cmd, Some(window), cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        }
+    }
+}
+
+impl Focusable for PreviewBubbleView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PreviewBubbleView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_fs_caches(cx);
+        let (
+            theme_mode,
+            locale,
+            hide_preview,
+            selected,
+            translation_state,
+            force_load_id,
+            data_dir,
+            glass_settings,
+            glass_image,
+            resolved_dark,
+            has_backdrop,
+            anim_phase,
+            sync_epoch,
+            close_anim_epoch,
+            preview_side,
+        ) = {
+            let ws = self.workspace.read(cx);
+            (
+                ws.settings.theme,
+                ws.locale,
+                ws.settings.privacy.hide_preview_content,
+                ws.displayed_bubble_entry().cloned(),
+                ws.translation.state().clone(),
+                ws.force_load_large_image_id.clone(),
+                ws.data_dir.clone(),
+                ws.settings.glass,
+                ws.bubble_glass_image.clone(),
+                ws.resolved_dark,
+                ws.has_panel_backdrop(),
+                ws.bubble_anim_phase,
+                ws.bubble_sync_epoch,
+                ws.bubble_close_anim_epoch,
+                ws.preview_side,
+            )
+        };
+
+        let is_solid = glass_settings.engine == GlassEngine::Solid;
+        let reduce_motion = snipark_platform::prefers_reduced_motion();
+        let opacity_only_motion = GLASS_SHADOW_PAD <= 0.0 || reduce_motion;
+        let theme = if !is_solid && (glass_image.is_some() || has_backdrop) {
+            if resolved_dark {
+                ThemeTokens::dark()
+            } else {
+                ThemeTokens::light()
+            }
+        } else {
+            ThemeTokens::resolve(theme_mode, window.appearance())
+        };
+        let has_optical_backing =
+            glass_image.is_some() || snipark_platform::has_native_liquid_glass();
+        let surface_bg = theme.floating_surface_bg(glass_settings.engine, has_optical_backing);
+        let slide_dir: f32 = if preview_side == PlacementSide::Left {
+            1.0
+        } else {
+            -1.0
+        };
+
+        let card = div()
+            .id("preview-bubble-root")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_dismiss_action))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .rounded(px(RADIUS_BUBBLE))
+            .overflow_hidden()
+            .bg(surface_bg)
+            .when(is_solid, |el| el.border_1().border_color(theme.border))
+            .child(render_preview_body(PreviewBodyProps {
+                workspace: self.workspace.clone(),
+                theme,
+                locale,
+                hide_preview,
+                selected,
+                translation_state,
+                force_load_id,
+                data_dir: &data_dir,
+                scroll_handle: Some(&self.scroll_handle),
+                cached_file_exists: Some(&self.cached_file_exists),
+                cached_image_exists: self.cached_image_exists,
+            }));
+
+        let glass_shell = div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .children(render_glass_backdrop_outset(glass_image, GLASS_SHADOW_PAD))
+            .child(card);
+
+        let root = div().relative().size_full().child(glass_shell);
+
+        if anim_phase == BubbleAnimPhase::Closing {
+            let close_ms = motion_duration_ms(55, reduce_motion);
+            root.with_animation(
+                ("bubble-close", close_anim_epoch),
+                Animation::new(Duration::from_millis(close_ms)),
+                move |el, delta| {
+                    let ease = delta * delta;
+                    if opacity_only_motion {
+                        el.opacity((1.0 - ease).max(0.0)).p(px(GLASS_SHADOW_PAD))
+                    } else {
+                        let pad_x = GLASS_SHADOW_PAD + ease * 10.0;
+                        let pad_y = GLASS_SHADOW_PAD + ease * 10.0;
+                        let shift = slide_dir * 10.0 * ease;
+                        el.opacity((1.0 - ease).max(0.0))
+                            .pl(px((pad_x + shift).max(2.0)))
+                            .pr(px((pad_x - shift).max(2.0)))
+                            .pt(px(pad_y))
+                            .pb(px(pad_y))
+                    }
+                },
+            )
+            .into_any_element()
+        } else {
+            let base_spring = if is_solid {
+                SPRING_SOLID_SNAP
+            } else {
+                SPRING_BUBBLE_ENTER
+            };
+            let spring_cfg = spring_for_motion(base_spring, reduce_motion);
+            let (dur, easing) = sampled_easing(spring_cfg, 0.008);
+            let stretch_x = if is_solid { 8.0 } else { 18.0 };
+            let stretch_y = if is_solid { 10.0 } else { 20.0 };
+            let min_pad = (GLASS_SHADOW_PAD * 0.25).max(0.0);
+            let anchor_x = if preview_side == PlacementSide::Left {
+                1.0f32
+            } else {
+                0.0f32
+            };
+
+            root.with_animation(
+                ("bubble-open", sync_epoch),
+                Animation::new(dur).with_easing(easing),
+                move |el, delta| {
+                    let opacity = (delta * 1.65).clamp(0.0, 1.0);
+                    if opacity_only_motion {
+                        el.opacity(opacity).p(px(GLASS_SHADOW_PAD))
+                    } else {
+                        let remain = 1.0 - delta;
+                        let pl =
+                            (GLASS_SHADOW_PAD + remain * anchor_x * stretch_x * 2.0).max(min_pad);
+                        let pr = (GLASS_SHADOW_PAD + remain * (1.0 - anchor_x) * stretch_x * 2.0)
+                            .max(min_pad);
+                        let py = (GLASS_SHADOW_PAD + remain * stretch_y).max(min_pad);
+                        el.opacity(opacity)
+                            .pl(px(pl))
+                            .pr(px(pr))
+                            .pt(px(py))
+                            .pb(px(py))
+                    }
+                },
+            )
+            .into_any_element()
+        }
+    }
+}
+
+pub fn content_kind_icon(kind: ContentKind) -> Icon {
+    match kind {
+        ContentKind::Text => Icon::FileText,
+        ContentKind::Code => Icon::Code,
+        ContentKind::Link => Icon::Link,
+        ContentKind::Image => Icon::Image,
+        ContentKind::File => Icon::File,
+    }
+}
+
+/// Parameters for [`render_preview_body`], shared between `PreviewBubbleView` and `MainPanelView`'s
+/// narrow-screen `Embedded` preview mode.
+pub struct PreviewBodyProps<'a> {
+    pub workspace: Entity<WorkspaceModel>,
+    pub theme: ThemeTokens,
+    pub locale: ResolvedLocale,
+    pub hide_preview: bool,
+    pub selected: Option<Entry>,
+    pub translation_state: TranslationViewState,
+    pub force_load_id: Option<EntryId>,
+    pub data_dir: &'a Path,
+    pub scroll_handle: Option<&'a ScrollHandle>,
+    pub cached_file_exists: Option<&'a [bool]>,
+    pub cached_image_exists: Option<bool>,
+}
+
+/// Pure content-only preview body shared between the floating Liquid Glass bubble and the
+/// narrow-screen `Embedded` fallback inside `MainPanelView`.
+pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
+    let PreviewBodyProps {
+        workspace,
+        theme,
+        locale,
+        hide_preview,
+        selected,
+        translation_state,
+        force_load_id,
+        data_dir,
+        scroll_handle,
+        cached_file_exists,
+        cached_image_exists,
+    } = props;
+
+    let Some(entry) = selected else {
+        return div().flex_1().into_any_element();
+    };
+
+    if hide_preview {
+        return div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .child(
+                div()
+                    .size(px(30.0))
+                    .rounded_full()
+                    .bg(theme.chip_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Icon::Eye, 14.0, theme.text_secondary)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::PreviewHiddenNotice)),
+            )
+            .into_any_element();
+    }
+
+    match translation_state {
+        TranslationViewState::NeedsConsent { endpoint } => {
+            let ws_ok = workspace.clone();
+            let ws_cancel = workspace.clone();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(Icon::Globe, 14.0, theme.accent))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_primary)
+                                .child(t(locale, TextKey::PreviewTranslateConsentTitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(9.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.input_bg)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(theme.text_secondary)
+                        .child(t_args(
+                            locale,
+                            TextKey::PreviewTranslateConsentBody,
+                            &[("endpoint", &endpoint)],
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(solid_button(
+                            "consent-accept",
+                            t(locale, TextKey::PreviewTranslateConsentAccept),
+                            SolidButtonTone::Primary,
+                            true,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_ok.update(cx, |ws, cx| {
+                                    ws.accept_translation_consent_and_run(cx);
+                                });
+                            },
+                        ))
+                        .child(subtle_button(
+                            "consent-cancel",
+                            t(locale, TextKey::PreviewCancel),
+                            true,
+                            None,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_cancel.update(cx, |ws, cx| {
+                                    ws.return_translation_to_original(cx);
+                                });
+                            },
+                        )),
+                )
+                .into_any_element()
+        }
+        TranslationViewState::NeedsSensitiveConfirm => {
+            let ws_go = workspace.clone();
+            let ws_cancel = workspace.clone();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(Icon::ShieldAlert, 14.0, theme.warning))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.warning)
+                                .child(t(locale, TextKey::PreviewTranslateSensitiveTitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(9.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.warning_soft)
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(theme.text_primary)
+                        .child(t(locale, TextKey::PreviewTranslateSensitiveBody)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(solid_button(
+                            "sens-confirm",
+                            t(locale, TextKey::PreviewTranslateSensitiveConfirm),
+                            SolidButtonTone::Danger,
+                            true,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_go.update(cx, |ws, cx| ws.trigger_translation(true, cx));
+                            },
+                        ))
+                        .child(subtle_button(
+                            "sens-cancel",
+                            t(locale, TextKey::PreviewCancel),
+                            true,
+                            None,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_cancel.update(cx, |ws, cx| {
+                                    ws.return_translation_to_original(cx);
+                                });
+                            },
+                        )),
+                )
+                .into_any_element()
+        }
+        TranslationViewState::Loading {
+            target_lang_code, ..
+        } => {
+            let ws_cancel = workspace.clone();
+            let lang_label = localized_lang_name(&target_lang_code, locale);
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.text_secondary)
+                        .child(icon(Icon::Sparkles, 14.0, theme.accent))
+                        .child(t_args(
+                            locale,
+                            TextKey::PreviewTranslating,
+                            &[("lang", &lang_label)],
+                        )),
+                )
+                .child(subtle_button(
+                    "translate-cancel-btn",
+                    t(locale, TextKey::PreviewCancel),
+                    true,
+                    None,
+                    None,
+                    theme,
+                    move |_, cx| {
+                        ws_cancel.update(cx, |ws, cx| {
+                            ws.return_translation_to_original(cx);
+                        });
+                    },
+                ))
+                .into_any_element()
+        }
+        TranslationViewState::Translated {
+            text,
+            target_lang_code,
+        } => {
+            let ws_orig = workspace.clone();
+            let ws_paste = workspace.clone();
+            let ws_copy = workspace.clone();
+            let lang_label = localized_lang_name(&target_lang_code, locale);
+            let enter_key = format_keycap_label("Enter");
+            let esc_key = format_keycap_label("Esc");
+
+            let mut scroll_box = div()
+                .id("translated-scroll")
+                .flex_1()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(14.0))
+                .pb(px(12.0))
+                .pt(px(4.0))
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .text_color(theme.text_primary)
+                .child(text);
+            if let Some(sh) = scroll_handle {
+                scroll_box = scroll_box.track_scroll(sh);
+            }
+
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .pb(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.success)
+                                .child(icon(Icon::Sparkles, 11.5, theme.success))
+                                .child(div().truncate().child(t_args(
+                                    locale,
+                                    TextKey::PreviewTranslatedTab,
+                                    &[("lang", &lang_label)],
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("btn-paste-translated")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(theme.accent_solid)
+                                        .hover(|s| s.opacity(0.90))
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_on_accent)
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            ws_paste.update(cx, |ws, cx| {
+                                                ws.execute_paste_or_copy(
+                                                    true,
+                                                    true,
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(t(locale, TextKey::CmdPaste))
+                                        .child(
+                                            div().text_size(px(9.5)).opacity(0.82).child(enter_key),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-copy-translated")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(theme.chip_bg)
+                                        .hover(|s| s.bg(theme.row_hover_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_primary)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            ws_copy.update(cx, |ws, cx| {
+                                                ws.execute_paste_or_copy(
+                                                    true, false, true, None, cx,
+                                                );
+                                            });
+                                        })
+                                        .child(icon(Icon::Copy, 10.0, theme.text_secondary))
+                                        .child(t(locale, TextKey::PreviewCopyTranslated)),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-back-original")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px(px(7.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(theme.chip_bg)
+                                        .hover(|s| s.bg(theme.row_hover_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            ws_orig.update(cx, |ws, cx| {
+                                                ws.return_translation_to_original(cx);
+                                            });
+                                        })
+                                        .child(icon(Icon::ArrowLeft, 10.0, theme.text_secondary))
+                                        .child(t(locale, TextKey::PreviewOriginalTab))
+                                        .child(
+                                            div().text_size(px(9.5)).opacity(0.75).child(esc_key),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(scroll_box)
+                .into_any_element()
+        }
+        TranslationViewState::Error { message, retryable } => {
+            let ws_open = workspace.clone();
+            let ws_retry = workspace.clone();
+            let ws_orig = workspace.clone();
+            let needs_settings =
+                !retryable && message == t(locale, TextKey::PreviewTranslateNotConfigured);
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .p(px(10.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.danger_soft)
+                        .child(div().pt(px(2.0)).child(icon(
+                            Icon::AlertTriangle,
+                            14.0,
+                            theme.danger,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
+                                .text_color(theme.danger)
+                                .child(message),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(needs_settings, |el| {
+                            el.child(solid_button(
+                                "btn-open-translate-settings",
+                                t(locale, TextKey::PreviewTranslateOpenSettings),
+                                SolidButtonTone::Primary,
+                                true,
+                                Some(Icon::Settings),
+                                theme,
+                                move |_, cx| {
+                                    request_open_settings_at(
+                                        &ws_open,
+                                        Some(SettingsTab::Translation),
+                                        cx,
+                                    );
+                                },
+                            ))
+                        })
+                        .when(retryable, |el| {
+                            el.child(solid_button(
+                                "btn-retry-translate",
+                                t(locale, TextKey::PreviewTranslateRetry),
+                                SolidButtonTone::Primary,
+                                true,
+                                Some(Icon::Refresh),
+                                theme,
+                                move |_, cx| {
+                                    ws_retry.update(cx, |ws, cx| {
+                                        ws.trigger_translation(true, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .child(subtle_button(
+                            "btn-err-original",
+                            t(locale, TextKey::PreviewOriginalTab),
+                            true,
+                            None,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_orig.update(cx, |ws, cx| {
+                                    ws.return_translation_to_original(cx);
+                                });
+                            },
+                        )),
+                )
+                .into_any_element()
+        }
+        TranslationViewState::Idle => render_original_entry_content(
+            &entry,
+            &PreviewBodyProps {
+                workspace,
+                theme,
+                locale,
+                hide_preview,
+                selected: None,
+                translation_state: TranslationViewState::Idle,
+                force_load_id,
+                data_dir,
+                scroll_handle,
+                cached_file_exists,
+                cached_image_exists,
+            },
+        ),
+    }
+}
+
+fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) -> AnyElement {
+    let theme = props.theme;
+    let locale = props.locale;
+    let workspace = props.workspace.clone();
+    let force_load_id = props.force_load_id.clone();
+    let data_dir = props.data_dir;
+    let scroll_handle = props.scroll_handle;
+    let cached_file_exists = props.cached_file_exists;
+    let cached_image_exists = props.cached_image_exists;
+
+    match entry.kind {
+        ContentKind::Image => {
+            let Some(att) = entry.image_attachment() else {
+                return render_missing_image_fallback(theme, locale);
+            };
+            let full_path = data_dir.join("attachments").join(&att.rel_path);
+            let exists = cached_image_exists.unwrap_or_else(|| full_path.is_file());
+            if !exists {
+                return render_missing_image_fallback(theme, locale);
+            }
+
+            let over_budget = att.byte_size > AUTO_DECODE_IMAGE_BUDGET_BYTES
+                && force_load_id.as_ref() != Some(&entry.id);
+            if over_budget {
+                let size_label = format_bytes(att.byte_size);
+                let dims_label = (att.width > 0 && att.height > 0).then(|| {
+                    t_args(
+                        locale,
+                        TextKey::PreviewImageBudgetDims,
+                        &[
+                            ("width", &att.width.to_string()),
+                            ("height", &att.height.to_string()),
+                            ("size", &size_label),
+                        ],
+                    )
+                });
+                let id = entry.id.clone();
+                return div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .when_some(dims_label, |el, dims| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(RADIUS_CHIP))
+                                .bg(theme.chip_bg)
+                                .font_family("monospace")
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(dims),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(t_args(
+                                locale,
+                                TextKey::PreviewImageBudgetExceeded,
+                                &[("size", &size_label)],
+                            )),
+                    )
+                    .child(solid_button(
+                        "btn-force-load-img",
+                        t(locale, TextKey::PreviewImageLoadAnyway),
+                        SolidButtonTone::Primary,
+                        true,
+                        None,
+                        theme,
+                        move |_, cx| {
+                            workspace.update(cx, |ws, cx| {
+                                ws.force_load_large_image_id = Some(id.clone());
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .into_any_element();
+            }
+
+            let inset_outline = if theme.is_dark {
+                rgba(0xFFFFFF1A)
+            } else {
+                rgba(0x00000014)
+            };
+            let ocr_preview = entry
+                .ocr_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let mut container = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .size_full()
+                .p(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(RADIUS_IMAGE_INNER))
+                        .border_1()
+                        .border_color(inset_outline)
+                        .overflow_hidden()
+                        .child(
+                            img(full_path)
+                                .size_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .max_w_full()
+                                .max_h_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                );
+
+            if let Some(ocr_txt) = ocr_preview {
+                let ws_copy = workspace.clone();
+                let ws_trans = workspace.clone();
+                let id_copy = entry.id.clone();
+                let id_trans = entry.id.clone();
+                container = container.child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .rounded(px(RADIUS_IMAGE_INNER))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.divider)
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_tertiary)
+                                        .child(icon(Icon::ScanText, 11.0, theme.accent))
+                                        .child(t(locale, TextKey::CmdRunOcr)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("preview-ocr-copy-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .px(px(6.5))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(theme.chip_bg)
+                                                .hover(|s| s.bg(theme.row_hover_bg))
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        ws_copy.update(cx, |ws, cx| {
+                                                            ws.copy_ocr_text(&id_copy, cx);
+                                                        });
+                                                    },
+                                                )
+                                                .child(icon(Icon::Copy, 10.0, theme.text_secondary))
+                                                .child(t(locale, TextKey::CmdCopyOcrText)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("preview-ocr-translate-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .px(px(6.5))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(theme.accent_solid)
+                                                .hover(|s| s.opacity(0.90))
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_on_accent)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        ws_trans.update(cx, |ws, cx| {
+                                                            ws.translate_ocr_text(&id_trans, cx);
+                                                        });
+                                                    },
+                                                )
+                                                .child(icon(
+                                                    Icon::Languages,
+                                                    10.0,
+                                                    theme.text_on_accent,
+                                                ))
+                                                .child(t(locale, TextKey::CmdTranslateOcrText)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("preview-image-ocr-text")
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .max_h(px(54.0))
+                                .overflow_y_scroll()
+                                .text_size(px(11.5))
+                                .line_height(px(16.5))
+                                .text_color(theme.text_secondary)
+                                .child(ocr_txt),
+                        ),
+                );
+            }
+            container.into_any_element()
+        }
+        ContentKind::File => {
+            let files = entry.file_refs().unwrap_or(&[]);
+            let mut list = div()
+                .id("preview-file-list")
+                .flex_1()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .p(px(10.0))
+                .children(files.iter().enumerate().map(|(idx, f)| {
+                    let exists = cached_file_exists
+                        .and_then(|slice| slice.get(idx).copied())
+                        .unwrap_or_else(|| Path::new(&f.path).exists());
+                    let status = if exists {
+                        t(locale, TextKey::PreviewFileAvailable)
+                    } else {
+                        t(locale, TextKey::PreviewFileMissing)
+                    };
+                    let status_color = if exists { theme.success } else { theme.danger };
+                    let display_path = middle_truncate_path(&f.path, 52);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(theme.input_bg)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .child(icon(Icon::File, 13.0, theme.text_secondary))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(f.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(div().size(px(5.0)).rounded_full().bg(status_color))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(status_color)
+                                                .child(status),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .w_full()
+                                .truncate()
+                                .font_family("monospace")
+                                .text_size(px(11.0))
+                                .text_color(theme.text_tertiary)
+                                .child(display_path),
+                        )
+                }));
+            if let Some(sh) = scroll_handle {
+                list = list.track_scroll(sh);
+            }
+            list.into_any_element()
+        }
+        ContentKind::Code => {
+            let styled = parse_rich_entry(entry.html(), entry.rtf(), theme.is_dark, theme.accent);
+            let raw = entry.plain_text().unwrap_or(&entry.summary);
+            let total_chars = raw.chars().count();
+            let truncated = total_chars > PREVIEW_CHAR_LIMIT;
+            let content: AnyElement = if let Some(rich) = styled {
+                rich.into_styled_text().into_any_element()
+            } else {
+                let clipped: String = raw.chars().take(PREVIEW_CHAR_LIMIT).collect();
+                div().child(clipped).into_any_element()
+            };
+            let mut box_el = div()
+                .id("preview-code-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(14.0))
+                .py(px(12.0))
+                .font_family("monospace")
+                .text_size(px(12.0))
+                .line_height(px(19.0))
+                .text_color(theme.text_primary)
+                .child(content)
+                .when(truncated, |el| {
+                    el.child(render_truncation_pill(total_chars, theme, locale))
+                });
+            if let Some(sh) = scroll_handle {
+                box_el = box_el.track_scroll(sh);
+            }
+            box_el.into_any_element()
+        }
+        ContentKind::Link => {
+            let raw = entry.plain_text().unwrap_or(&entry.summary);
+            let total_chars = raw.chars().count();
+            let truncated = total_chars > PREVIEW_CHAR_LIMIT;
+            let clipped: String = raw.chars().take(PREVIEW_CHAR_LIMIT).collect();
+            let mut box_el = div()
+                .id("preview-link-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(14.0))
+                .py(px(12.0))
+                .font_family("monospace")
+                .text_size(px(12.0))
+                .line_height(px(19.0))
+                .text_color(theme.accent)
+                .child(clipped)
+                .when(truncated, |el| {
+                    el.child(render_truncation_pill(total_chars, theme, locale))
+                });
+            if let Some(sh) = scroll_handle {
+                box_el = box_el.track_scroll(sh);
+            }
+            box_el.into_any_element()
+        }
+        ContentKind::Text => {
+            let styled = parse_rich_entry(entry.html(), entry.rtf(), theme.is_dark, theme.accent);
+            let raw = entry.plain_text().unwrap_or(&entry.summary);
+            let total_chars = raw.chars().count();
+            let truncated = total_chars > PREVIEW_CHAR_LIMIT;
+            let content: AnyElement = if let Some(rich) = styled {
+                rich.into_styled_text().into_any_element()
+            } else {
+                let clipped: String = raw.chars().take(PREVIEW_CHAR_LIMIT).collect();
+                div().child(clipped).into_any_element()
+            };
+            let mut box_el = div()
+                .id("preview-text-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(14.0))
+                .py(px(12.0))
+                .text_size(px(13.0))
+                .line_height(px(20.5))
+                .text_color(theme.text_primary)
+                .child(content)
+                .when(truncated, |el| {
+                    el.child(render_truncation_pill(total_chars, theme, locale))
+                });
+            if let Some(sh) = scroll_handle {
+                box_el = box_el.track_scroll(sh);
+            }
+            box_el.into_any_element()
+        }
+    }
+}
+
+fn render_missing_image_fallback(theme: ThemeTokens, locale: ResolvedLocale) -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.0))
+        .p(px(16.0))
+        .child(
+            div()
+                .size(px(34.0))
+                .rounded_full()
+                .bg(theme.chip_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::Image, 16.0, theme.text_secondary)),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(t(locale, TextKey::PreviewImageMissing)),
+        )
+        .into_any_element()
+}
+
+fn render_truncation_pill(
+    total_chars: usize,
+    theme: ThemeTokens,
+    locale: ResolvedLocale,
+) -> AnyElement {
+    div()
+        .mt(px(10.0))
+        .px(px(9.0))
+        .py(px(5.0))
+        .rounded(px(RADIUS_CHIP))
+        .bg(theme.chip_bg)
+        .text_size(px(11.0))
+        .text_color(theme.text_secondary)
+        .child(t_args(
+            locale,
+            TextKey::PreviewTruncatedNotice,
+            &[("chars", &total_chars.to_string())],
+        ))
+        .into_any_element()
+}
+
+/// Middle-truncates overly long filesystem paths while preserving both root prefix and filename.
+pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return path.to_string();
+    }
+    let keep_tail = (max_chars * 3) / 5;
+    let keep_head = max_chars.saturating_sub(keep_tail + 1);
+    let head: String = chars[..keep_head].iter().collect();
+    let tail: String = chars[chars.len() - keep_tail..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+pub fn format_entry_meta(entry: &Entry, locale: ResolvedLocale) -> String {
+    match entry.kind {
+        ContentKind::Image => {
+            if let Some(att) = entry.image_attachment() {
+                if att.width > 0 && att.height > 0 {
+                    t_args(
+                        locale,
+                        TextKey::MetaImageDims,
+                        &[
+                            ("width", &att.width.to_string()),
+                            ("height", &att.height.to_string()),
+                            ("size", &format_bytes(att.byte_size)),
+                        ],
+                    )
+                } else {
+                    format_bytes(att.byte_size)
+                }
+            } else {
+                format_bytes(entry.byte_size)
+            }
+        }
+        ContentKind::File => {
+            let count = entry.file_refs().map(|f| f.len()).unwrap_or(0);
+            if count == 1 {
+                t(locale, TextKey::MetaFileSingular).to_string()
+            } else {
+                t_args(
+                    locale,
+                    TextKey::MetaFilesCount,
+                    &[("count", &count.to_string())],
+                )
+            }
+        }
+        _ => {
+            if entry.char_count == 1 && entry.line_count <= 1 {
+                t(locale, TextKey::MetaCharSingular).to_string()
+            } else if entry.line_count <= 1 {
+                t_args(
+                    locale,
+                    TextKey::MetaCharsSingleLine,
+                    &[("chars", &entry.char_count.to_string())],
+                )
+            } else {
+                t_args(
+                    locale,
+                    TextKey::MetaCharsLines,
+                    &[
+                        ("chars", &entry.char_count.to_string()),
+                        ("lines", &entry.line_count.to_string()),
+                    ],
+                )
+            }
+        }
+    }
+}
+
+pub fn format_relative_time(ts: DateTime<Utc>, locale: ResolvedLocale) -> String {
+    let secs = (Utc::now() - ts).num_seconds().max(0);
+    if secs < 60 {
+        t(locale, TextKey::TimeJustNow).to_string()
+    } else if secs < 3600 {
+        t_args(
+            locale,
+            TextKey::TimeMinutesAgo,
+            &[("n", &(secs / 60).to_string())],
+        )
+    } else if secs < 86_400 {
+        t_args(
+            locale,
+            TextKey::TimeHoursAgo,
+            &[("n", &(secs / 3600).to_string())],
+        )
+    } else {
+        t_args(
+            locale,
+            TextKey::TimeDaysAgo,
+            &[("n", &(secs / 86_400).to_string())],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use snipark_domain::{FileRef, Representation};
+
+    use super::*;
+
+    fn mk_entry(kind: ContentKind, char_count: usize, line_count: usize) -> Entry {
+        let now = Utc::now();
+        Entry {
+            id: EntryId::new(),
+            kind,
+            payload_hash: "h".into(),
+            summary: "s".into(),
+            char_count,
+            line_count,
+            byte_size: char_count as u64,
+            pinned: false,
+            favorited: false,
+            locked: false,
+            is_sensitive: false,
+            content_version: 1,
+            created_at: now,
+            last_copied_at: now,
+            representations: Vec::new(),
+            occurrences: Vec::new(),
+            category_ids: Vec::new(),
+            ocr_text: None,
+        }
+    }
+
+    #[test]
+    fn formats_singular_single_line_and_plural_entry_metadata() {
+        let one_char = mk_entry(ContentKind::Text, 1, 1);
+        assert_eq!(format_entry_meta(&one_char, ResolvedLocale::EnUs), "1 char");
+        assert_eq!(format_entry_meta(&one_char, ResolvedLocale::ZhCn), "1 字符");
+
+        let single_line = mk_entry(ContentKind::Text, 42, 1);
+        assert_eq!(
+            format_entry_meta(&single_line, ResolvedLocale::EnUs),
+            "42 chars"
+        );
+        assert_eq!(
+            format_entry_meta(&single_line, ResolvedLocale::ZhCn),
+            "42 字符"
+        );
+
+        let multi = mk_entry(ContentKind::Text, 120, 4);
+        assert_eq!(
+            format_entry_meta(&multi, ResolvedLocale::EnUs),
+            "120 chars · 4 lines"
+        );
+
+        let mut one_file = mk_entry(ContentKind::File, 0, 0);
+        one_file
+            .representations
+            .push(Representation::file_list(vec![FileRef {
+                path: "/tmp/a.txt".into(),
+                name: "a.txt".into(),
+            }]));
+        assert_eq!(format_entry_meta(&one_file, ResolvedLocale::EnUs), "1 file");
+    }
+
+    #[test]
+    fn middle_truncates_long_paths_preserving_head_and_filename() {
+        let short = "/Users/dev/notes.md";
+        assert_eq!(middle_truncate_path(short, 40), short);
+
+        let long =
+            "/Users/developer/Documents/Workspace/Projects/Snipark/screenshots/2026-final.png";
+        let cut = middle_truncate_path(long, 36);
+        assert!(cut.chars().count() <= 36);
+        assert!(cut.contains('…'));
+        assert!(cut.ends_with("2026-final.png"));
+    }
+}

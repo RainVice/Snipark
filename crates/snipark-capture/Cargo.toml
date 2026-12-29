@@ -1,0 +1,15 @@
+[package]
+name = "snipark-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+snipark-domain.workspace = true
+chrono.workspace = true
+image.workspace = true
+resvg.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

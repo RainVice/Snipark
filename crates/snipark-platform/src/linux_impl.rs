@@ -1,23 +1,20 @@
 use snipark_application::{
-    ClipboardWritePayload, ClipboardWriteReceipt, PasteResult, PlatformClipboardBridge,
-    TargetWindowContext,
+    ClipboardWritePayload, ClipboardWriteReceipt, NoopPlatformBridge, PasteResult,
+    PlatformClipboardBridge, TargetWindowContext,
 };
 use snipark_domain::{DisplayWorkArea, Point, Rect};
 
 /// Lightweight headless/Linux bridge for CI and local testing (production targets are Windows & macOS).
 #[derive(Debug, Default)]
-pub struct LinuxPlatformBridge;
+pub struct LinuxPlatformBridge(NoopPlatformBridge);
 
 impl PlatformClipboardBridge for LinuxPlatformBridge {
     fn write_clipboard(
         &self,
         payload: &ClipboardWritePayload,
-        _plain_only: bool,
+        plain_only: bool,
     ) -> Result<ClipboardWriteReceipt, String> {
-        Ok(ClipboardWriteReceipt {
-            operation_token: payload.operation_token.clone(),
-            sequence_number: None,
-        })
+        self.0.write_clipboard(payload, plain_only)
     }
 
     fn paste_into_target(&self, _expected_target: Option<&TargetWindowContext>) -> PasteResult {
@@ -29,23 +26,18 @@ impl PlatformClipboardBridge for LinuxPlatformBridge {
     }
 
     fn capture_target_context(&self) -> Option<TargetWindowContext> {
-        None
+        self.0.capture_target_context()
     }
 
     fn current_displays(&self) -> Vec<DisplayWorkArea> {
-        vec![DisplayWorkArea {
-            id: "primary".into(),
-            work_area: Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            scale_factor: 1.0,
-            is_primary: true,
-        }]
+        self.0.current_displays()
     }
 
     fn caret_or_cursor_anchor(&self) -> (Option<Rect>, Option<Point>) {
-        (None, Some(Point { x: 960.0, y: 540.0 }))
+        self.0.caret_or_cursor_anchor()
     }
 
-    fn apply_launch_at_login(&self, _enabled: bool) -> Result<(), String> {
-        Ok(())
+    fn apply_launch_at_login(&self, enabled: bool) -> Result<(), String> {
+        self.0.apply_launch_at_login(enabled)
     }
 }

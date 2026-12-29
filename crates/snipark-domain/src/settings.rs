@@ -122,9 +122,6 @@ pub enum TranslationTargetLanguage {
     EnUs,
     JaJp,
     KoKr,
-    FrFr,
-    DeDe,
-    EsEs,
 }
 
 impl TranslationTargetLanguage {
@@ -138,9 +135,6 @@ impl TranslationTargetLanguage {
             Self::EnUs => "English",
             Self::JaJp => "Japanese",
             Self::KoKr => "Korean",
-            Self::FrFr => "French",
-            Self::DeDe => "German",
-            Self::EsEs => "Spanish",
         }
     }
 
@@ -151,9 +145,6 @@ impl TranslationTargetLanguage {
             Self::EnUs => "en-US",
             Self::JaJp => "ja-JP",
             Self::KoKr => "ko-KR",
-            Self::FrFr => "fr-FR",
-            Self::DeDe => "de-DE",
-            Self::EsEs => "es-ES",
         }
     }
 }
@@ -235,12 +226,68 @@ impl GlassSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSaveFormat {
+    #[default]
+    Png,
+    Bmp,
+    Tiff,
+}
+
+impl CaptureSaveFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Bmp => "image/bmp",
+            Self::Tiff => "image/tiff",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureSettings {
+    pub default_save_dir: Option<String>,
+    pub save_format: CaptureSaveFormat,
+    pub show_magnifier: bool,
+    pub exclude_snipark_windows: bool,
+    pub copy_closes_overlay: bool,
+    pub pin_double_click_closes: bool,
+    pub ocr_auto_copy: bool,
+    pub auto_ocr_background: bool,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            default_save_dir: None,
+            save_format: CaptureSaveFormat::Png,
+            show_magnifier: true,
+            exclude_snipark_windows: true,
+            copy_closes_overlay: true,
+            pin_double_click_closes: true,
+            ocr_auto_copy: false,
+            auto_ocr_background: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: LanguageSetting,
     pub theme: ThemeMode,
     #[serde(default)]
     pub glass: GlassSettings,
+    #[serde(default)]
+    pub capture: CaptureSettings,
     pub launch_at_login: bool,
     pub remember_last_category: bool,
     pub last_category_id: Option<String>,
@@ -265,6 +312,7 @@ impl Default for AppSettings {
             language: LanguageSetting::System,
             theme: ThemeMode::System,
             glass: GlassSettings::default(),
+            capture: CaptureSettings::default(),
             launch_at_login: false,
             remember_last_category: false,
             last_category_id: None,
@@ -274,7 +322,7 @@ impl Default for AppSettings {
             panel_width: 480.0,
             panel_height: 440.0,
             preview_width: 328.0,
-            row_height: 46.0,
+            row_height: 48.0,
             pinned_window: false,
             last_window_pos: None,
             onboarding_completed: false,

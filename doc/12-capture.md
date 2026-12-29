@@ -1,18 +1,36 @@
 # 12 · 截图、贴图、OCR 与翻译
 
-M4 只跑图片契约测试。以下任务到 M7 再实现。截图作为独立生产者，可从托盘、全局快捷键和图片历史操作进入。取消截图不产生历史。
+M4 只跑图片契约测试。以下任务在 M7 实现。截图作为独立生产者，可从托盘、主面板顶栏入口、全局快捷键和图片历史操作进入。取消截图不产生历史。
 
-| 任务 | 开发内容 | 验收 | 
-| ----- | ----- | ----- | 
-| **G01 捕获** | Windows 验证 Windows Graphics Capture，Mac 验证 ScreenCaptureKit。先获取目标画面再打开蒙层；**多显示器采用每屏独立全屏无边框蒙层窗口**，禁止单超大窗跨屏 | 首次请求权限、拒绝和重新授权有提示。受保护画面不尝试绕过 | 
-| **G02 选区** | 区域、全屏、窗口识别、拖动与微调、尺寸显示、`Esc` 取消 | 负坐标、混合缩放（如 100% + 150%）、跨屏接缝和 Retina 下用像素对照图验证无偏移、无模糊 | 
-| **G03 编辑** | 矩形、圆、箭头、画笔、文字、马赛克、编号、颜色与线宽；撤销、重做、删除选中标注 | 以原图像素坐标保存，缩放后导出清晰。马赛克仅为视觉处理，敏感遮盖另提供实色覆盖并扁平导出 | 
-| **G04 输出** | 复制、保存文件、加入历史、贴图、OCR、翻译 | 用户选复制只产生一条历史；只保存不擅自写剪贴板。最终图与预览一致 | 
-| **G05 贴图** | 多张置顶、移动、缩放、透明度、可选鼠标穿透、关闭与全部回收 | 穿透后仍能通过托盘恢复。关闭最后一张后释放图像资源 | 
-| **G06 OCR** | **双端默认零体积系统原生引擎**：macOS 用 `Apple Vision`，Windows 用 `Windows.Media.Ocr`；**高精度可选引擎**：`PaddleOCR + ONNX Runtime` 作为按需下载的独立可选模型包（用户在设置手动下载启用，闲置 N 分钟自动卸载释放内存）。检测、识别、阅读顺序、复制文字 | 中文、英文、混合行、代码与低对比样本分别测字错率和耗时。默认引擎零安装包体积增量；可选模型缺失、取消、失败可恢复且闲置内存回落 | 
-| **G07 历史联动** | 用户选中旧图片，可重新标注、识别、搜索识别文字、贴图或翻译 | 编辑默认另存。OCR 关联原始版本，删除原图时索引和缓存一起清理 | 
-| **G08 截图翻译** | 一次框选、本地识别、预览识别文字、按授权翻译 | 复用第 10 章，云端只接收允许的文字，原图不出设备，服务失败保留 OCR 结果 | 
+| 任务 | 开发内容 | 验收 |
+| ----- | ----- | ----- |
+| **G01 捕获** | Windows 验证桌面/WGC 捕获，macOS 验证线程安全 CoreGraphics Retina 捕获（含 10-bit/HDR XDR sRGB 规范化）。先获取目标画面再打开蒙层；**多显示器采用每屏独立全屏无边框蒙层窗口**，禁止单超大窗跨屏 | 首次请求权限（先调用 `CGRequestScreenCaptureAccess` 注册 TCC）、拒绝和重新授权（「已授权，重试」复检）有提示。受保护画面不尝试绕过 |
+| **G02 选区** | 区域、全屏、窗口与子控件识别、拖动与微调、尺寸显示、`Esc` 取消 | 负坐标、混合缩放（如 100% + 150%）、跨屏接缝和 Retina 下用像素对照图验证无偏移、无模糊、macOS 无菜单栏下推与 Space 跳转 |
+| **G03 编辑** | 16 项标注工具（矩形、椭圆、聚光灯、箭头、直线、折线、放大镜、画笔、荧光笔、文字、高斯模糊、马赛克、实色遮盖、序号、橡皮擦、选择）、颜色与线宽；撤销、重做、删除选中标注 | 以原图像素坐标保存，缩放后导出清晰。马赛克仅为视觉处理，敏感遮盖另提供实色覆盖并扁平导出 |
+| **G04 输出** | 复制、保存文件、加入历史、贴图、OCR、翻译 | 用户选复制只产生一条历史（macOS 原子写入 PNG + TIFF）；只保存不擅自写剪贴板。最终图与预览一致 |
+| **G05 贴图** | 多张置顶、移动、缩放、透明度、可选鼠标穿透、关闭与全部回收 | 穿透后仍能通过托盘恢复。关闭最后一张后释放图像资源与 GPU 纹理图集 |
+| **G06 OCR** | **双端默认零体积系统原生引擎**：macOS 用 `Apple Vision`（带 `autoreleasepool` 释放），Windows 用 `Windows.Media.Ocr`；**高精度可选引擎**：`PaddleOCR + ONNX Runtime`（后续按需下载模型包）。检测、识别、阅读顺序、复制文字 | 中文、英文、混合行、代码与低对比样本分别测字错率和耗时。默认引擎零安装包体积增量；识别中/空结果/失败重试与复制反馈清晰可见 |
+| **G07 历史联动** | 用户选中旧图片，可重新标注、识别、搜索识别文字、贴图、复制/翻译识别文字 | 编辑默认另存。OCR 关联原始 `(entry_id, content_version)`，写入 `ocr_results` 并更新 `search_index`，删除原图时级联清理 |
+| **G08 截图翻译** | 一次框选、本地识别、预览识别文字、按授权翻译 | 复用第 10 章，云端只接收允许的文字，原图不出设备，服务失败保留 OCR 结果 |
 
-图片数据只在必要时复制，不经 Base64 在模块间反复往返。多屏截取先按各显示器独立换算像素，再按定义的输出比例组合。4K 原图、编辑历史和贴图纹理设总预算。复用静态画面，鼠标移动只更新选区和标注。默认按需 OCR，后台自动识别需用户开启，敏感条目跳过。可选模型下载展示体积、来源与校验结果，记录再分发许可证。
+图片数据只在必要时复制，不经 Base64 在模块间反复往返。多屏截取先按各显示器独立换算像素，再按定义的输出比例组合。4K 原图、编辑历史和贴图纹理设总预算。复用静态画面，鼠标移动只更新选区和标注。默认按需 OCR，后台自动识别需用户开启，敏感条目跳过。
 
-性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。后续独立评估取色器与放大镜、滚动长截图拼接、GIF 和录像。长截图必须覆盖重复区域、固定页头、滚动停止及手动终止。录制需独立权限、磁盘上限、明确指示和停止入口。
+性能预算为截图热键到可操作蒙层 P95 100ms 内，固定测试图预热 OCR 目标 1 秒内，冷启动、4K 和多屏数据分开。
+
+### 当前实现状态（D36，2026-12-26 · 待双平台真机复测）
+
+* **默认全局快捷键：** Windows 默认 `Ctrl+1` 截图 / `Ctrl+2` 贴剪贴板；**macOS 默认 `Ctrl+Shift+1`（`⌃⇧1`）截图 / `Ctrl+Shift+2`（`⌃⇧2`）贴剪贴板**（避开系统 Mission Control `⌃1`/`⌃2` 切换桌面冲突），两端可在设置页「热键」改绑；托盘菜单与主面板顶栏均提供截图入口。
+* **模块结构（三向零耦合）：**
+  * `snipark-capture` 纯核心（零 UI/DB/OS 句柄，零 `#[allow(clippy::too_many_arguments)]`）。
+  * `crates/snipark-ui/src/capture/` 拆分为：`controller.rs`（生命周期与窗口协调）、`shared_annotation.rs`（蒙层与贴图共用标注草稿/行内文字/绘制/图标原语）、`scroll_runner.rs`（长截图采集线程、`ScrollWorkerControl` 与权限提示窗 `PermissionPromptView`）、`overlay_view/{mod, session, input, docks, canvas}.rs`、`pin_view.rs`、`scroll_hud_view.rs`。
+  * `crates/snipark-platform/src/{macos_common, macos_capture, macos_ocr, win_common, windows_capture, windows_ocr}.rs`：统一公共系统 FFI 与显式 `// SAFETY:` 契约。
+* **macOS 零跳窗、零闪动、Retina 精度与内存安全：**
+  * **抗 Space 跳转与全屏无菜单栏下移：** 桌面端以 `gpui::WindowingRequest::Headless` 启动（`Accessory` 策略，零 Dock 图标）；截图蒙层、编辑器、贴图、长截图框/预览/工具条在 macOS 均以 `show: false, focus: false` 隐身建窗，蒙层剥离 `NonactivatingPanel` 并设为 `NSWindowStyleMask::Borderless` + `CGShieldingWindowLevel (1000)` + `NSWindowAnimationBehavior::None` + `setHasShadow(false)` + `setHidesOnDeactivate(false)` + `NSWindowSharingType::None` + `CanJoinAllSpaces | FullScreenAuxiliary | Stationary | IgnoresCycle`，定位完成后显窗并恢复 `makeFirstResponder(Some(view))`（零 24–38pt 菜单栏下移、零 Space 切换、零首键失灵）。
+  * **线程安全 CoreGraphics Retina 采集与 HDR/XDR 兼容：** `capture_all_displays` 与 `capture_screen_pixel_rect` 全程脱离 `MainThreadMarker`（修复后台实时刷新安全问题），按 `CGDisplayCopyDisplayMode` 获取真实 Retina 缩放并采用 `max_scale` 统一虚拟物理像素原点，支持 32bpp BGRA 快路径及 10-bit/HDR XDR `CGBitmapContext` 8-bit sRGB 规范化；`current_cursor_physical_pos` 完整映射虚拟坐标；`send_scroll_wheel_at` 使用 `CGEventSource(Private)` + 空修饰符避免沾染按键状态；`autoreleasepool` 覆盖截图、OCR、保存面板（`level 26` 高于 `level 25` 贴图）、剪贴板与窗口枚举全路径，防止 ObjC 对象池内存泄漏。
+  * **贴图单层透明与原位缩放：** macOS 贴图窗锁定 `setAlphaValue(1.0)` 由视图单层控制透明度（根治 `alpha²` 过淡）；贴图滚轮缩放、长截图预览增长与工具条方向下拉在 macOS 改用保持左上角原位的 `position_floating_window`（消除 AppKit 左下角坐标原点导致的向上跳移，且 macOS 同样支持下拉向上展开）。
+* **GPU 图集零泄漏、触控板手感与完整键盘/IME/UX 精修：**
+  * 所有截图/编辑/贴图/长截图/权限窗均绑定 `window.on_window_should_close`，确保外部关闭（`Cmd+W`/`Alt+F4`/`×`）与内部销毁同样调用 `release_gpu_images()` 释放全部 `RenderImage`（含 `StripLensSession` 与 `CachedDockGlass`）并清理协调器句柄；`TrackWheelAccumulator`（`14px` 步进阈值）彻底平滑 macOS 120Hz 触控板微步滚轮；全部匹配按键调用 `cx.stop_propagation()` 消除 `NSBeep()`；IME 组词中安全放行 `Esc`，退出行内文字编辑时自动清空并归还焦点。
+  * **画布内状态与 OCR 闭环：** 截图蒙层新增画布内悬浮状态提示药丸，内联 OCR 卡片支持识别中（`CaptureOcrLoading`）/ 空结果（`PinOcrEmpty`）/ 失败重试（`CaptureOcrRetry`）与已复制反馈，且与主工具岛零重叠；取色器放大镜加宽至 `148px`、支持 `C`（HEX）/`Shift+C`（RGB）带色块 HUD 提示；工具分组小三角补齐 `SimpleTooltip`（`CaptureToolMore`）；比例锁切换触发 HUD 提示；右侧四控胶囊自动规避与主工具岛重叠；行内直输文字使用 `adaptive_inline_text_backdrop` 自适应光晕。
+  * **贴图与长截图精修：** 贴图支持 `Cmd/Ctrl+C`、`Delete/Backspace`、`+`/`-`/`0`、`[`/`]`；迷你工具栏 10 工具 + 字号 + 撤销/重做 + 完成全部配 `SimpleTooltip` 与紧凑色板选择；滚轮调缩放/透明度显示瞬态 HUD（`PinHudZoom`/`PinHudOpacity`）；支持 OCR 加载/空态/重试、主题感知抽屉与防溢出可滚动右键菜单（标注开关文案切换 + 穿透恢复提示）；长截图工具条方向下拉按实测药丸 X 定位，支持 `Space`/`R`/`↑`/`↓`/`Enter` 与实时状态提示（就绪/到达底部/未检测到滚动）。
+* **保留的 D33–D35 核心特性：** Windows 零位移多屏蒙层、选区全程 8 手柄可调、严格空心外投阴影 `synthesize_exterior_selection_shadow`、异步非重入实时刷新、深度 UIA/AX 控件吸附、共享设置页级磨砂玻璃岛与 `1.00×` 非放大 Snell 拖拽水滴（`center_magnify = false`）、双向抗干扰 `ScrollStitcher` 与透明液态玻璃工作室编辑器全部完整保留。
+* **待验证项：** Windows 与 macOS 双平台真机实测验证 D35–D36（macOS 零 Space 跳转与零菜单栏下移截图蒙层、Retina/HDR 捕获、`⌃⇧1`/`⌃⇧2` 默认全局热键、120Hz 触控板滚轮、Pin 单层透明与迷你色板、Scroll HUD 双向状态与 macOS 向上下拉、Windows 实时穿透与 `1.00×` Snell 拖拽水滴）。

@@ -7,9 +7,11 @@ use std::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use snipark_application::ClipboardService;
+use snipark_domain::LanguageSetting;
+use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     SingleInstanceGuard, app_data_dir, configure_accessory_app, create_platform_bridge,
-    start_clipboard_listener,
+    show_fatal_error_dialog, start_clipboard_listener,
 };
 use snipark_storage::{
     MemorySecretStore, OsKeyringSecretStore, SecretStore, Storage, is_os_keyring_available,
@@ -23,6 +25,7 @@ fn main() {
         )
         .init();
 
+    let locale = resolve_locale(LanguageSetting::System);
     let data_dir = app_data_dir();
     let _instance_guard = match SingleInstanceGuard::acquire(&data_dir) {
         Ok(g) => g,
@@ -37,6 +40,15 @@ fn main() {
         Err(err) => {
             // Strict D05 safety: never overwrite or silently delete an incompatible/corrupt DB!
             tracing::error!("refusing to open incompatible or corrupt database: {err}");
+            let msg = t_args(
+                locale,
+                TextKey::FatalDbOpenFailed,
+                &[
+                    ("path", &data_dir.display().to_string()),
+                    ("error", &err.to_string()),
+                ],
+            );
+            show_fatal_error_dialog(t(locale, TextKey::FatalStartupTitle), &msg);
             return;
         }
     };
@@ -52,6 +64,15 @@ fn main() {
         Ok(svc) => Arc::new(svc),
         Err(err) => {
             tracing::error!("failed to initialize ClipboardService: {err}");
+            let msg = t_args(
+                locale,
+                TextKey::FatalServiceInitFailed,
+                &[
+                    ("path", &data_dir.display().to_string()),
+                    ("error", &err.to_string()),
+                ],
+            );
+            show_fatal_error_dialog(t(locale, TextKey::FatalStartupTitle), &msg);
             return;
         }
     };
@@ -70,23 +91,29 @@ fn main() {
 
     // P07: `QuitMode::Explicit` prevents GPUI from auto-exiting on Windows/Linux when the
     // last floating popup closes (`gpui-0.3.0/src/app.rs:3584-3592`); only tray Quit exits.
-    gpui_platform::application()
+    // On macOS, `WindowingRequest::Headless` sets `ActivationPolicy::Accessory` before `[app run]`
+    // (`gpui_platform_macos/src/platform.rs:668-670, 1364`) so GPUI never flashes a Dock icon or
+    // fights `Info.plist`'s `LSUIElement = true`.
+    let app = gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::Explicit)
-        .with_assets(SniparkAssets)
-        .run(move |cx| {
-            // P07: Hide Dock icon on macOS once NSApplication has initialized
-            configure_accessory_app();
+        .with_assets(SniparkAssets);
+    #[cfg(target_os = "macos")]
+    let app = app.with_windowing(gpui::WindowingRequest::Headless);
 
-            SniparkAppController::bootstrap(
-                service_for_run,
-                data_dir,
-                rx,
-                stop_for_run,
-                wake_for_run,
-                open_on_start,
-                cx,
-            );
-        });
+    app.run(move |cx| {
+        // P07: Ensure Accessory policy remains active once NSApplication finishes launching
+        configure_accessory_app();
+
+        SniparkAppController::bootstrap(
+            service_for_run,
+            data_dir,
+            rx,
+            stop_for_run,
+            wake_for_run,
+            open_on_start,
+            cx,
+        );
+    });
 
     // Clean orderly shutdown (07-product.md)
     stop_flag.store(true, Ordering::Relaxed);

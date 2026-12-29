@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 snipark-application.workspace = true
+snipark-capture.workspace = true
 snipark-domain.workspace = true
 snipark-i18n.workspace = true
 snipark-platform.workspace = true
@@ -18,6 +19,9 @@ unicode-segmentation.workspace = true
 raw-window-handle.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

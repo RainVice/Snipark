@@ -11,7 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  APP_VERSION: "0.1.9"
+  APP_VERSION: "0.1.10"
 
 jobs:
   windows-build-and-package:
@@ -178,15 +178,52 @@ jobs:
             <string>AppIcon</string>
             <key>LSMinimumSystemVersion</key>
             <string>13.0</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.productivity</string>
             <key>LSUIElement</key>
             <true/>
+            <key>NSPrincipalClass</key>
+            <string>NSApplication</string>
             <key>NSHighResolutionCapable</key>
             <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+            <key>NSAccessibilityUsageDescription</key>
+            <string>Snipark uses Accessibility permission to detect the text caret position, assist auto-scrolling capture, and paste selected clipboard items into the active application.</string>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>Snipark uses Screen Recording permission to capture screenshots, scrolling screenshots, and extract text with on-device OCR.</string>
           </dict>
           </plist>
           EOF
 
-          codesign --force --deep --sign - "$APP"
+          if [ -n "${MACOS_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_CERT_PASSWORD:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/snipark-build.keychain-db"
+            KEYCHAIN_PW="$(openssl rand -base64 24)"
+            CERT_PATH="$RUNNER_TEMP/snipark-signing.p12"
+            printf '%s' "$MACOS_CERT_P12_BASE64" | openssl base64 -d -A > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            CERT_SHA1="$(openssl pkcs12 -in "$CERT_PATH" -nokeys -passin env:MACOS_CERT_PASSWORD | openssl x509 -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
+            if [ -z "$CERT_SHA1" ]; then
+              echo "Failed to extract SHA-1 fingerprint from MACOS_CERT_P12_BASE64" >&2
+              exit 1
+            fi
+            echo "Signing Snipark.app with fixed certificate fingerprint ${CERT_SHA1}"
+            codesign --force --deep --sign "$CERT_SHA1" \
+              --keychain "$KEYCHAIN_PATH" \
+              -r="designated => identifier \"io.github.rainvice.snipark\" and certificate leaf = H\"${CERT_SHA1}\"" \
+              "$APP"
+            codesign -dv --verbose=2 "$APP"
+            codesign -dr - "$APP"
+            rm -f "$CERT_PATH"
+          else
+            echo "MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD not set; falling back to ad-hoc signing."
+            codesign --force --deep --sign - "$APP"
+          fi
 
           DMG="Snipark-${APP_VERSION}-macos-arm64.dmg"
           ZIP="Snipark-${APP_VERSION}-macos-arm64.zip"
@@ -208,6 +245,17 @@ jobs:
             echo "- \`snipark\`: **${BIN_MB} MB** (${BIN_BYTES} bytes)"
             echo "- \`${DMG}\`: **${DMG_MB} MB** (${DMG_BYTES} bytes)"
           } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/snipark-signing.p12"
+          if [ -f "$RUNNER_TEMP/snipark-build.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/snipark-build.keychain-db" || true
+          fi
 
       - name: Upload macOS artifact (no release published)
         uses: actions/upload-artifact@v4
