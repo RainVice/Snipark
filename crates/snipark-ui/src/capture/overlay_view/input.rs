@@ -1186,6 +1186,48 @@ impl CaptureOverlayView {
         });
     }
 
+    pub(super) fn trigger_record_mode(&mut self, cx: &mut Context<Self>) {
+        if self.editor_only {
+            return;
+        }
+        let params = {
+            let s = self.session.read(cx);
+            let Some(sel_phys) = s.selection.rect else {
+                return;
+            };
+            if sel_phys.is_empty() {
+                return;
+            }
+            let owner_idx = s.hud_owner_display_index(sel_phys);
+            let meta = &s.displays[owner_idx];
+            let clamped_phys = sel_phys
+                .intersection(meta.physical_bounds)
+                .unwrap_or(sel_phys);
+            let inv_sx = meta.logical_bounds.size.width / meta.physical_bounds.width.max(1) as f32;
+            let inv_sy =
+                meta.logical_bounds.size.height / meta.physical_bounds.height.max(1) as f32;
+            let abs_logical = Rect::new(
+                meta.logical_bounds.origin.x
+                    + (clamped_phys.x - meta.physical_bounds.x) as f32 * inv_sx,
+                meta.logical_bounds.origin.y
+                    + (clamped_phys.y - meta.physical_bounds.y) as f32 * inv_sy,
+                clamped_phys.width as f32 * inv_sx,
+                clamped_phys.height as f32 * inv_sy,
+            );
+            (
+                clamped_phys,
+                abs_logical,
+                meta.logical_bounds,
+                meta.scale_factor,
+            )
+        };
+        let (abs_phys, abs_logical, disp_logical, scale) = params;
+        let coord = self.coordinator.clone();
+        coord.update(cx, |c, cx| {
+            c.start_recording_setup(abs_phys, abs_logical, disp_logical, scale, cx);
+        });
+    }
+
     pub fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
         let (exported, src_ref) = {
             let s = self.session.read(cx);

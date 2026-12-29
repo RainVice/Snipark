@@ -465,7 +465,7 @@ impl CaptureOverlayView {
             8.0
         };
         let max_avail_w = (snap.win_w - outer_margin * 2.0).max(360.0);
-        let action_count = if self.editor_only { 5usize } else { 7usize };
+        let action_count = if self.editor_only { 5usize } else { 8usize };
 
         let full_tool_rects =
             tool_slot_rects_with_dims(TOOL_SLOT_SINGLE_W, TOOL_SLOT_DROP_W, TOOL_SLOT_GAP);
@@ -962,6 +962,17 @@ impl CaptureOverlayView {
                         true,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.trigger_scroll_mode(cx))),
+                )
+                .child(
+                    action_btn(
+                        "cap-record",
+                        Icon::Video,
+                        ink_primary,
+                        TextKey::CaptureActionRecord,
+                        None,
+                        true,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.trigger_record_mode(cx))),
                 );
         }
 

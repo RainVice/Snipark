@@ -14,8 +14,8 @@ use snipark_i18n::{TextKey, resolve_locale, t};
 use snipark_platform::hotkey::GlobalHotkeyAction;
 use snipark_platform::{
     ListenerEvent, NativeHotkeyController, NativeTrayController, TrayAction, TrayStatus,
-    create_native_ocr_engine, create_save_file_dialog_port, create_screen_capture_port,
-    is_any_floating_window_foreground, sample_floating_pointer_click,
+    create_ocr_engine_and_manager, create_save_file_dialog_port, create_screen_capture_port,
+    create_screen_recording_port, is_any_floating_window_foreground, sample_floating_pointer_click,
 };
 
 use crate::capture::{CaptureCoordinator, CaptureHostCallbacks};
@@ -228,14 +228,23 @@ impl SniparkAppController {
         };
 
         let capture_port = create_screen_capture_port();
-        let ocr_engine = create_native_ocr_engine();
+        let models_base_dir = config_store.read(cx).data_dir.clone();
+        let (ocr_engine, ocr_model_manager) =
+            create_ocr_engine_and_manager(&models_base_dir, initial_capture_cfg.ocr_engine);
+        let recording_port = create_screen_recording_port();
         let save_dialog = create_save_file_dialog_port();
+
+        config_store.update(cx, |cfg, _| {
+            cfg.ocr_model_manager = Some(ocr_model_manager.clone());
+        });
 
         let capture = cx.new(|_| {
             CaptureCoordinator::new(
                 crate::capture::controller::CapturePorts {
                     capture: capture_port,
                     ocr: ocr_engine.clone(),
+                    ocr_model_manager: ocr_model_manager.clone(),
+                    recording: recording_port,
                     save_dialog,
                     translator: shared_translator.clone(),
                 },
@@ -252,6 +261,7 @@ impl SniparkAppController {
             let ws_settings = workspace.clone();
             let cap_settings = capture.clone();
             let tr_settings = shared_translator.clone();
+            let ocr_settings = ocr_engine.clone();
             let ws_keys = workspace.clone();
             let ws_data = workspace.clone();
             let ws_closed = workspace.clone();
@@ -261,6 +271,7 @@ impl SniparkAppController {
                 on_settings_applied: Some(Rc::new(move |next, visual_changed, cx| {
                     let loc = resolve_locale(next.language);
                     tr_settings.sync_settings(next.translation.clone());
+                    ocr_settings.set_engine(next.capture.ocr_engine);
                     cap_settings.update(cx, |c, cx| {
                         if c.settings != next.capture
                             || c.locale != loc

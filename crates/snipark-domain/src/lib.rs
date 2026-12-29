@@ -20,7 +20,9 @@ pub use model::{
     compute_payload_hash,
 };
 pub use settings::{
-    AppSettings, CaptureSaveFormat, CaptureSettings, GlassEngine, GlassSettings, LanguageSetting,
-    PanelPlacementMode, PreviewDisplayMode, PrivacySettings, ResolvedLocale, RetentionLimits,
-    ThemeMode, TranslationSettings, TranslationTargetLanguage,
+    AppSettings, CaptureSaveFormat, CaptureSettings, GIF_FPS_OPTIONS, GIF_MAX_EDGE_OPTIONS,
+    GIF_MAX_MB_OPTIONS, GIF_MAX_SECS_OPTIONS, GlassEngine, GlassSettings, LanguageSetting,
+    MP4_FPS_OPTIONS, MP4_MAX_SECS_OPTIONS, Mp4Quality, OcrEngineChoice, PanelPlacementMode,
+    PreviewDisplayMode, PrivacySettings, RecordingFormat, RecordingScale, RecordingSettings,
+    ResolvedLocale, RetentionLimits, ThemeMode, TranslationSettings, TranslationTargetLanguage,
 };

@@ -86,6 +86,16 @@ pub enum Icon {
     CornerRadius,
     AspectRatio,
     DropShadow,
+    Video,
+    Mic,
+    MicOff,
+    Volume2,
+    VolumeX,
+    StopSquare,
+    FolderOpen,
+    ExternalLink,
+    Download,
+    MousePointerClick,
 }
 
 impl Icon {
@@ -160,6 +170,16 @@ impl Icon {
         Self::CornerRadius,
         Self::AspectRatio,
         Self::DropShadow,
+        Self::Video,
+        Self::Mic,
+        Self::MicOff,
+        Self::Volume2,
+        Self::VolumeX,
+        Self::StopSquare,
+        Self::FolderOpen,
+        Self::ExternalLink,
+        Self::Download,
+        Self::MousePointerClick,
     ];
 
     pub const fn asset_path(self) -> &'static str {
@@ -234,6 +254,16 @@ impl Icon {
             Self::CornerRadius => "icons/corner-radius.svg",
             Self::AspectRatio => "icons/aspect-ratio.svg",
             Self::DropShadow => "icons/drop-shadow.svg",
+            Self::Video => "icons/video.svg",
+            Self::Mic => "icons/mic.svg",
+            Self::MicOff => "icons/mic-off.svg",
+            Self::Volume2 => "icons/volume-2.svg",
+            Self::VolumeX => "icons/volume-x.svg",
+            Self::StopSquare => "icons/stop-square.svg",
+            Self::FolderOpen => "icons/folder-open.svg",
+            Self::ExternalLink => "icons/external-link.svg",
+            Self::Download => "icons/download.svg",
+            Self::MousePointerClick => "icons/mouse-pointer-click.svg",
         }
     }
 
@@ -309,6 +339,16 @@ impl Icon {
             Self::CornerRadius => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 13.2V8.2A5.4 5.4 0 0 1 8.2 2.8h5"/><circle cx="8.2" cy="8.2" r="1.4"/></svg>"##,
             Self::AspectRatio => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.5"/><path d="M5.2 10.2l5.6-4.4M8.4 5.8h2.4v2.4M7.6 10.2H5.2V7.8"/></svg>"##,
             Self::DropShadow => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="2.4" width="8.4" height="8.4" rx="1.6"/><path d="M10.8 5.4h1.4c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H6.8c-.8 0-1.4-.6-1.4-1.4v-1.4" stroke-dasharray="2.1 1.6"/></svg>"##,
+            Self::Video => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="4" width="9.2" height="8" rx="1.6"/><path d="M11 6.8l3.2-1.8v6L11 9.2"/></svg>"##,
+            Self::Mic => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="5.8" y="2" width="4.4" height="7.6" rx="2.2"/><path d="M3.4 7.8a4.6 4.6 0 0 0 9.2 0M8 12.4v2M5.6 14.4h4.8"/></svg>"##,
+            Self::MicOff => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 2.2l11.6 11.6M5.8 5.8v1.6a2.2 2.2 0 0 0 3.7 1.6M9.8 6.4V4.2a2.2 2.2 0 0 0-3.9-1.4M3.4 7.8a4.6 4.6 0 0 0 7.7 3.4M8 12.4v2M5.6 14.4h4.8"/></svg>"##,
+            Self::Volume2 => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 6.2h2.4L8.2 3.4v9.2L4.8 9.8H2.4z"/><path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 3.8a6 6 0 0 1 0 8.4"/></svg>"##,
+            Self::VolumeX => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 6.2h2.4L8.2 3.4v9.2L4.8 9.8H2.4z"/><path d="M10.8 6.2l3.4 3.6M14.2 6.2l-3.4 3.6"/></svg>"##,
+            Self::StopSquare => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#000"><rect x="3.8" y="3.8" width="8.4" height="8.4" rx="1.6"/></svg>"##,
+            Self::FolderOpen => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12.2V4.4c0-.7.5-1.2 1.2-1.2h3l1.4 1.6h5.2c.7 0 1.2.5 1.2 1.2v.6"/><path d="M2 12.2l1.6-4.8h10.8l-1.6 4.8c-.2.5-.6.8-1.1.8H3.1c-.6 0-1.1-.4-1.1-.8z"/></svg>"##,
+            Self::ExternalLink => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 2.6h4v4M13.4 2.6L7.4 8.6M12.2 9.4v3c0 .6-.5 1.1-1.1 1.1H3.7c-.6 0-1.1-.5-1.1-1.1V4.9c0-.6.5-1.1 1.1-1.1h3"/></svg>"##,
+            Self::Download => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4v8.2M4.8 7.6L8 10.8l3.2-3.2M2.8 13.2h10.4"/></svg>"##,
+            Self::MousePointerClick => br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 6.4l2.4 7 1.2-2.8 2.8-1.2-6.4-3z"/><path d="M6.2 2.2v1.6M2.2 6.2h1.6M3.4 3.4l1.1 1.1M9.2 3.4l-1.1 1.1"/></svg>"##,
         }
     }
 }

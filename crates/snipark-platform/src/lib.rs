@@ -1,6 +1,7 @@
 mod capture_os;
 pub mod hotkey;
 pub mod icon;
+pub mod ppocr;
 pub mod single_instance;
 pub mod tray;
 
@@ -12,6 +13,8 @@ mod windows_capture;
 mod windows_impl;
 #[cfg(target_os = "windows")]
 mod windows_ocr;
+#[cfg(target_os = "windows")]
+mod windows_record;
 
 #[cfg(target_os = "macos")]
 mod macos_capture;
@@ -21,6 +24,8 @@ mod macos_common;
 mod macos_impl;
 #[cfg(target_os = "macos")]
 mod macos_ocr;
+#[cfg(target_os = "macos")]
+mod macos_record;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod linux_capture;
@@ -39,11 +44,13 @@ use snipark_domain::ClipboardSnapshot;
 
 pub use capture_os::{
     configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
-    configure_scroll_hud_window, create_native_ocr_engine, create_save_file_dialog_port,
-    create_screen_capture_port, position_capture_overlay_window_physical,
-    write_png_to_os_clipboard, write_text_to_os_clipboard,
+    configure_scroll_hud_window, create_native_ocr_engine, create_ocr_engine_and_manager,
+    create_save_file_dialog_port, create_screen_capture_port, create_screen_recording_port,
+    open_path_in_os, position_capture_overlay_window_physical, reveal_in_file_manager,
+    write_file_ref_to_os_clipboard, write_png_to_os_clipboard, write_text_to_os_clipboard,
 };
 pub use hotkey::{GlobalHotkeyAction, HotkeyApplyError, NativeHotkeyController};
+pub use ppocr::SelectableOcrEngine;
 pub use single_instance::SingleInstanceGuard;
 pub use tray::{NativeTrayController, TrayAction, TrayStatus};
 

@@ -1216,6 +1216,56 @@ pub fn write_text_to_os_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+pub fn write_file_ref_to_os_clipboard(path: &std::path::Path) -> Result<(), String> {
+    let payload = crate::encode_hdrop_bytes(&[path.to_string_lossy().into_owned()])
+        .ok_or_else(|| "invalid file path for CF_HDROP".to_string())?;
+    // SAFETY: Writes standard Windows DROPFILES (CF_HDROP = 15) payload with GlobalAlloc ownership transfer.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return Err("OpenClipboard failed".into());
+        }
+        let _ = EmptyClipboard();
+        let res = write_clip_bytes(15u32, &payload);
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+pub fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Invokes Windows default shell handler for the saved media file.
+    let code = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(wide_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if code.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW open failed ({})", code.0 as isize))
+    }
+}
+
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let arg = format!("/select,\"{}\"", path.display());
+    std::process::Command::new("explorer.exe")
+        .raw_arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("explorer reveal failed: {e}"))
+}
+
 struct MonitorInfo {
     hmonitor: HMONITOR,
     phys_rect: RECT,

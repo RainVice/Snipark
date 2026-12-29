@@ -253,6 +253,213 @@ impl CaptureSaveFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineChoice {
+    #[default]
+    System,
+    PpOcrV6Tiny,
+    PpOcrV6Small,
+    PpOcrV6Medium,
+}
+
+impl OcrEngineChoice {
+    pub const ALL: [Self; 4] = [
+        Self::System,
+        Self::PpOcrV6Tiny,
+        Self::PpOcrV6Small,
+        Self::PpOcrV6Medium,
+    ];
+
+    pub const fn is_downloadable(self) -> bool {
+        !matches!(self, Self::System)
+    }
+
+    pub const fn model_id(self) -> Option<&'static str> {
+        match self {
+            Self::System => None,
+            Self::PpOcrV6Tiny => Some("ppocrv6-tiny"),
+            Self::PpOcrV6Small => Some("ppocrv6-small"),
+            Self::PpOcrV6Medium => Some("ppocrv6-medium"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingFormat {
+    #[default]
+    Mp4,
+    Gif,
+}
+
+impl RecordingFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Gif => "gif",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Gif => "GIF",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingScale {
+    Half,
+    #[default]
+    Logical,
+    Native,
+}
+
+impl RecordingScale {
+    pub const fn factor(self, display_scale: f32) -> f32 {
+        let ds = if display_scale.is_finite() && display_scale > 0.0 {
+            display_scale
+        } else {
+            1.0
+        };
+        match self {
+            Self::Half => 0.5 / ds,
+            Self::Logical => 1.0 / ds,
+            Self::Native => 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mp4Quality {
+    Low,
+    #[default]
+    Standard,
+    High,
+}
+
+impl Mp4Quality {
+    /// Target H.264 bits-per-pixel-frame multiplier for bitrate derivation.
+    pub const fn bits_per_pixel_factor(self) -> f32 {
+        match self {
+            Self::Low => 0.07,
+            Self::Standard => 0.14,
+            Self::High => 0.24,
+        }
+    }
+}
+
+pub const GIF_FPS_OPTIONS: [u32; 5] = [5, 10, 15, 20, 24];
+pub const MP4_FPS_OPTIONS: [u32; 4] = [15, 24, 30, 60];
+pub const GIF_MAX_EDGE_OPTIONS: [u32; 4] = [720, 1080, 1280, 0];
+pub const GIF_MAX_SECS_OPTIONS: [u32; 5] = [30, 60, 180, 300, 0];
+pub const GIF_MAX_MB_OPTIONS: [u32; 5] = [20, 50, 100, 200, 0];
+pub const MP4_MAX_SECS_OPTIONS: [u32; 4] = [300, 900, 1800, 0];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingSettings {
+    pub format: RecordingFormat,
+    pub gif_fps: u32,
+    pub gif_scale: RecordingScale,
+    /// `0` means unlimited edge size.
+    pub gif_max_edge: u32,
+    /// `0` means unlimited duration.
+    pub gif_max_secs: u32,
+    /// `0` means unlimited output file size guard.
+    pub gif_max_mb: u32,
+    pub mp4_fps: u32,
+    pub mp4_scale: RecordingScale,
+    pub mp4_quality: Mp4Quality,
+    /// `0` means unlimited duration.
+    pub mp4_max_secs: u32,
+    pub record_cursor: bool,
+    pub click_highlight: bool,
+    pub countdown_3s: bool,
+    pub record_mic: bool,
+    pub record_system_audio: bool,
+    pub save_dir: Option<String>,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            format: RecordingFormat::Mp4,
+            gif_fps: 15,
+            gif_scale: RecordingScale::Logical,
+            gif_max_edge: 1280,
+            gif_max_secs: 60,
+            gif_max_mb: 50,
+            mp4_fps: 30,
+            mp4_scale: RecordingScale::Logical,
+            mp4_quality: Mp4Quality::Standard,
+            mp4_max_secs: 1800,
+            record_cursor: true,
+            click_highlight: true,
+            countdown_3s: true,
+            record_mic: false,
+            record_system_audio: false,
+            save_dir: None,
+        }
+    }
+}
+
+impl RecordingSettings {
+    pub fn clamped(mut self) -> Self {
+        if !GIF_FPS_OPTIONS.contains(&self.gif_fps) {
+            self.gif_fps = 15;
+        }
+        if !MP4_FPS_OPTIONS.contains(&self.mp4_fps) {
+            self.mp4_fps = 30;
+        }
+        if !GIF_MAX_EDGE_OPTIONS.contains(&self.gif_max_edge) {
+            self.gif_max_edge = 1280;
+        }
+        if !GIF_MAX_SECS_OPTIONS.contains(&self.gif_max_secs) {
+            self.gif_max_secs = 60;
+        }
+        if !GIF_MAX_MB_OPTIONS.contains(&self.gif_max_mb) {
+            self.gif_max_mb = 50;
+        }
+        if !MP4_MAX_SECS_OPTIONS.contains(&self.mp4_max_secs) {
+            self.mp4_max_secs = 1800;
+        }
+        if self
+            .save_dir
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            self.save_dir = None;
+        }
+        self
+    }
+
+    pub fn active_fps(&self) -> u32 {
+        match self.format {
+            RecordingFormat::Mp4 => self.mp4_fps,
+            RecordingFormat::Gif => self.gif_fps,
+        }
+    }
+
+    pub fn active_scale(&self) -> RecordingScale {
+        match self.format {
+            RecordingFormat::Mp4 => self.mp4_scale,
+            RecordingFormat::Gif => self.gif_scale,
+        }
+    }
+
+    pub fn active_max_secs(&self) -> u32 {
+        match self.format {
+            RecordingFormat::Mp4 => self.mp4_max_secs,
+            RecordingFormat::Gif => self.gif_max_secs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSettings {
     pub default_save_dir: Option<String>,
@@ -263,6 +470,10 @@ pub struct CaptureSettings {
     pub pin_double_click_closes: bool,
     pub ocr_auto_copy: bool,
     pub auto_ocr_background: bool,
+    #[serde(default)]
+    pub ocr_engine: OcrEngineChoice,
+    #[serde(default)]
+    pub record: RecordingSettings,
 }
 
 impl Default for CaptureSettings {
@@ -276,6 +487,8 @@ impl Default for CaptureSettings {
             pin_double_click_closes: true,
             ocr_auto_copy: false,
             auto_ocr_background: false,
+            ocr_engine: OcrEngineChoice::System,
+            record: RecordingSettings::default(),
         }
     }
 }
@@ -330,5 +543,56 @@ impl Default for AppSettings {
             privacy: PrivacySettings::default(),
             translation: TranslationSettings::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_capture_settings_json_defaults_ocr_and_record() {
+        let legacy = r#"{
+            "default_save_dir": null,
+            "save_format": "png",
+            "show_magnifier": true,
+            "exclude_snipark_windows": true,
+            "copy_closes_overlay": true,
+            "pin_double_click_closes": true,
+            "ocr_auto_copy": false,
+            "auto_ocr_background": false
+        }"#;
+        let parsed: CaptureSettings = match serde_json::from_str(legacy) {
+            Ok(v) => v,
+            Err(err) => panic!("failed to parse legacy capture settings: {err}"),
+        };
+        assert_eq!(parsed.ocr_engine, OcrEngineChoice::System);
+        assert_eq!(parsed.record.format, RecordingFormat::Mp4);
+        assert_eq!(parsed.record.gif_fps, 15);
+        assert_eq!(parsed.record.mp4_fps, 30);
+        assert_eq!(parsed.record.gif_max_secs, 60);
+        assert_eq!(parsed.record.gif_max_mb, 50);
+    }
+
+    #[test]
+    fn recording_settings_clamped_normalizes_invalid_values() {
+        let bad = RecordingSettings {
+            gif_fps: 99,
+            mp4_fps: 120,
+            gif_max_edge: 42,
+            gif_max_secs: 7,
+            gif_max_mb: 3,
+            mp4_max_secs: 11,
+            save_dir: Some("   ".into()),
+            ..RecordingSettings::default()
+        }
+        .clamped();
+        assert_eq!(bad.gif_fps, 15);
+        assert_eq!(bad.mp4_fps, 30);
+        assert_eq!(bad.gif_max_edge, 1280);
+        assert_eq!(bad.gif_max_secs, 60);
+        assert_eq!(bad.gif_max_mb, 50);
+        assert_eq!(bad.mp4_max_secs, 1800);
+        assert_eq!(bad.save_dir, None);
     }
 }

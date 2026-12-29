@@ -1,14 +1,20 @@
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui::{
     AnimationExt, AnyElement, Context, Focusable, Hsla, MouseButton, SpringAnimation, Window, div,
     prelude::*, px, rgb,
 };
+use snipark_capture::{OcrModelInstallState, format_bytes_human};
 use snipark_domain::{
-    CaptureSaveFormat, GlassEngine, GlassSettings, LanguageSetting, PanelPlacementMode,
-    PreviewDisplayMode, ResolvedLocale, ThemeMode,
+    CaptureSaveFormat, GIF_FPS_OPTIONS, GIF_MAX_EDGE_OPTIONS, GIF_MAX_MB_OPTIONS,
+    GIF_MAX_SECS_OPTIONS, GlassEngine, GlassSettings, LanguageSetting, MP4_FPS_OPTIONS,
+    MP4_MAX_SECS_OPTIONS, Mp4Quality, OcrEngineChoice, PanelPlacementMode, PreviewDisplayMode,
+    RecordingFormat, RecordingScale, ResolvedLocale, ThemeMode,
 };
-use snipark_i18n::{TextKey, t};
+use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
     has_accessibility_permission, has_screen_recording_permission, is_macos, is_windows,
     open_accessibility_settings, open_screen_recording_settings, request_accessibility_permission,
@@ -955,7 +961,12 @@ impl SettingsWindowView {
                     cx,
                 )],
             ))
-            // Card 3: Local OCR
+            // Card 3: Local OCR (System Native default + optional downloadable PP-OCRv6 ONNX models)
+            .child(section_label(
+                theme,
+                t(locale, TextKey::SettingOcrEngineTitle),
+            ))
+            .child(self.render_ocr_engine_card(style, locale, cx))
             .child(setting_card(
                 style,
                 vec![
@@ -1004,10 +1015,751 @@ impl SettingsWindowView {
                     .text_size(px(12.0))
                     .line_height(px(17.0))
                     .text_color(theme.text_secondary)
-                    .child(t(locale, TextKey::SettingCaptureOcrEngineNote)),
+                    .child(t(locale, TextKey::SettingOcrModelPrivacyNote)),
+            )
+            // Card 4: Screen Recording (MP4 / GIF) defaults & limits
+            .child(section_label(
+                theme,
+                t(locale, TextKey::SettingRecordSection),
+            ))
+            .child(self.render_recording_settings_card(style, locale, cx))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::SettingRecordPrivacyNote)),
             );
 
         col.into_any_element()
+    }
+
+    fn start_ocr_model_download(&mut self, choice: OcrEngineChoice, cx: &mut Context<Self>) {
+        let Some(manager) = self.config.read(cx).ocr_model_manager.clone() else {
+            return;
+        };
+        if matches!(
+            self.model_download_state.get(&choice),
+            Some(OcrModelInstallState::Downloading { .. })
+        ) {
+            return;
+        }
+        let total = snipark_capture::pack_for_engine(choice)
+            .map(|p| p.total_bytes)
+            .unwrap_or(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.model_download_cancel.insert(choice, cancel.clone());
+        self.model_download_state.insert(
+            choice,
+            OcrModelInstallState::Downloading {
+                downloaded_bytes: 0,
+                total_bytes: total,
+            },
+        );
+        cx.notify();
+
+        let progress = Arc::new(std::sync::Mutex::new((0u64, total)));
+        let prog_cb = progress.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<u64, String>>(1);
+        std::thread::Builder::new()
+            .name("snipark-ocr-dl".into())
+            .spawn(move || {
+                let res = manager.download(
+                    choice,
+                    cancel,
+                    Arc::new(move |dl, tot| {
+                        if let Ok(mut g) = prog_cb.lock() {
+                            *g = (dl, tot);
+                        }
+                    }),
+                );
+                let _ = done_tx.send(res);
+            })
+            .ok();
+
+        let view_weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                match done_rx.try_recv() {
+                    Ok(Ok(bytes)) => {
+                        let _ = view_weak.update(cx, |this, cx| {
+                            this.model_download_cancel.remove(&choice);
+                            this.model_download_state
+                                .insert(choice, OcrModelInstallState::Installed { bytes });
+                            this.config.update(cx, |cfg, cx| {
+                                cfg.update_setting(|s| s.capture.ocr_engine = choice, false, cx);
+                            });
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = view_weak.update(cx, |this, cx| {
+                            this.model_download_cancel.remove(&choice);
+                            if err == "cancelled" {
+                                this.model_download_state.remove(&choice);
+                            } else {
+                                this.model_download_state
+                                    .insert(choice, OcrModelInstallState::Failed(err));
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let (dl, tot) = progress.lock().map(|g| *g).unwrap_or((0, total));
+                        let ok = view_weak
+                            .update(cx, |this, cx| {
+                                this.model_download_state.insert(
+                                    choice,
+                                    OcrModelInstallState::Downloading {
+                                        downloaded_bytes: dl,
+                                        total_bytes: tot,
+                                    },
+                                );
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = view_weak.update(cx, |this, cx| {
+                            this.model_download_cancel.remove(&choice);
+                            this.model_download_state.remove(&choice);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_ocr_engine_card(
+        &self,
+        style: &SettingsVisualStyle,
+        locale: ResolvedLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = style.theme;
+        let selected_engine = self.config.read(cx).settings.capture.ocr_engine;
+        let manager = self.config.read(cx).ocr_model_manager.clone();
+        let specs = [
+            (
+                OcrEngineChoice::System,
+                TextKey::SettingOcrEngineSystem,
+                TextKey::SettingOcrEngineSystemDesc,
+                "ocr-eng-system",
+                "ocr-dl-system",
+                "ocr-rm-system",
+            ),
+            (
+                OcrEngineChoice::PpOcrV6Tiny,
+                TextKey::SettingOcrEnginePpTiny,
+                TextKey::SettingOcrEnginePpTinyDesc,
+                "ocr-eng-tiny",
+                "ocr-dl-tiny",
+                "ocr-rm-tiny",
+            ),
+            (
+                OcrEngineChoice::PpOcrV6Small,
+                TextKey::SettingOcrEnginePpSmall,
+                TextKey::SettingOcrEnginePpSmallDesc,
+                "ocr-eng-small",
+                "ocr-dl-small",
+                "ocr-rm-small",
+            ),
+            (
+                OcrEngineChoice::PpOcrV6Medium,
+                TextKey::SettingOcrEnginePpMedium,
+                TextKey::SettingOcrEnginePpMediumDesc,
+                "ocr-eng-medium",
+                "ocr-dl-medium",
+                "ocr-rm-medium",
+            ),
+        ];
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(specs.len());
+        for (choice, title_key, desc_key, row_id, act_id, rm_id) in specs {
+            let install_state = if let Some(s) = self.model_download_state.get(&choice) {
+                s.clone()
+            } else if let Some(m) = manager.as_ref() {
+                m.status(choice)
+            } else {
+                OcrModelInstallState::NotInstalled
+            };
+            let is_installed = !choice.is_downloadable()
+                || matches!(install_state, OcrModelInstallState::Installed { .. });
+            let is_selected = selected_engine == choice;
+
+            let view_sel = cx.entity();
+            let view_act = cx.entity();
+            let view_rm = cx.entity();
+            let cfg_sel = self.config.clone();
+            let cfg_rm = self.config.clone();
+
+            let trailing: AnyElement = if !choice.is_downloadable() {
+                div().into_any_element()
+            } else {
+                match install_state {
+                    OcrModelInstallState::NotInstalled => solid_button(
+                        act_id,
+                        t(locale, TextKey::SettingOcrModelDownloadBtn),
+                        SolidButtonTone::Primary,
+                        true,
+                        Some(Icon::Download),
+                        theme,
+                        move |_, cx| {
+                            view_act.update(cx, |this, cx| {
+                                this.start_ocr_model_download(choice, cx);
+                            });
+                        },
+                    )
+                    .into_any_element(),
+                    OcrModelInstallState::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let pct = downloaded_bytes
+                            .saturating_mul(100)
+                            .checked_div(total_bytes)
+                            .unwrap_or(0)
+                            .min(99);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(t_args(
+                                        locale,
+                                        TextKey::SettingOcrModelDownloading,
+                                        &[("pct", &pct.to_string())],
+                                    )),
+                            )
+                            .child(subtle_button(
+                                act_id,
+                                t(locale, TextKey::SettingOcrModelCancelBtn),
+                                true,
+                                None,
+                                Some(theme.divider),
+                                theme,
+                                move |_, cx| {
+                                    view_act.update(cx, |this, _| {
+                                        if let Some(flag) = this.model_download_cancel.get(&choice)
+                                        {
+                                            flag.store(true, Ordering::Release);
+                                        }
+                                    });
+                                },
+                            ))
+                            .into_any_element()
+                    }
+                    OcrModelInstallState::Installed { bytes } => {
+                        let mgr_rm = manager.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().text_size(px(11.0)).text_color(theme.success).child(
+                                t_args(
+                                    locale,
+                                    TextKey::SettingOcrModelInstalled,
+                                    &[("size", &format_bytes_human(bytes))],
+                                ),
+                            ))
+                            .child(subtle_button(
+                                rm_id,
+                                t(locale, TextKey::SettingOcrModelDeleteBtn),
+                                true,
+                                Some(Icon::Trash),
+                                Some(theme.divider),
+                                theme,
+                                move |_, cx| {
+                                    if let Some(m) = mgr_rm.as_ref() {
+                                        let _ = m.remove(choice);
+                                    }
+                                    cfg_rm.update(cx, |cfg, cx| {
+                                        if cfg.settings.capture.ocr_engine == choice {
+                                            cfg.update_setting(
+                                                |s| s.capture.ocr_engine = OcrEngineChoice::System,
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                    view_rm.update(cx, |this, cx| {
+                                        this.model_download_state.remove(&choice);
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .into_any_element()
+                    }
+                    OcrModelInstallState::Failed(ref err) => div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .max_w(px(140.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .child(err.clone()),
+                        )
+                        .child(subtle_button(
+                            act_id,
+                            t(locale, TextKey::SettingOcrModelRetryBtn),
+                            true,
+                            Some(Icon::Refresh),
+                            Some(theme.divider),
+                            theme,
+                            move |_, cx| {
+                                view_act.update(cx, |this, cx| {
+                                    this.start_ocr_model_download(choice, cx);
+                                });
+                            },
+                        ))
+                        .into_any_element(),
+                }
+            };
+
+            let row = div()
+                .id(row_id)
+                .w_full()
+                .min_h(px(48.0))
+                .px(px(14.0))
+                .py(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .when(is_installed, |el| {
+                    el.cursor_pointer().on_click(move |_, _, cx| {
+                        let _ = view_sel;
+                        cfg_sel.update(cx, |cfg, cx| {
+                            cfg.update_setting(|s| s.capture.ocr_engine = choice, false, cx);
+                        });
+                    })
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if is_selected {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                })
+                                .bg(if is_selected {
+                                    theme.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_selected, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(rgb(0xFFFFFF)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_primary)
+                                        .child(t(locale, title_key)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(t(locale, desc_key)),
+                                ),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(trailing));
+            rows.push(row.into_any_element());
+        }
+
+        setting_card(style, rows)
+    }
+
+    fn render_recording_settings_card(
+        &self,
+        style: &SettingsVisualStyle,
+        locale: ResolvedLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = style.theme;
+        let rec = self.config.read(cx).settings.capture.record.clone();
+        let cfg_fmt = self.config.clone();
+        let cfg_g_fps = self.config.clone();
+        let cfg_g_scale = self.config.clone();
+        let cfg_g_edge = self.config.clone();
+        let cfg_g_sec = self.config.clone();
+        let cfg_g_mb = self.config.clone();
+        let cfg_m_fps = self.config.clone();
+        let cfg_m_scale = self.config.clone();
+        let cfg_m_q = self.config.clone();
+        let cfg_m_sec = self.config.clone();
+        let cfg_cur = self.config.clone();
+        let cfg_rip = self.config.clone();
+        let cfg_cd = self.config.clone();
+        let cfg_mic = self.config.clone();
+        let cfg_sys = self.config.clone();
+
+        let format_row = card_control_row(
+            theme,
+            t(locale, TextKey::SettingRecordDefaultFormat),
+            segmented_control(
+                "rec-default-fmt",
+                style,
+                [
+                    (RecordingFormat::Mp4, TextKey::RecordFormatMp4),
+                    (RecordingFormat::Gif, TextKey::RecordFormatGif),
+                ]
+                .into_iter()
+                .map(|(fmt, lbl_key)| {
+                    let cfg_c = cfg_fmt.clone();
+                    SegmentChoice {
+                        id: format!("rec-fmt-{fmt:?}"),
+                        label: t(locale, lbl_key).to_string(),
+                        active: rec.format == fmt,
+                        on_select: Rc::new(move |cx| {
+                            cfg_c.update(cx, |cfg, cx| {
+                                cfg.update_setting(|s| s.capture.record.format = fmt, false, cx);
+                            });
+                        }),
+                    }
+                })
+                .collect(),
+                cx,
+            ),
+        );
+
+        let scale_label = |sc: RecordingScale| match sc {
+            RecordingScale::Half => t(locale, TextKey::RecordScaleHalf),
+            RecordingScale::Logical => t(locale, TextKey::RecordScaleLogical),
+            RecordingScale::Native => t(locale, TextKey::RecordScaleNative),
+        };
+        let dur_label = |secs: u32| {
+            if secs == 0 {
+                t(locale, TextKey::RecordDurationUnlimited).to_string()
+            } else if secs >= 60 && secs.is_multiple_of(60) {
+                format!("{}m", secs / 60)
+            } else {
+                format!("{secs}s")
+            }
+        };
+
+        let cycle_row = |id: &'static str,
+                         title: &'static str,
+                         value: String,
+                         on_click: Rc<dyn Fn(&mut gpui::App)>| {
+            card_control_row(
+                theme,
+                title,
+                subtle_button(
+                    id,
+                    value,
+                    true,
+                    None,
+                    Some(theme.divider),
+                    theme,
+                    move |_, cx| {
+                        on_click(cx);
+                    },
+                )
+                .into_any_element(),
+            )
+        };
+
+        let gif_edge_str = if rec.gif_max_edge == 0 {
+            t(locale, TextKey::RecordDurationUnlimited).to_string()
+        } else {
+            t_args(
+                locale,
+                TextKey::RecordMaxEdgeChip,
+                &[("px", &rec.gif_max_edge.to_string())],
+            )
+        };
+        let gif_mb_str = if rec.gif_max_mb == 0 {
+            t(locale, TextKey::RecordDurationUnlimited).to_string()
+        } else {
+            format!("{} MB", rec.gif_max_mb)
+        };
+        let mp4_q_str = match rec.mp4_quality {
+            Mp4Quality::Low => t(locale, TextKey::RecordQualityLow).to_string(),
+            Mp4Quality::Standard => t(locale, TextKey::RecordQualityStandard).to_string(),
+            Mp4Quality::High => t(locale, TextKey::RecordQualityHigh).to_string(),
+        };
+
+        let next_scale = |cur: RecordingScale| match cur {
+            RecordingScale::Half => RecordingScale::Logical,
+            RecordingScale::Logical => RecordingScale::Native,
+            RecordingScale::Native => RecordingScale::Half,
+        };
+
+        let rows = vec![
+            format_row,
+            cycle_row(
+                "rec-opt-gif-fps",
+                t(locale, TextKey::SettingRecordGifFps),
+                t_args(
+                    locale,
+                    TextKey::RecordFpsChip,
+                    &[("fps", &rec.gif_fps.to_string())],
+                ),
+                Rc::new(move |cx| {
+                    cfg_g_fps.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.gif_fps;
+                        let idx = GIF_FPS_OPTIONS.iter().position(|&v| v == cur).unwrap_or(0);
+                        let nxt = GIF_FPS_OPTIONS[(idx + 1) % GIF_FPS_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.gif_fps = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-gif-scale",
+                t(locale, TextKey::SettingRecordGifScale),
+                scale_label(rec.gif_scale).to_string(),
+                Rc::new(move |cx| {
+                    cfg_g_scale.update(cx, |cfg, cx| {
+                        let nxt = next_scale(cfg.settings.capture.record.gif_scale);
+                        cfg.update_setting(|s| s.capture.record.gif_scale = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-gif-edge",
+                t(locale, TextKey::SettingRecordGifMaxEdge),
+                gif_edge_str,
+                Rc::new(move |cx| {
+                    cfg_g_edge.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.gif_max_edge;
+                        let idx = GIF_MAX_EDGE_OPTIONS
+                            .iter()
+                            .position(|&v| v == cur)
+                            .unwrap_or(0);
+                        let nxt = GIF_MAX_EDGE_OPTIONS[(idx + 1) % GIF_MAX_EDGE_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.gif_max_edge = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-gif-secs",
+                t(locale, TextKey::SettingRecordGifMaxSecs),
+                dur_label(rec.gif_max_secs),
+                Rc::new(move |cx| {
+                    cfg_g_sec.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.gif_max_secs;
+                        let idx = GIF_MAX_SECS_OPTIONS
+                            .iter()
+                            .position(|&v| v == cur)
+                            .unwrap_or(0);
+                        let nxt = GIF_MAX_SECS_OPTIONS[(idx + 1) % GIF_MAX_SECS_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.gif_max_secs = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-gif-mb",
+                t(locale, TextKey::SettingRecordGifMaxMb),
+                gif_mb_str,
+                Rc::new(move |cx| {
+                    cfg_g_mb.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.gif_max_mb;
+                        let idx = GIF_MAX_MB_OPTIONS
+                            .iter()
+                            .position(|&v| v == cur)
+                            .unwrap_or(0);
+                        let nxt = GIF_MAX_MB_OPTIONS[(idx + 1) % GIF_MAX_MB_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.gif_max_mb = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-mp4-fps",
+                t(locale, TextKey::SettingRecordMp4Fps),
+                t_args(
+                    locale,
+                    TextKey::RecordFpsChip,
+                    &[("fps", &rec.mp4_fps.to_string())],
+                ),
+                Rc::new(move |cx| {
+                    cfg_m_fps.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.mp4_fps;
+                        let idx = MP4_FPS_OPTIONS.iter().position(|&v| v == cur).unwrap_or(0);
+                        let nxt = MP4_FPS_OPTIONS[(idx + 1) % MP4_FPS_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.mp4_fps = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-mp4-scale",
+                t(locale, TextKey::SettingRecordMp4Scale),
+                scale_label(rec.mp4_scale).to_string(),
+                Rc::new(move |cx| {
+                    cfg_m_scale.update(cx, |cfg, cx| {
+                        let nxt = next_scale(cfg.settings.capture.record.mp4_scale);
+                        cfg.update_setting(|s| s.capture.record.mp4_scale = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-mp4-q",
+                t(locale, TextKey::SettingRecordMp4Quality),
+                mp4_q_str,
+                Rc::new(move |cx| {
+                    cfg_m_q.update(cx, |cfg, cx| {
+                        let nxt = match cfg.settings.capture.record.mp4_quality {
+                            Mp4Quality::Low => Mp4Quality::Standard,
+                            Mp4Quality::Standard => Mp4Quality::High,
+                            Mp4Quality::High => Mp4Quality::Low,
+                        };
+                        cfg.update_setting(|s| s.capture.record.mp4_quality = nxt, false, cx);
+                    });
+                }),
+            ),
+            cycle_row(
+                "rec-opt-mp4-secs",
+                t(locale, TextKey::SettingRecordMp4MaxSecs),
+                dur_label(rec.mp4_max_secs),
+                Rc::new(move |cx| {
+                    cfg_m_sec.update(cx, |cfg, cx| {
+                        let cur = cfg.settings.capture.record.mp4_max_secs;
+                        let idx = MP4_MAX_SECS_OPTIONS
+                            .iter()
+                            .position(|&v| v == cur)
+                            .unwrap_or(0);
+                        let nxt = MP4_MAX_SECS_OPTIONS[(idx + 1) % MP4_MAX_SECS_OPTIONS.len()];
+                        cfg.update_setting(|s| s.capture.record.mp4_max_secs = nxt, false, cx);
+                    });
+                }),
+            ),
+            toggle_card_row(
+                "toggle-rec-cursor",
+                t(locale, TextKey::SettingRecordCursor),
+                None,
+                rec.record_cursor,
+                style,
+                move |cx| {
+                    cfg_cur.update(cx, |cfg, cx| {
+                        cfg.update_setting(
+                            |s| s.capture.record.record_cursor = !s.capture.record.record_cursor,
+                            false,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ),
+            toggle_card_row(
+                "toggle-rec-ripple",
+                t(locale, TextKey::SettingRecordClickHighlight),
+                None,
+                rec.click_highlight,
+                style,
+                move |cx| {
+                    cfg_rip.update(cx, |cfg, cx| {
+                        cfg.update_setting(
+                            |s| {
+                                s.capture.record.click_highlight = !s.capture.record.click_highlight
+                            },
+                            false,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ),
+            toggle_card_row(
+                "toggle-rec-countdown",
+                t(locale, TextKey::SettingRecordCountdown),
+                None,
+                rec.countdown_3s,
+                style,
+                move |cx| {
+                    cfg_cd.update(cx, |cfg, cx| {
+                        cfg.update_setting(
+                            |s| s.capture.record.countdown_3s = !s.capture.record.countdown_3s,
+                            false,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ),
+            toggle_card_row(
+                "toggle-rec-mic",
+                t(locale, TextKey::SettingRecordMic),
+                None,
+                rec.record_mic,
+                style,
+                move |cx| {
+                    cfg_mic.update(cx, |cfg, cx| {
+                        cfg.update_setting(
+                            |s| s.capture.record.record_mic = !s.capture.record.record_mic,
+                            false,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ),
+            toggle_card_row(
+                "toggle-rec-sys-audio",
+                t(locale, TextKey::SettingRecordSystemAudio),
+                None,
+                rec.record_system_audio,
+                style,
+                move |cx| {
+                    cfg_sys.update(cx, |cfg, cx| {
+                        cfg.update_setting(
+                            |s| {
+                                s.capture.record.record_system_audio =
+                                    !s.capture.record.record_system_audio;
+                            },
+                            false,
+                            cx,
+                        );
+                    });
+                },
+                cx,
+            ),
+        ];
+
+        setting_card(style, rows)
     }
 
     pub(super) fn submit_new_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {

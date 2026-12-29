@@ -91,6 +91,10 @@ pub struct SettingsWindowView {
     segment_rects: SegmentRectStore,
     nav_rects: Rc<RefCell<Vec<(f32, f32)>>>,
     drag: Rc<RefCell<SettingsDragController>>,
+    pub(super) model_download_state:
+        HashMap<snipark_domain::OcrEngineChoice, snipark_capture::OcrModelInstallState>,
+    pub(super) model_download_cancel:
+        HashMap<snipark_domain::OcrEngineChoice, Arc<std::sync::atomic::AtomicBool>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -387,6 +391,8 @@ impl SettingsWindowView {
             segment_rects: Rc::new(RefCell::new(HashMap::new())),
             nav_rects: Rc::new(RefCell::new(Vec::new())),
             drag: Rc::new(RefCell::new(SettingsDragController::default())),
+            model_download_state: HashMap::new(),
+            model_download_cancel: HashMap::new(),
             _subscriptions: vec![cfg_obs, bounds_sub, appearance_sub, act_sub],
         };
         view.refresh_window_glass(window, cx);

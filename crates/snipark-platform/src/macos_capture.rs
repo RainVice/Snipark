@@ -817,6 +817,47 @@ pub fn write_text_to_os_clipboard(text: &str) -> Result<(), String> {
     })
 }
 
+pub fn write_file_ref_to_os_clipboard(path: &std::path::Path) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let obj: &objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting> =
+            objc2::runtime::ProtocolObject::from_ref(&*url);
+        let arr = NSArray::from_slice(&[obj]);
+        if pb.writeObjects(&arr) {
+            Ok(())
+        } else {
+            Err("NSPasteboard writeObjects(NSURL) failed".into())
+        }
+    })
+}
+
+pub fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        if ws.openURL(&url) {
+            Ok(())
+        } else {
+            Err("NSWorkspace openURL failed".into())
+        }
+    })
+}
+
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let arr = NSArray::from_retained_slice(&[url]);
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        ws.activateFileViewerSelectingURLs(&arr);
+        Ok(())
+    })
+}
+
 fn cg_image_to_pixel_buffer(raw_img: *const CGImage) -> Result<PixelBuffer, CaptureError> {
     // SAFETY: `raw_img` is a valid retained `CGImage` owned by the caller for this synchronous call.
     unsafe {

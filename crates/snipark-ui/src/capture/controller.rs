@@ -11,19 +11,26 @@ use gpui::{
     Size as GpuiSize, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px,
 };
 use snipark_capture::{
-    AnnotationDocument, AnnotationTool, DEFAULT_PALETTE, DisplaySnapshot, OcrEnginePort, OcrError,
-    OcrResult, PermissionState, PinClipboardContent, PinContent, PinId, PinItemState, PixelBuffer,
-    PixelRect, RgbaColor, SaveFileDialogPort, ScreenCapturePort, ScrollDirection,
-    parse_color_pin_text, sanitize_pin_text,
+    AnnotationDocument, AnnotationTool, ClickRipple, DEFAULT_PALETTE, DisplaySnapshot,
+    GifStreamEncoder, MIN_FREE_DISK_BYTES, OcrEnginePort, OcrError, OcrModelInstallState,
+    OcrModelManagerPort, OcrResult, PermissionState, PinClipboardContent, PinContent, PinId,
+    PinItemState, PixelBuffer, PixelRect, RecordingControl, RecordingPhase, RecordingSessionConfig,
+    RecordingStopReason, RecordingSummary, RgbaColor, SaveFileDialogPort, ScreenCapturePort,
+    ScreenRecordingPort, ScrollDirection, composite_ripples_and_cursor, compute_output_dimensions,
+    parse_color_pin_text, sanitize_pin_text, suggested_recording_path,
 };
-use snipark_domain::{CaptureSettings, EntryId, GlassSettings, Rect, ResolvedLocale, ThemeMode};
+use snipark_domain::{
+    CaptureSettings, EntryId, GlassSettings, RecordingFormat, RecordingSettings, Rect,
+    ResolvedLocale, ThemeMode,
+};
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
     configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
     configure_scroll_hud_window, display_id_from_work_area, force_activate_floating_window,
     is_macos, is_windows, native_window_token, position_capture_overlay_window_physical,
     position_floating_window, prepare_cloaked_floating_window, raise_floating_window,
-    request_screen_recording_permission, reveal_floating_window, write_png_to_os_clipboard,
+    request_screen_recording_permission, reveal_floating_window, write_file_ref_to_os_clipboard,
+    write_png_to_os_clipboard,
 };
 
 use crate::capture::ocr_window::{OcrResultWindowView, OcrWindowConfig, compute_ocr_window_layout};
@@ -32,6 +39,10 @@ use crate::capture::overlay_view::{
     EDITOR_GLASS_PAD,
 };
 use crate::capture::pin_view::{PinWindowConfig, PinWindowView};
+use crate::capture::record_hud_view::{
+    RecordFrameView, RecordResultWindowConfig, RecordResultWindowView, RecordToolbarConfig,
+    RecordToolbarView, compute_record_result_window_rect, compute_record_toolbar_pill_size,
+};
 use crate::capture::scroll_hud_view::{
     SCROLL_TOOLBAR_GLASS_PAD, ScrollFrameView, ScrollPreviewView, ScrollToolbarConfig,
     ScrollToolbarView, compute_scroll_toolbar_pill_size,
@@ -71,6 +82,8 @@ pub struct CaptureHostCallbacks {
 pub struct CapturePorts {
     pub capture: Arc<dyn ScreenCapturePort>,
     pub ocr: Arc<dyn OcrEnginePort>,
+    pub ocr_model_manager: Arc<dyn OcrModelManagerPort>,
+    pub recording: Arc<dyn ScreenRecordingPort>,
     pub save_dialog: Arc<dyn SaveFileDialogPort>,
     pub translator: Arc<SharedTranslator>,
 }
@@ -128,11 +141,23 @@ struct OcrWindowEntry {
     view: Entity<OcrResultWindowView>,
 }
 
+struct RecordToolbarEntry {
+    handle: AnyWindowHandle,
+    view: Entity<RecordToolbarView>,
+}
+
+struct RecordResultWindowEntry {
+    handle: AnyWindowHandle,
+    view: Entity<RecordResultWindowView>,
+}
+
 /// Manages per-monitor fullscreen screenshot overlays, scrolling stitching loops,
-/// always-on-top pin windows (image/text/color), standalone OCR result window, and local OCR tasks.
+/// GIF/MP4 screen recording HUDs, always-on-top pin windows, standalone OCR result window, and local OCR tasks.
 pub struct CaptureCoordinator {
     pub capture_port: Arc<dyn ScreenCapturePort>,
     pub ocr_engine: Arc<dyn OcrEnginePort>,
+    pub ocr_model_manager: Arc<dyn OcrModelManagerPort>,
+    pub recording_port: Arc<dyn ScreenRecordingPort>,
     pub save_dialog: Arc<dyn SaveFileDialogPort>,
     pub translator: Arc<SharedTranslator>,
     pub callbacks: CaptureHostCallbacks,
@@ -163,6 +188,14 @@ pub struct CaptureCoordinator {
     scroll_frame: Option<AnyWindowHandle>,
     scroll_epoch: u64,
 
+    // Active screen recording (GIF / MP4) state
+    record_region: Option<(PixelRect, Rect, Rect, f32)>,
+    record_control: Option<Arc<RecordingControl>>,
+    record_frame: Option<AnyWindowHandle>,
+    record_toolbar: Option<RecordToolbarEntry>,
+    record_result_window: Option<RecordResultWindowEntry>,
+    record_epoch: u64,
+
     permission_window: Option<AnyWindowHandle>,
     overlay_epoch: u64,
     last_ui_active: bool,
@@ -180,6 +213,8 @@ impl CaptureCoordinator {
         Self {
             capture_port: ports.capture,
             ocr_engine: ports.ocr,
+            ocr_model_manager: ports.ocr_model_manager,
+            recording_port: ports.recording,
             save_dialog: ports.save_dialog,
             translator: ports.translator,
             callbacks,
@@ -203,6 +238,12 @@ impl CaptureCoordinator {
             scroll_toolbar: None,
             scroll_frame: None,
             scroll_epoch: 0,
+            record_region: None,
+            record_control: None,
+            record_frame: None,
+            record_toolbar: None,
+            record_result_window: None,
+            record_epoch: 0,
             permission_window: None,
             overlay_epoch: 0,
             last_ui_active: false,
@@ -218,6 +259,10 @@ impl CaptureCoordinator {
             || self.scroll_preview.is_some()
             || self.scroll_toolbar.is_some()
             || self.scroll_frame.is_some()
+            || self.record_control.is_some()
+            || self.record_frame.is_some()
+            || self.record_toolbar.is_some()
+            || self.record_result_window.is_some()
             || self.permission_window.is_some()
     }
 
@@ -257,6 +302,16 @@ impl CaptureCoordinator {
         }
         if let Some(ocr_entry) = self.ocr_window.as_ref() {
             ocr_entry.view.update(cx, |v, cx| {
+                v.sync_appearance(locale, theme_mode, glass, cx);
+            });
+        }
+        if let Some(rec_tb) = self.record_toolbar.as_ref() {
+            rec_tb.view.update(cx, |v, cx| {
+                v.sync_appearance(locale, theme_mode, glass, cx);
+            });
+        }
+        if let Some(rec_res) = self.record_result_window.as_ref() {
+            rec_res.view.update(cx, |v, cx| {
                 v.sync_appearance(locale, theme_mode, glass, cx);
             });
         }
@@ -999,6 +1054,20 @@ impl CaptureCoordinator {
         expected_epoch: u64,
         cx: &mut Context<Self>,
     ) {
+        if self.settings.ocr_engine.is_downloadable()
+            && !matches!(
+                self.ocr_model_manager.status(self.settings.ocr_engine),
+                OcrModelInstallState::Installed { .. }
+            )
+        {
+            let msg = t(self.locale, TextKey::SettingOcrModelNotReadyHint).to_string();
+            if let Some(entry) = self.ocr_window.as_ref() {
+                entry.view.update(cx, |v, cx| {
+                    v.apply_ocr_outcome(Err(msg), false, cx);
+                });
+            }
+            return;
+        }
         let coord_weak = cx.entity().downgrade();
         self.run_ocr_async(
             image,
@@ -2149,4 +2218,833 @@ impl CaptureCoordinator {
         }
         self.sync_ui_active(cx);
     }
+
+    /// Launches PixPin-style recording setup (region frame + Liquid Glass options toolbar) for `phys_rect`.
+    pub fn start_recording_setup(
+        &mut self,
+        phys_rect: PixelRect,
+        logical_rect: Rect,
+        display_logical: Rect,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if phys_rect.width < 16 || phys_rect.height < 16 {
+            return;
+        }
+        self.cancel_recording(cx);
+        self.close_record_result_window(cx);
+        self.cancel_scroll_capture();
+        self.close_scroll_windows(cx);
+        self.close_overlay_windows_only(cx);
+
+        self.record_epoch = self.record_epoch.wrapping_add(1);
+        let expected_epoch = self.record_epoch;
+        let control = Arc::new(RecordingControl::new(RecordingPhase::Preparing));
+        self.record_control = Some(control.clone());
+        self.record_region = Some((phys_rect, logical_rect, display_logical, scale_factor));
+
+        let (pill_w, pill_h) =
+            compute_record_toolbar_pill_size(self.locale, RecordingPhase::Preparing);
+        let tb_rect = compute_record_toolbar_rect(logical_rect, display_logical, pill_w, pill_h);
+        let frame_rect = Rect::new(
+            logical_rect.origin.x - 2.0,
+            logical_rect.origin.y - 2.0,
+            logical_rect.size.width + 4.0,
+            logical_rect.size.height + 4.0,
+        );
+        let defer_show = is_windows() || is_macos();
+        let defer_cloak = is_windows();
+        let coord = cx.entity();
+
+        // 1. Click-through capture-excluded region frame (reuses ScrollFrameView OS traits)
+        let frame_ctrl = control.clone();
+        let coord_frame = coord.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(rect_to_bounds(frame_rect))),
+                titlebar: None,
+                focus: false,
+                show: !defer_show,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    configure_scroll_frame_window(raw_handle);
+                    position_floating_window(raw_handle, frame_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    if defer_cloak {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
+                }
+                let handle = gpui::Window::window_handle(window);
+                let still_active = coord_frame.update(cx, |c, cx| {
+                    if c.record_epoch == expected_epoch {
+                        c.record_frame = Some(handle);
+                        c.sync_ui_active(cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !still_active {
+                    window.remove_window();
+                } else if defer_show {
+                    let coord_rev = coord_frame.clone();
+                    window.refresh();
+                    window.on_next_frame(move |window, cx| {
+                        if coord_rev.read(cx).record_epoch == expected_epoch
+                            && let Some(raw_handle) = raw_window_handle_of(window)
+                        {
+                            position_floating_window(raw_handle, frame_rect, scale_factor);
+                            window.bounds_changed(cx);
+                            reveal_floating_window(raw_handle, false);
+                        }
+                    });
+                }
+                cx.new(|_| RecordFrameView::new(frame_ctrl))
+            },
+        )
+        .detach();
+
+        // 2. Floating Liquid Glass recording toolbar HUD
+        let tb_phys = PixelRect::new(
+            (tb_rect.origin.x * scale_factor).round() as i32,
+            (tb_rect.origin.y * scale_factor).round() as i32,
+            (tb_rect.size.width * scale_factor).round().max(16.0) as u32,
+            (tb_rect.size.height * scale_factor).round().max(16.0) as u32,
+        );
+        let tb_backdrop = self
+            .capture_port
+            .capture_screen_pixel_rect(tb_phys)
+            .ok()
+            .map(Arc::new);
+        let init_settings = self.settings.record.clone();
+        let locale = self.locale;
+        let theme_mode = self.theme_mode;
+        let glass = self.glass;
+        let coord_tb = coord;
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(rect_to_bounds(tb_rect))),
+                titlebar: None,
+                focus: true,
+                show: !defer_show,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    configure_scroll_hud_window(raw_handle);
+                    position_floating_window(raw_handle, tb_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    if defer_cloak {
+                        prepare_cloaked_floating_window(raw_handle);
+                    }
+                }
+                let view = cx.new(|cx| {
+                    RecordToolbarView::new(
+                        RecordToolbarConfig {
+                            coordinator: coord_tb.clone(),
+                            control,
+                            initial_settings: init_settings,
+                            locale,
+                            theme_mode,
+                            glass,
+                            backdrop: tb_backdrop,
+                        },
+                        cx,
+                    )
+                });
+                let handle = gpui::Window::window_handle(window);
+                let coord_close = coord_tb.clone();
+                let view_close = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if let Some(v) = view_close.upgrade() {
+                        v.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    }
+                    coord_close.update(cx, |c, cx| {
+                        if c.record_toolbar
+                            .as_ref()
+                            .is_some_and(|e| e.handle == handle)
+                        {
+                            c.record_toolbar = None;
+                            c.cancel_recording(cx);
+                        }
+                        c.sync_ui_active(cx);
+                    });
+                    true
+                });
+                let still_active = coord_tb.update(cx, |c, cx| {
+                    if c.record_epoch == expected_epoch {
+                        c.record_toolbar = Some(RecordToolbarEntry {
+                            handle,
+                            view: view.clone(),
+                        });
+                        c.sync_ui_active(cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if still_active {
+                    if defer_show {
+                        let coord_rev = coord_tb.clone();
+                        window.refresh();
+                        window.on_next_frame(move |window, cx| {
+                            if coord_rev.read(cx).record_epoch == expected_epoch
+                                && let Some(raw_handle) = raw_window_handle_of(window)
+                            {
+                                position_floating_window(raw_handle, tb_rect, scale_factor);
+                                window.bounds_changed(cx);
+                                reveal_floating_window(raw_handle, true);
+                                raise_floating_window(raw_handle);
+                            }
+                        });
+                    }
+                    view.read(cx).focus_handle(cx).focus(window, cx);
+                } else {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                }
+                view
+            },
+        )
+        .detach();
+    }
+
+    pub fn begin_active_recording(
+        &mut self,
+        mut rec_settings: RecordingSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(control) = self.record_control.clone() else {
+            return;
+        };
+        if control.phase() != RecordingPhase::Preparing {
+            return;
+        }
+        let Some((phys_rect, logical_rect, display_logical, scale_factor)) = self.record_region
+        else {
+            self.cancel_recording(cx);
+            return;
+        };
+
+        rec_settings = rec_settings.clamped();
+        if rec_settings.format == RecordingFormat::Mp4 && !self.recording_port.supports_mp4() {
+            let msg = t(self.locale, TextKey::ToastRecordMp4Unavailable).to_string();
+            self.cancel_recording(cx);
+            self.emit_toast(msg, true, cx);
+            return;
+        }
+
+        let expected_epoch = self.record_epoch;
+        let locale = self.locale;
+        let out_dir = default_recording_dir(&rec_settings, &self.settings);
+        let output_path =
+            suggested_recording_path(&out_dir, rec_settings.format, chrono::Local::now());
+        let max_duration_ms = u64::from(rec_settings.active_max_secs()) * 1000;
+        let max_bytes = if rec_settings.format == RecordingFormat::Gif {
+            u64::from(rec_settings.gif_max_mb) * 1024 * 1024
+        } else {
+            0
+        };
+        let session_cfg = RecordingSessionConfig {
+            region: phys_rect,
+            display_scale: scale_factor,
+            format: rec_settings.format,
+            fps: rec_settings.active_fps(),
+            scale: rec_settings.active_scale(),
+            max_edge: if rec_settings.format == RecordingFormat::Gif {
+                rec_settings.gif_max_edge
+            } else {
+                0
+            },
+            mp4_quality: rec_settings.mp4_quality,
+            max_duration_ms,
+            max_bytes,
+            min_free_disk_bytes: MIN_FREE_DISK_BYTES,
+            record_cursor: rec_settings.record_cursor,
+            click_highlight: rec_settings.click_highlight,
+            record_mic: rec_settings.format == RecordingFormat::Mp4 && rec_settings.record_mic,
+            record_system_audio: rec_settings.format == RecordingFormat::Mp4
+                && rec_settings.record_system_audio,
+            output_path,
+        };
+
+        let capture_port = self.capture_port.clone();
+        let rec_port = self.recording_port.clone();
+        let do_countdown = rec_settings.countdown_3s;
+        let coord_weak = cx.entity().downgrade();
+
+        if do_countdown {
+            control.countdown_remaining.store(3, Ordering::Release);
+            control.set_phase(RecordingPhase::Countdown);
+            self.reposition_record_toolbar(
+                logical_rect,
+                display_logical,
+                scale_factor,
+                RecordingPhase::Countdown,
+                cx,
+            );
+        } else {
+            control.set_phase(RecordingPhase::Recording);
+            self.reposition_record_toolbar(
+                logical_rect,
+                display_logical,
+                scale_factor,
+                RecordingPhase::Recording,
+                cx,
+            );
+        }
+
+        // Background task handles optional mic check, countdown ticks, and recording session execution.
+        let (done_tx, done_rx) =
+            std::sync::mpsc::sync_channel::<(Result<RecordingSummary, String>, bool)>(1);
+        let ctrl_worker = control.clone();
+        std::thread::Builder::new()
+            .name("snipark-rec-runner".into())
+            .spawn(move || {
+                let mut cfg = session_cfg;
+                let mut mic_denied_notice = false;
+                if cfg.record_mic
+                    && rec_port.mic_permission_state() != PermissionState::Granted
+                    && !rec_port.request_mic_permission()
+                {
+                    cfg.record_mic = false;
+                    mic_denied_notice = true;
+                }
+
+                if do_countdown {
+                    for sec in [3u8, 2, 1] {
+                        if ctrl_worker.cancel_requested.load(Ordering::Acquire) {
+                            let _ = done_tx.send((Err("cancelled".into()), mic_denied_notice));
+                            return;
+                        }
+                        ctrl_worker
+                            .countdown_remaining
+                            .store(sec, Ordering::Release);
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                if ctrl_worker.cancel_requested.load(Ordering::Acquire) {
+                    let _ = done_tx.send((Err("cancelled".into()), mic_denied_notice));
+                    return;
+                }
+                ctrl_worker.set_phase(RecordingPhase::Recording);
+
+                let result = match cfg.format {
+                    RecordingFormat::Gif => {
+                        run_gif_recording_loop(cfg, ctrl_worker, capture_port, rec_port)
+                    }
+                    RecordingFormat::Mp4 => {
+                        match rec_port.start_mp4_recording(cfg, ctrl_worker.clone()) {
+                            Ok(mut session) => {
+                                while !ctrl_worker.stop_requested.load(Ordering::Acquire)
+                                    && !ctrl_worker.cancel_requested.load(Ordering::Acquire)
+                                {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                                if ctrl_worker.cancel_requested.load(Ordering::Acquire) {
+                                    session.cancel();
+                                    Err("cancelled".into())
+                                } else {
+                                    session.finish()
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                let _ = done_tx.send((result, mic_denied_notice));
+            })
+            .ok();
+
+        cx.spawn(async move |_, cx| {
+            let mut last_phase = control.phase();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let still_mine = cx.update(|cx| {
+                    coord_weak
+                        .read_with(cx, |c, _| c.record_epoch == expected_epoch)
+                        .unwrap_or(false)
+                });
+                if !still_mine {
+                    break;
+                }
+                match done_rx.try_recv() {
+                    Ok((outcome, mic_denied)) => {
+                        cx.update(|cx| {
+                            let _ = coord_weak.update(cx, |c, cx| {
+                                if c.record_epoch != expected_epoch {
+                                    return;
+                                }
+                                if mic_denied {
+                                    c.emit_toast(
+                                        t(locale, TextKey::RecordMicPermissionMissing).to_string(),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                                c.handle_recording_finished(
+                                    outcome,
+                                    display_logical,
+                                    scale_factor,
+                                    cx,
+                                );
+                            });
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let cur_phase = control.phase();
+                        cx.update(|cx| {
+                            let _ = coord_weak.update(cx, |c, cx| {
+                                if c.record_epoch != expected_epoch {
+                                    return;
+                                }
+                                if cur_phase != last_phase {
+                                    last_phase = cur_phase;
+                                    c.reposition_record_toolbar(
+                                        logical_rect,
+                                        display_logical,
+                                        scale_factor,
+                                        cur_phase,
+                                        cx,
+                                    );
+                                }
+                                if let Some(tb) = c.record_toolbar.as_ref() {
+                                    tb.view.update(cx, |_, cx| cx.notify());
+                                }
+                                if let Some(fh) = c.record_frame {
+                                    let _ = fh.update(cx, |_, win, _| win.refresh());
+                                }
+                            });
+                        });
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        cx.update(|cx| {
+                            let _ = coord_weak.update(cx, |c, cx| {
+                                if c.record_epoch == expected_epoch {
+                                    c.close_recording_hud_windows(cx);
+                                }
+                            });
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reposition_record_toolbar(
+        &self,
+        logical_rect: Rect,
+        display_logical: Rect,
+        scale_factor: f32,
+        phase: RecordingPhase,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tb) = self.record_toolbar.as_ref() else {
+            return;
+        };
+        let (pw, ph) = compute_record_toolbar_pill_size(self.locale, phase);
+        let next = compute_record_toolbar_rect(logical_rect, display_logical, pw, ph);
+        let _ = tb.handle.update(cx, |_, window, cx| {
+            if is_windows() || is_macos() {
+                if let Some(raw) = raw_window_handle_of(window) {
+                    position_floating_window(raw, next, scale_factor);
+                }
+            } else {
+                window.resize(gpui::size(px(next.size.width), px(next.size.height)));
+            }
+            window.bounds_changed(cx);
+        });
+    }
+
+    fn handle_recording_finished(
+        &mut self,
+        outcome: Result<RecordingSummary, String>,
+        display_logical: Rect,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_recording_hud_windows(cx);
+        match outcome {
+            Ok(summary) => {
+                let ref_ok = write_file_ref_to_os_clipboard(&summary.output_path).is_ok();
+                self.open_record_result_window(summary, ref_ok, display_logical, scale_factor, cx);
+            }
+            Err(err) if err == "cancelled" => {}
+            Err(err) => {
+                let msg = t_args(self.locale, TextKey::ToastRecordFailed, &[("error", &err)]);
+                self.emit_toast(msg, true, cx);
+            }
+        }
+    }
+
+    pub fn stop_recording(&self) {
+        if let Some(ctrl) = self.record_control.as_ref() {
+            ctrl.set_phase(RecordingPhase::Finalizing);
+            ctrl.stop_requested.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(ctrl) = self.record_control.take() {
+            ctrl.cancel_requested.store(true, Ordering::Release);
+        }
+        self.close_recording_hud_windows(cx);
+    }
+
+    fn close_recording_hud_windows(&mut self, cx: &mut Context<Self>) {
+        self.record_epoch = self.record_epoch.wrapping_add(1);
+        self.record_control = None;
+        self.record_region = None;
+        if let Some(tb) = self.record_toolbar.take() {
+            let h = tb.handle;
+            let view = tb.view;
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                });
+            });
+        }
+        if let Some(fh) = self.record_frame.take() {
+            cx.defer(move |cx| {
+                let _ = fh.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        self.sync_ui_active(cx);
+    }
+
+    fn open_record_result_window(
+        &mut self,
+        summary: RecordingSummary,
+        clipboard_ref_copied: bool,
+        display_logical: Rect,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_record_result_window(cx);
+        let win_rect = compute_record_result_window_rect(display_logical);
+        let bg_phys = PixelRect::new(
+            (win_rect.origin.x * scale_factor).round() as i32,
+            (win_rect.origin.y * scale_factor).round() as i32,
+            (win_rect.size.width * scale_factor).round().max(16.0) as u32,
+            (win_rect.size.height * scale_factor).round().max(16.0) as u32,
+        );
+        let backdrop = self
+            .capture_port
+            .capture_screen_pixel_rect(bg_phys)
+            .ok()
+            .map(Arc::new);
+        let locale = self.locale;
+        let theme_mode = self.theme_mode;
+        let glass = self.glass;
+        let coord = cx.entity();
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(rect_to_bounds(win_rect))),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    configure_pin_window(raw_handle, 1.0, false);
+                    position_floating_window(raw_handle, win_rect, scale_factor);
+                    window.bounds_changed(cx);
+                    force_activate_floating_window(raw_handle);
+                }
+                let view = cx.new(|cx| {
+                    RecordResultWindowView::new(
+                        RecordResultWindowConfig {
+                            coordinator: coord.clone(),
+                            summary,
+                            clipboard_ref_copied,
+                            backdrop,
+                            locale,
+                            theme_mode,
+                            glass,
+                        },
+                        cx,
+                    )
+                });
+                let handle = gpui::Window::window_handle(window);
+                let coord_close = coord.clone();
+                let view_close = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if let Some(v) = view_close.upgrade() {
+                        v.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    }
+                    coord_close.update(cx, |c, cx| {
+                        if c.record_result_window
+                            .as_ref()
+                            .is_some_and(|e| e.handle == handle)
+                        {
+                            c.record_result_window = None;
+                        }
+                        c.sync_ui_active(cx);
+                    });
+                    true
+                });
+                coord.update(cx, |c, cx| {
+                    c.record_result_window = Some(RecordResultWindowEntry {
+                        handle,
+                        view: view.clone(),
+                    });
+                    c.sync_ui_active(cx);
+                });
+                cx.activate(true);
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                view
+            },
+        )
+        .detach();
+    }
+
+    pub fn close_record_result_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(entry) = self.record_result_window.take() {
+            let h = entry.handle;
+            let view = entry.view;
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                });
+            });
+        }
+        self.sync_ui_active(cx);
+    }
+
+    pub fn copy_recording_file_ref(&self, path: &std::path::Path, cx: &mut App) {
+        match write_file_ref_to_os_clipboard(path) {
+            Ok(()) => self.emit_toast(
+                t(self.locale, TextKey::ToastRecordRefCopied).to_string(),
+                false,
+                cx,
+            ),
+            Err(err) => self.emit_toast(
+                t_args(self.locale, TextKey::ToastRecordFailed, &[("error", &err)]),
+                true,
+                cx,
+            ),
+        }
+    }
+}
+
+fn rect_to_bounds(r: Rect) -> Bounds<gpui::Pixels> {
+    Bounds {
+        origin: GpuiPoint {
+            x: px(r.origin.x),
+            y: px(r.origin.y),
+        },
+        size: GpuiSize {
+            width: px(r.size.width),
+            height: px(r.size.height),
+        },
+    }
+}
+
+fn compute_record_toolbar_rect(
+    logical_rect: Rect,
+    display_logical: Rect,
+    pill_w: f32,
+    pill_h: f32,
+) -> Rect {
+    let win_w = pill_w + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
+    let win_h = pill_h + SCROLL_TOOLBAR_GLASS_PAD * 2.0;
+    let x = (logical_rect.origin.x + (logical_rect.size.width - win_w) * 0.5).clamp(
+        display_logical.left() + 4.0,
+        (display_logical.right() - win_w - 4.0).max(display_logical.left() + 4.0),
+    );
+    let y_below = logical_rect.bottom() + 6.0;
+    let y_above = logical_rect.top() - win_h - 6.0;
+    let y = if y_below + win_h <= display_logical.bottom() - 4.0 {
+        y_below
+    } else if y_above >= display_logical.top() + 4.0 {
+        y_above
+    } else {
+        (display_logical.bottom() - win_h - 8.0).max(display_logical.top() + 4.0)
+    };
+    Rect::new(x.round(), y.round(), win_w, win_h)
+}
+
+fn default_recording_dir(rec: &RecordingSettings, cap: &CaptureSettings) -> std::path::PathBuf {
+    if let Some(dir) = rec.save_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(dir) = cap
+        .default_save_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let base = std::path::PathBuf::from(home);
+        let videos = base.join("Videos");
+        if videos.is_dir() {
+            return videos.join("Snipark");
+        }
+        let movies = base.join("Movies");
+        if movies.is_dir() {
+            return movies.join("Snipark");
+        }
+        let pics = base.join("Pictures");
+        if pics.is_dir() {
+            return pics.join("Snipark");
+        }
+        return base.join("Snipark");
+    }
+    std::env::temp_dir().join("Snipark")
+}
+
+fn run_gif_recording_loop(
+    cfg: RecordingSessionConfig,
+    control: Arc<RecordingControl>,
+    capture_port: Arc<dyn ScreenCapturePort>,
+    rec_port: Arc<dyn ScreenRecordingPort>,
+) -> Result<RecordingSummary, String> {
+    let (out_w, out_h) = compute_output_dimensions(
+        cfg.region.width,
+        cfg.region.height,
+        cfg.display_scale,
+        cfg.scale,
+        cfg.max_edge,
+        false,
+    );
+    let mut encoder = GifStreamEncoder::create(
+        cfg.output_path.clone(),
+        out_w,
+        out_h,
+        cfg.max_duration_ms,
+        cfg.max_bytes,
+    )?;
+
+    let fps = cfg.fps.clamp(5, 24);
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let frame_delay_ms = (1000.0 / f64::from(fps)).round().max(20.0) as u64;
+    let mut next_tick = std::time::Instant::now();
+    let mut last_disk_check = std::time::Instant::now();
+    let mut prev_lbtn = false;
+    let mut ripples: Vec<ClickRipple> = Vec::new();
+    let parent_dir = cfg
+        .output_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut stop_reason = RecordingStopReason::Completed;
+
+    loop {
+        if control.cancel_requested.load(Ordering::Acquire) {
+            encoder.cancel();
+            return Err("cancelled".into());
+        }
+        if control.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        if control.paused.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(30));
+            next_tick = std::time::Instant::now();
+            continue;
+        }
+
+        if last_disk_check.elapsed() >= Duration::from_secs(1) {
+            last_disk_check = std::time::Instant::now();
+            if let Some(free) = rec_port.free_disk_bytes(parent_dir)
+                && free < cfg.min_free_disk_bytes
+            {
+                stop_reason = RecordingStopReason::LowDiskSpace;
+                break;
+            }
+        }
+
+        let elapsed_ms = encoder.elapsed_ms();
+        let cursor_phys = capture_port.current_cursor_physical_pos();
+        let lbtn = rec_port.left_mouse_button_down();
+        if cfg.click_highlight
+            && lbtn
+            && !prev_lbtn
+            && let Some((cx, cy)) = cursor_phys
+        {
+            ripples.push(ClickRipple {
+                phys_x: cx,
+                phys_y: cy,
+                start_ms: elapsed_ms,
+            });
+        }
+        prev_lbtn = lbtn;
+        ripples.retain(|r| elapsed_ms.saturating_sub(r.start_ms) <= 450);
+
+        match capture_port.capture_screen_pixel_rect(cfg.region) {
+            Ok(mut frame) => {
+                if cfg.record_cursor || !ripples.is_empty() {
+                    composite_ripples_and_cursor(
+                        &mut frame,
+                        (cfg.region.x, cfg.region.y),
+                        cursor_phys,
+                        cfg.record_cursor,
+                        &ripples,
+                        elapsed_ms,
+                    );
+                }
+                match encoder.push_frame(&frame, frame_delay_ms) {
+                    Ok(Some(hit_reason)) => {
+                        stop_reason = hit_reason;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        encoder.cancel();
+                        return Err(e);
+                    }
+                }
+                control
+                    .elapsed_ms
+                    .store(encoder.elapsed_ms(), Ordering::Release);
+                control
+                    .frames_written
+                    .store(encoder.frames_written(), Ordering::Release);
+                control
+                    .bytes_written
+                    .store(encoder.part_bytes(), Ordering::Release);
+            }
+            Err(_) => {
+                control.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        next_tick += frame_interval;
+        let now = std::time::Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > frame_interval * 3 {
+            next_tick = now;
+        }
+    }
+
+    control.set_phase(RecordingPhase::Finalizing);
+    let dropped = control.dropped_frames.load(Ordering::Acquire);
+    encoder.finish(dropped, stop_reason)
 }

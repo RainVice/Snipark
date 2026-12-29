@@ -145,6 +145,7 @@ pub struct AppConfigStore {
     pub any_window_open: Arc<AtomicBool>,
     pub settings_window_open: Arc<AtomicBool>,
     pub tray_dirty: Arc<AtomicBool>,
+    pub ocr_model_manager: Option<Arc<dyn snipark_capture::OcrModelManagerPort>>,
 
     pub callbacks: ConfigHostCallbacks,
 }
@@ -183,6 +184,7 @@ impl AppConfigStore {
             any_window_open,
             settings_window_open,
             tray_dirty,
+            ocr_model_manager: None,
             callbacks: ConfigHostCallbacks::default(),
         }
     }
@@ -248,6 +250,7 @@ impl AppConfigStore {
         cx: &mut Context<Self>,
     ) {
         new_settings.glass = new_settings.glass.clamped();
+        new_settings.capture.record = new_settings.capture.record.clamped();
         let old_locale = self.locale;
         let old_paused = self.is_paused();
         let prev_allow_capture = self.settings.glass.allow_screen_capture;

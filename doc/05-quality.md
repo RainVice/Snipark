@@ -11,6 +11,7 @@
 * 生产路径禁用无理由的 `unwrap`、`expect`、`panic`、忽略错误和全局 lint 豁免。`unsafe` 限原生边界，逐处写 `SAFETY` 说明线程、生命周期和释放责任。事件订阅、任务和缓存有明确所有者、取消及上限。
 
 * 新依赖写明现有工具为何不足、许可证、包体影响及维护风险。锁定构建输入。变更应只有一个目的，可独立验证。不得借重构改无关行为。
+  * **M7 录屏与可选 PP-OCR 依赖登记（D42）：** ① `pure-onnx-ocr = "0.3.2"`（`Apache-2.0`，纯 Rust `tract-onnx`，零 C/C++ 运行时与 FFI，仅在用户主动下载模型后启用推理，安装包内置零模型权重）；② `image` 启用 `"gif"` feature（`MIT OR Apache-2.0`，纯 Rust 流式 GIF 编码，规避 FFmpeg/AGPL `gifski` 体积与协议风险）；③ macOS 绑定 `objc2-screen-capture-kit`、`objc2-av-foundation`、`objc2-core-media`、`objc2-core-video`、`objc2-core-foundation`（`0.3`）、`block2`（`0.6`）、`dispatch2`（`0.3`）（均 `Zlib OR Apache-2.0 OR MIT`，原生零体积调用系统 ScreenCaptureKit + AVAssetWriter + AVCaptureSession）；④ Windows 增量启用 `windows` `0.101` 的 `Win32_Media_MediaFoundation`、`Win32_Media_Audio`、`Win32_Storage_FileSystem`、`Win32_Devices_Properties`、`Win32_System_Com_StructuredStorage` features（零外部 DLL）。
 
 * 每次交付查找已删除符号、重复入口、无用依赖、无效配置和悬空文档。测试失败修根因，不删有效断言，不通过加等待掩盖竞态。
 

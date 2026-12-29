@@ -1,0 +1,874 @@
+use std::ffi::OsString;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use image::RgbaImage;
+use image::imageops::{FilterType, resize};
+use snipark_capture::{
+    ClickRipple, Mp4RecordingSession, PermissionState, PixelBuffer, RecordingControl,
+    RecordingPhase, RecordingSessionConfig, RecordingStopReason, RecordingSummary,
+    ScreenRecordingPort, composite_ripples_and_cursor, compute_output_dimensions,
+    estimate_mp4_bitrate_bps,
+};
+use snipark_domain::RecordingFormat;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
+    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture,
+    eConsole, eRender,
+};
+use windows::Win32::Media::MediaFoundation::{
+    IMFSinkWriter, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown,
+    MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::core::PCWSTR;
+
+use crate::win_common::GdiDibCapture;
+
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u16 = 2;
+const AUDIO_BITS_PER_SAMPLE: u16 = 16;
+const AUDIO_BLOCK_ALIGN: u16 = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
+const AUDIO_AVG_BYTES_PER_SEC: u32 = AUDIO_SAMPLE_RATE * u32::from(AUDIO_BLOCK_ALIGN);
+const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct PlatformScreenRecording;
+
+impl ScreenRecordingPort for PlatformScreenRecording {
+    fn supports_mp4(&self) -> bool {
+        true
+    }
+
+    fn mic_permission_state(&self) -> PermissionState {
+        // Windows grants standard Win32 desktop apps WASAPI mic access per OS Privacy toggle;
+        // errors are surfaced immediately if disabled in Windows Settings.
+        PermissionState::Granted
+    }
+
+    fn request_mic_permission(&self) -> bool {
+        true
+    }
+
+    fn open_mic_settings(&self) {
+        let target: Vec<u16> = OsString::from("ms-settings:privacy-microphone")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let op: Vec<u16> = OsString::from("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Invokes standard Windows shell URI handler for microphone privacy settings.
+        unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn left_mouse_button_down(&self) -> bool {
+        // SAFETY: Read-only Win32 key state check for click-highlight ripple timing.
+        unsafe { (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000) != 0 }
+    }
+
+    fn free_disk_bytes(&self, dir: &Path) -> Option<u64> {
+        let probe = if dir.exists() {
+            dir
+        } else {
+            dir.parent().unwrap_or(dir)
+        };
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail = 0u64;
+        // SAFETY: Read-only disk free space query using NUL-terminated UTF-16 path.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None)
+        };
+        ok.is_ok().then_some(free_avail)
+    }
+
+    fn start_mp4_recording(
+        &self,
+        config: RecordingSessionConfig,
+        control: Arc<RecordingControl>,
+    ) -> Result<Box<dyn Mp4RecordingSession>, String> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<RecordingSummary, String>>(1);
+        let ctrl_thread = control.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("snipark-mp4-rec".into())
+            .spawn(move || {
+                let res = run_windows_mp4_session(config, ctrl_thread, ready_tx);
+                let _ = done_tx.send(res);
+            })
+            .map_err(|e| format!("spawn mp4 recorder thread failed: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Box::new(WindowsMp4Session {
+                control,
+                done_rx,
+                worker: Some(worker),
+            })),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                control.cancel_requested.store(true, Ordering::Release);
+                let _ = worker.join();
+                Err("MP4 recorder startup timed out".into())
+            }
+        }
+    }
+}
+
+struct WindowsMp4Session {
+    control: Arc<RecordingControl>,
+    done_rx: mpsc::Receiver<Result<RecordingSummary, String>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Mp4RecordingSession for WindowsMp4Session {
+    fn finish(&mut self) -> Result<RecordingSummary, String> {
+        self.control.stop_requested.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "MP4 finalize timed out".to_string())?
+    }
+
+    fn cancel(&mut self) {
+        self.control.cancel_requested.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+fn part_path_for(output_path: &Path) -> PathBuf {
+    let mut name = output_path.as_os_str().to_os_string();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+struct WasapiCapture {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+}
+
+impl WasapiCapture {
+    fn open(loopback: bool) -> Result<Self, String> {
+        // SAFETY: Opens default shared-mode WASAPI endpoint with AUTOCONVERTPCM to 48kHz stereo S16LE.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
+            let flow = if loopback { eRender } else { eCapture };
+            let device = enumerator
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("Activate IAudioClient failed: {e}"))?;
+
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: AUDIO_CHANNELS,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_AVG_BYTES_PER_SEC,
+                nBlockAlign: AUDIO_BLOCK_ALIGN,
+                wBitsPerSample: AUDIO_BITS_PER_SAMPLE,
+                cbSize: 0,
+            };
+            let mut flags =
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if loopback {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            // 200ms shared buffer (in 100ns units)
+            let buffer_duration_hns = 2_000_000i64;
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    buffer_duration_hns,
+                    0,
+                    &wfx,
+                    None,
+                )
+                .map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
+            let capture: IAudioCaptureClient = client
+                .GetService()
+                .map_err(|e| format!("GetService IAudioCaptureClient failed: {e}"))?;
+            client
+                .Start()
+                .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+            Ok(Self { client, capture })
+        }
+    }
+
+    fn drain_pcm(&self, mute: bool) -> Vec<i16> {
+        let mut out = Vec::new();
+        // SAFETY: Reads queued PCM packets from active started IAudioCaptureClient and immediately releases.
+        unsafe {
+            loop {
+                let Ok(packet_len) = self.capture.GetNextPacketSize() else {
+                    break;
+                };
+                if packet_len == 0 {
+                    break;
+                }
+                let mut data_ptr = std::ptr::null_mut();
+                let mut frames = 0u32;
+                let mut flags = 0u32;
+                if self
+                    .capture
+                    .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                let samples = (frames as usize) * usize::from(AUDIO_CHANNELS);
+                if mute
+                    || (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                    || data_ptr.is_null()
+                {
+                    out.resize(out.len() + samples, 0i16);
+                } else {
+                    let byte_len = samples * 2;
+                    let bytes = std::slice::from_raw_parts(data_ptr, byte_len);
+                    out.reserve(samples);
+                    for pair in bytes.as_chunks::<2>().0 {
+                        out.push(i16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                }
+                let _ = self.capture.ReleaseBuffer(frames);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for WasapiCapture {
+    fn drop(&mut self) {
+        // SAFETY: Stops active WASAPI stream before releasing COM interface.
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+struct ComMfGuard {
+    mf_started: bool,
+    com_started: bool,
+}
+
+impl Drop for ComMfGuard {
+    fn drop(&mut self) {
+        // SAFETY: Paired with successful MFStartup / CoInitializeEx on this worker thread.
+        unsafe {
+            if self.mf_started {
+                let _ = MFShutdown();
+            }
+            if self.com_started {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn run_windows_mp4_session(
+    config: RecordingSessionConfig,
+    control: Arc<RecordingControl>,
+    ready_tx: mpsc::SyncSender<Result<(), String>>,
+) -> Result<RecordingSummary, String> {
+    if let Some(parent) = config.output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create recording dir failed: {e}"))?;
+    }
+    let part_path = part_path_for(&config.output_path);
+    let _ = fs::remove_file(&part_path);
+
+    // SAFETY: Initializes MTA COM and Media Foundation strictly for this dedicated worker thread.
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() };
+    let _guard = ComMfGuard {
+        mf_started: mf_ok,
+        com_started: com_ok,
+    };
+    if !mf_ok {
+        let err = "MFStartup failed".to_string();
+        let _ = ready_tx.send(Err(err.clone()));
+        return Err(err);
+    }
+
+    let (out_w, out_h) = compute_output_dimensions(
+        config.region.width,
+        config.region.height,
+        config.display_scale,
+        config.scale,
+        config.max_edge,
+        true,
+    );
+    let fps = config.fps.clamp(15, 60);
+    let bitrate = estimate_mp4_bitrate_bps(out_w, out_h, fps, config.mp4_quality);
+
+    let setup = setup_sink_writer(
+        &part_path,
+        out_w,
+        out_h,
+        fps,
+        bitrate,
+        config.record_mic || config.record_system_audio,
+    );
+    let (writer, video_stream, audio_stream) = match setup {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&part_path);
+            let _ = ready_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+
+    let mic_cap = if config.record_mic && audio_stream.is_some() {
+        match WasapiCapture::open(false) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!("WASAPI mic open skipped: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sys_cap = if config.record_system_audio && audio_stream.is_some() {
+        match WasapiCapture::open(true) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!("WASAPI loopback open skipped: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // SAFETY: Begins Media Foundation SinkWriter session after streams & input types are configured.
+    if let Err(e) = unsafe { writer.BeginWriting() } {
+        let err = format!("IMFSinkWriter::BeginWriting failed: {e}");
+        let _ = fs::remove_file(&part_path);
+        let _ = ready_tx.send(Err(err.clone()));
+        return Err(err);
+    }
+
+    let _ = ready_tx.send(Ok(()));
+    control.set_phase(RecordingPhase::Recording);
+
+    let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let frame_dur_hns = (10_000_000i64 / i64::from(fps)).max(10_000);
+    let mut start_instant = Instant::now();
+    let mut paused_accum = Duration::ZERO;
+    let mut pause_started: Option<Instant> = None;
+    let mut next_tick = Instant::now();
+    let mut last_disk_check = Instant::now();
+    let mut audio_cursor_hns = 0i64;
+    let mut frames_written = 0u64;
+    let mut prev_lbtn = false;
+    let mut ripples: Vec<ClickRipple> = Vec::new();
+    let mut stop_reason = RecordingStopReason::Completed;
+
+    let disk_probe = PlatformScreenRecording;
+    let parent_dir = config
+        .output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+
+    loop {
+        if control.cancel_requested.load(Ordering::Acquire) {
+            stop_reason = RecordingStopReason::Cancelled;
+            break;
+        }
+        if control.stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+
+        let is_paused = control.paused.load(Ordering::Acquire);
+        if is_paused {
+            if pause_started.is_none() {
+                pause_started = Some(Instant::now());
+            }
+            // Drain audio buffers while paused so stale audio never bursts on resume.
+            if let Some(m) = mic_cap.as_ref() {
+                let _ = m.drain_pcm(true);
+            }
+            if let Some(s) = sys_cap.as_ref() {
+                let _ = s.drain_pcm(true);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            next_tick = Instant::now();
+            continue;
+        } else if let Some(ps) = pause_started.take() {
+            paused_accum += ps.elapsed();
+            next_tick = Instant::now();
+            if frames_written == 0 {
+                start_instant = Instant::now();
+                paused_accum = Duration::ZERO;
+            }
+        }
+
+        let active_elapsed = start_instant.elapsed().saturating_sub(paused_accum);
+        let elapsed_ms = active_elapsed.as_millis() as u64;
+        control.elapsed_ms.store(elapsed_ms, Ordering::Release);
+
+        if config.max_duration_ms > 0 && elapsed_ms >= config.max_duration_ms {
+            stop_reason = RecordingStopReason::MaxDuration;
+            break;
+        }
+
+        if last_disk_check.elapsed() >= DISK_CHECK_INTERVAL {
+            last_disk_check = Instant::now();
+            if let Some(free) = disk_probe.free_disk_bytes(parent_dir)
+                && free < config.min_free_disk_bytes
+            {
+                stop_reason = RecordingStopReason::LowDiskSpace;
+                break;
+            }
+            let part_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            control.bytes_written.store(part_len, Ordering::Release);
+        }
+
+        let cursor_phys = query_cursor_phys();
+        let lbtn = disk_probe.left_mouse_button_down();
+        if config.click_highlight
+            && lbtn
+            && !prev_lbtn
+            && let Some((cx, cy)) = cursor_phys
+        {
+            ripples.push(ClickRipple {
+                phys_x: cx,
+                phys_y: cy,
+                start_ms: elapsed_ms,
+            });
+        }
+        prev_lbtn = lbtn;
+        ripples.retain(|r| elapsed_ms.saturating_sub(r.start_ms) <= 450);
+
+        if let Some(cap) = GdiDibCapture::capture(
+            config.region.x,
+            config.region.y,
+            config.region.width as i32,
+            config.region.height as i32,
+        ) && let Some(bgra_src) = cap.pixels()
+        {
+            let frame_bgra = if config.record_cursor
+                || !ripples.is_empty()
+                || cap.width as u32 != out_w
+                || cap.height as u32 != out_h
+            {
+                let mut rgba = vec![0u8; bgra_src.len()];
+                for (dst, src) in rgba
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(bgra_src.as_chunks::<4>().0.iter())
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                }
+                if let Ok(mut buf) = PixelBuffer::new(cap.width as u32, cap.height as u32, rgba) {
+                    composite_ripples_and_cursor(
+                        &mut buf,
+                        (config.region.x, config.region.y),
+                        cursor_phys,
+                        config.record_cursor,
+                        &ripples,
+                        elapsed_ms,
+                    );
+                    let scaled = if buf.width != out_w || buf.height != out_h {
+                        if let Some(src_img) = RgbaImage::from_raw(buf.width, buf.height, buf.rgba)
+                        {
+                            resize(&src_img, out_w, out_h, FilterType::Triangle).into_raw()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        buf.rgba
+                    };
+                    let mut out_bgra = vec![0u8; scaled.len()];
+                    for (dst, src) in out_bgra
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(scaled.as_chunks::<4>().0.iter())
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
+                    out_bgra
+                } else {
+                    bgra_src.to_vec()
+                }
+            } else {
+                bgra_src.to_vec()
+            };
+
+            let sample_time_hns = (active_elapsed.as_nanos() / 100) as i64;
+            if write_bgra_video_sample(
+                &writer,
+                video_stream,
+                &frame_bgra,
+                out_w,
+                out_h,
+                sample_time_hns,
+                frame_dur_hns,
+            )
+            .is_ok()
+            {
+                frames_written = frames_written.saturating_add(1);
+                control
+                    .frames_written
+                    .store(frames_written, Ordering::Release);
+            } else {
+                control.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            control.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if let Some(a_stream) = audio_stream {
+            let mute_mic = control.mic_muted.load(Ordering::Acquire);
+            let mic_pcm = mic_cap
+                .as_ref()
+                .map(|m| m.drain_pcm(mute_mic))
+                .unwrap_or_default();
+            let sys_pcm = sys_cap
+                .as_ref()
+                .map(|s| s.drain_pcm(false))
+                .unwrap_or_default();
+            let max_len = mic_pcm.len().max(sys_pcm.len());
+            if max_len > 0 {
+                let mut mixed = Vec::with_capacity(max_len * 2);
+                for i in 0..max_len {
+                    let s1 = mic_pcm.get(i).copied().unwrap_or(0);
+                    let s2 = sys_pcm.get(i).copied().unwrap_or(0);
+                    mixed.extend_from_slice(&s1.saturating_add(s2).to_le_bytes());
+                }
+                let frames = max_len / usize::from(AUDIO_CHANNELS);
+                let dur_hns = ((frames as i64) * 10_000_000) / i64::from(AUDIO_SAMPLE_RATE);
+                if write_pcm_audio_sample(&writer, a_stream, &mixed, audio_cursor_hns, dur_hns)
+                    .is_ok()
+                {
+                    audio_cursor_hns = audio_cursor_hns.saturating_add(dur_hns);
+                }
+            }
+        }
+
+        next_tick += frame_interval;
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > frame_interval * 3 {
+            next_tick = now;
+        }
+    }
+
+    drop(mic_cap);
+    drop(sys_cap);
+
+    if stop_reason == RecordingStopReason::Cancelled {
+        drop(writer);
+        let _ = fs::remove_file(&part_path);
+        return Err("cancelled".into());
+    }
+
+    if frames_written == 0 {
+        drop(writer);
+        let _ = fs::remove_file(&part_path);
+        return Err("no video frames captured".into());
+    }
+
+    control.set_phase(RecordingPhase::Finalizing);
+    // SAFETY: Finalizes MP4 container index (moov atom) before releasing writer.
+    let fin_res = unsafe { writer.Finalize() };
+    drop(writer);
+    if let Err(e) = fin_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("IMFSinkWriter::Finalize failed: {e}"));
+    }
+
+    if config.output_path.exists() {
+        let _ = fs::remove_file(&config.output_path);
+    }
+    fs::rename(&part_path, &config.output_path)
+        .map_err(|e| format!("publish mp4 file failed: {e}"))?;
+    let bytes = fs::metadata(&config.output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let duration_ms = control.elapsed_ms.load(Ordering::Acquire);
+    let dropped = control.dropped_frames.load(Ordering::Acquire);
+
+    Ok(RecordingSummary {
+        output_path: config.output_path,
+        format: RecordingFormat::Mp4,
+        width: out_w,
+        height: out_h,
+        duration_ms,
+        bytes,
+        frames: frames_written,
+        dropped_frames: dropped,
+        stop_reason,
+    })
+}
+
+fn setup_sink_writer(
+    part_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    enable_audio: bool,
+) -> Result<(IMFSinkWriter, u32, Option<u32>), String> {
+    let wide_url: Vec<u16> = part_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Configures Media Foundation H.264 (+ optional AAC) MP4 SinkWriter for `part_path`.
+    unsafe {
+        let attrs = MFCreateAttributes(2).map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+
+        let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, &attrs)
+            .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
+
+        let video_out =
+            MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+        video_out
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+            .map_err(|e| e.to_string())?;
+        video_out
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+            .map_err(|e| e.to_string())?;
+        let video_stream = writer
+            .AddStream(&video_out)
+            .map_err(|e| format!("AddStream video failed: {e}"))?;
+
+        let video_in = MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+        video_in
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| e.to_string())?;
+        video_in
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| e.to_string())?;
+        video_in
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(|e| e.to_string())?;
+        video_in
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+            .map_err(|e| e.to_string())?;
+        video_in
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+            .map_err(|e| e.to_string())?;
+        video_in
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+            .map_err(|e| e.to_string())?;
+        writer
+            .SetInputMediaType(video_stream, &video_in, None)
+            .map_err(|e| format!("SetInputMediaType video failed: {e}"))?;
+
+        let mut audio_stream = None;
+        if enable_audio {
+            if let Ok(a_out) = MFCreateMediaType() {
+                let configured = a_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                    && a_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).is_ok()
+                    && a_out
+                        .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))
+                        .is_ok()
+                    && a_out
+                        .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                        .is_ok()
+                    && a_out
+                        .SetUINT32(
+                            &MF_MT_AUDIO_BITS_PER_SAMPLE,
+                            u32::from(AUDIO_BITS_PER_SAMPLE),
+                        )
+                        .is_ok()
+                    && a_out
+                        .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)
+                        .is_ok();
+                if configured
+                    && let Ok(idx) = writer.AddStream(&a_out)
+                    && let Ok(a_in) = MFCreateMediaType()
+                {
+                    let in_ok = a_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                        && a_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
+                        && a_in
+                            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))
+                            .is_ok()
+                        && a_in
+                            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                            .is_ok()
+                        && a_in
+                            .SetUINT32(
+                                &MF_MT_AUDIO_BITS_PER_SAMPLE,
+                                u32::from(AUDIO_BITS_PER_SAMPLE),
+                            )
+                            .is_ok()
+                        && a_in
+                            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, u32::from(AUDIO_BLOCK_ALIGN))
+                            .is_ok()
+                        && a_in
+                            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_AVG_BYTES_PER_SEC)
+                            .is_ok()
+                        && a_in.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).is_ok();
+                    if in_ok && writer.SetInputMediaType(idx, &a_in, None).is_ok() {
+                        audio_stream = Some(idx);
+                    }
+                }
+            }
+        }
+
+        Ok((writer, video_stream, audio_stream))
+    }
+}
+
+fn write_bgra_video_sample(
+    writer: &IMFSinkWriter,
+    stream_idx: u32,
+    top_down_bgra: &[u8],
+    width: u32,
+    height: u32,
+    sample_time_hns: i64,
+    duration_hns: i64,
+) -> Result<(), String> {
+    let row_bytes = (width as usize) * 4;
+    let total_bytes = row_bytes * (height as usize);
+    if top_down_bgra.len() < total_bytes {
+        return Err("video frame buffer too small".into());
+    }
+    // SAFETY: Allocates MF memory buffer, copies bottom-up RGB32 rows (universal MFT layout), and writes sample.
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(total_bytes as u32).map_err(|e| e.to_string())?;
+        let mut ptr = std::ptr::null_mut();
+        buffer
+            .Lock(&mut ptr, None, None)
+            .map_err(|e| e.to_string())?;
+        let dst = std::slice::from_raw_parts_mut(ptr, total_bytes);
+        for y in 0..height as usize {
+            let src_off = (height as usize - 1 - y) * row_bytes;
+            let dst_off = y * row_bytes;
+            dst[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&top_down_bgra[src_off..src_off + row_bytes]);
+        }
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(total_bytes as u32)
+            .map_err(|e| e.to_string())?;
+        let sample = MFCreateSample().map_err(|e| e.to_string())?;
+        sample.AddBuffer(&buffer).map_err(|e| e.to_string())?;
+        sample
+            .SetSampleTime(sample_time_hns)
+            .map_err(|e| e.to_string())?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(|e| e.to_string())?;
+        writer
+            .WriteSample(stream_idx, &sample)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn write_pcm_audio_sample(
+    writer: &IMFSinkWriter,
+    stream_idx: u32,
+    pcm_bytes: &[u8],
+    sample_time_hns: i64,
+    duration_hns: i64,
+) -> Result<(), String> {
+    if pcm_bytes.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: Copies interleaved S16LE PCM audio chunk into MF memory buffer and submits sample.
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(pcm_bytes.len() as u32).map_err(|e| e.to_string())?;
+        let mut ptr = std::ptr::null_mut();
+        buffer
+            .Lock(&mut ptr, None, None)
+            .map_err(|e| e.to_string())?;
+        std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), ptr, pcm_bytes.len());
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(pcm_bytes.len() as u32)
+            .map_err(|e| e.to_string())?;
+        let sample = MFCreateSample().map_err(|e| e.to_string())?;
+        sample.AddBuffer(&buffer).map_err(|e| e.to_string())?;
+        sample
+            .SetSampleTime(sample_time_hns)
+            .map_err(|e| e.to_string())?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(|e| e.to_string())?;
+        writer
+            .WriteSample(stream_idx, &sample)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn query_cursor_phys() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: Read-only Win32 virtual-screen physical cursor query.
+    unsafe { GetCursorPos(&mut pt) }
+        .is_ok()
+        .then_some((pt.x, pt.y))
+}

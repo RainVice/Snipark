@@ -28,12 +28,14 @@ Rust 单仓库，先按模块划分。只在实际独立构建、隔离系统依
 
 5. 自身写回优先匹配操作标识与系统版本。缺少标识时只在证据充分时抑制，禁止按固定时间吞掉所有复制。队列有界，满载有统计，不静默丢弃。日志不得带原文和摘要。
 
-### 截图与贴图解耦契约
+### 截图、录屏与贴图解耦契约
 
-* `snipark-capture` 仅通过窄接口 `ScreenCapturePort`、`OcrEnginePort`、`SaveFileDialogPort` 访问 `snipark-platform` 的截图/窗口枚举/滚轮模拟/本地原生 OCR/另存为能力；全局贴剪贴板直接由平台适配层读取系统剪贴板（支持图片、文本、HEX/RGB 色值卡片），不调用 `ClipboardService`。
+* `snipark-capture` 仅通过窄接口 `ScreenCapturePort`、`OcrEnginePort`、`OcrModelManagerPort`、`ScreenRecordingPort`、`SaveFileDialogPort` 访问 `snipark-platform` 的截图/窗口枚举/滚轮模拟/本地原生或可选 `PP-OCRv6` ONNX OCR/按需模型下载管理/原生 `MP4` 录制（Windows Media Foundation + WASAPI / macOS ScreenCaptureKit + AVCaptureSession + AVAssetWriter）/另存为能力；纯 Rust `GIF` 流式编码（`image/gif`）及录屏帧队列、点击波纹合成均收口于 `snipark-capture::recording`；全局贴剪贴板直接由平台适配层读取系统剪贴板（支持图片、文本、HEX/RGB 色值卡片），不调用 `ClipboardService`。
 
 * 截图模块产出最终 `PixelBuffer` 后经 `CaptureHostCallbacks` 上报给 `app_controller.rs`；仅由装配层调用 `ClipboardService::ingest_internal_image`（走单一 `ingest` 路径，`SourceMethod::InternalAction`）。用户选择复制时写入系统剪贴板并复用自身写回抑制（只产生一条历史）；仅保存文件时不改写系统剪贴板。
 
+* 屏幕录制（`GIF`/`MP4`）完成后直接落盘本地目录，仅向系统剪贴板写入文件引用（Windows `CF_HDROP` / macOS `NSURL`）并弹出独立液态玻璃确认弹窗，**不修改 SQLite `schema_version = "1"`，不把视频字节写入历史数据库**。
+
 * OCR 按 `(entry_id, content_version)` 写入 `ocr_results` 并同步更新 `search_index` 检索文本，既不替换原图也不新建重复文本记录。结果晚到时若条目已删除或版本不匹配，事务内静默丢弃。
 
-* 剪贴板历史菜单（贴图/重新标注/OCR）通过 `ClipboardHostCallbacks` 上报给 `app_controller.rs`，再读取附件字节交给 `CaptureCoordinator`，保持两端零耦合。未触发截图时不得请求录屏权限。
+* 剪贴板历史菜单（贴图/重新标注/OCR）通过 `ClipboardHostCallbacks` 上报给 `app_controller.rs`，再读取附件字节交给 `CaptureCoordinator`，保持两端零耦合。`AppConfigStore` 仅持有中立 `Option<Arc<dyn OcrModelManagerPort>>` 供设置页管理可选模型下载/删除，保持 `settings/` 与 `capture/` 三向零互引。未触发截图/录屏时不得请求录屏或麦克风权限。

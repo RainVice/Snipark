@@ -94,6 +94,52 @@ pub fn write_text_to_os_clipboard(_text: &str) -> Result<(), String> {
     Err("clipboard text write is unavailable on headless Linux".into())
 }
 
+pub fn write_file_ref_to_os_clipboard(_path: &std::path::Path) -> Result<(), String> {
+    Err("clipboard file ref write is unavailable on headless Linux".into())
+}
+
+pub fn open_path_in_os(_path: &std::path::Path) -> Result<(), String> {
+    Err("opening files is unavailable on headless Linux".into())
+}
+
+pub fn reveal_in_file_manager(_path: &std::path::Path) -> Result<(), String> {
+    Err("revealing files is unavailable on headless Linux".into())
+}
+
+pub struct PlatformScreenRecording;
+
+impl snipark_capture::ScreenRecordingPort for PlatformScreenRecording {
+    fn supports_mp4(&self) -> bool {
+        false
+    }
+
+    fn mic_permission_state(&self) -> PermissionState {
+        PermissionState::Denied
+    }
+
+    fn request_mic_permission(&self) -> bool {
+        false
+    }
+
+    fn open_mic_settings(&self) {}
+
+    fn left_mouse_button_down(&self) -> bool {
+        false
+    }
+
+    fn free_disk_bytes(&self, _dir: &std::path::Path) -> Option<u64> {
+        None
+    }
+
+    fn start_mp4_recording(
+        &self,
+        _config: snipark_capture::RecordingSessionConfig,
+        _control: std::sync::Arc<snipark_capture::RecordingControl>,
+    ) -> Result<Box<dyn snipark_capture::Mp4RecordingSession>, String> {
+        Err("native MP4 recording targets Windows and macOS".into())
+    }
+}
+
 pub struct LinuxUnavailableOcr;
 
 impl OcrEnginePort for LinuxUnavailableOcr {
