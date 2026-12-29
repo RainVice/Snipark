@@ -688,6 +688,13 @@ impl Drop for MacosMp4Session {
     }
 }
 
+type AssetWriterParts = (
+    Retained<AVAssetWriter>,
+    Retained<AVAssetWriterInput>,
+    Option<Retained<AVAssetWriterInput>>,
+    Option<Retained<AVAssetWriterInput>>,
+);
+
 fn build_asset_writer(
     part_path: &Path,
     width: u32,
@@ -695,15 +702,7 @@ fn build_asset_writer(
     bitrate: u32,
     enable_sys_audio: bool,
     enable_mic: bool,
-) -> Result<
-    (
-        Retained<AVAssetWriter>,
-        Retained<AVAssetWriterInput>,
-        Option<Retained<AVAssetWriterInput>>,
-        Option<Retained<AVAssetWriterInput>>,
-    ),
-    String,
-> {
+) -> Result<AssetWriterParts, String> {
     // SAFETY: Configures AVAssetWriter with H.264 video and optional AAC audio tracks.
     unsafe {
         let ns_path = NSString::from_str(&part_path.to_string_lossy());

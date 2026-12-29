@@ -730,53 +730,51 @@ fn setup_sink_writer(
             .map_err(|e| format!("SetInputMediaType video failed: {e}"))?;
 
         let mut audio_stream = None;
-        if enable_audio {
-            if let Ok(a_out) = MFCreateMediaType() {
-                let configured = a_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
-                    && a_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).is_ok()
-                    && a_out
+        if enable_audio && let Ok(a_out) = MFCreateMediaType() {
+            let configured = a_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                && a_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).is_ok()
+                && a_out
+                    .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))
+                    .is_ok()
+                && a_out
+                    .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                    .is_ok()
+                && a_out
+                    .SetUINT32(
+                        &MF_MT_AUDIO_BITS_PER_SAMPLE,
+                        u32::from(AUDIO_BITS_PER_SAMPLE),
+                    )
+                    .is_ok()
+                && a_out
+                    .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)
+                    .is_ok();
+            if configured
+                && let Ok(idx) = writer.AddStream(&a_out)
+                && let Ok(a_in) = MFCreateMediaType()
+            {
+                let in_ok = a_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
+                    && a_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
+                    && a_in
                         .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))
                         .is_ok()
-                    && a_out
+                    && a_in
                         .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
                         .is_ok()
-                    && a_out
+                    && a_in
                         .SetUINT32(
                             &MF_MT_AUDIO_BITS_PER_SAMPLE,
                             u32::from(AUDIO_BITS_PER_SAMPLE),
                         )
                         .is_ok()
-                    && a_out
-                        .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)
-                        .is_ok();
-                if configured
-                    && let Ok(idx) = writer.AddStream(&a_out)
-                    && let Ok(a_in) = MFCreateMediaType()
-                {
-                    let in_ok = a_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_ok()
-                        && a_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).is_ok()
-                        && a_in
-                            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))
-                            .is_ok()
-                        && a_in
-                            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
-                            .is_ok()
-                        && a_in
-                            .SetUINT32(
-                                &MF_MT_AUDIO_BITS_PER_SAMPLE,
-                                u32::from(AUDIO_BITS_PER_SAMPLE),
-                            )
-                            .is_ok()
-                        && a_in
-                            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, u32::from(AUDIO_BLOCK_ALIGN))
-                            .is_ok()
-                        && a_in
-                            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_AVG_BYTES_PER_SEC)
-                            .is_ok()
-                        && a_in.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).is_ok();
-                    if in_ok && writer.SetInputMediaType(idx, &a_in, None).is_ok() {
-                        audio_stream = Some(idx);
-                    }
+                    && a_in
+                        .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, u32::from(AUDIO_BLOCK_ALIGN))
+                        .is_ok()
+                    && a_in
+                        .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_AVG_BYTES_PER_SEC)
+                        .is_ok()
+                    && a_in.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1).is_ok();
+                if in_ok && writer.SetInputMediaType(idx, &a_in, None).is_ok() {
+                    audio_stream = Some(idx);
                 }
             }
         }
