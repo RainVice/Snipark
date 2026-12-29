@@ -47,6 +47,7 @@ const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
 pub type EntryHostCallback = Rc<dyn Fn(EntryId, &mut App)>;
 pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
+pub type StartScreenshotHostCallback = Rc<dyn Fn(Option<&mut Window>, &mut App)>;
 pub type OpenSettingsHostCallback = Rc<dyn Fn(Option<SettingsTab>, &mut App)>;
 pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
 
@@ -61,7 +62,7 @@ pub struct ClipboardHostCallbacks {
     pub on_pin_image_entry: Option<EntryHostCallback>,
     pub on_reannotate_image_entry: Option<EntryHostCallback>,
     pub on_run_ocr_entry: Option<EntryHostCallback>,
-    pub on_start_screenshot: Option<UnitHostCallback>,
+    pub on_start_screenshot: Option<StartScreenshotHostCallback>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1357,7 +1358,11 @@ fn close_window_handle_safe(handle: AnyWindowHandle, cx: &mut App) {
     }
 }
 
-fn clear_bubble_state(ws: &mut WorkspaceModel, cx: &mut App) -> Option<AnyWindowHandle> {
+pub(crate) fn clear_bubble_state(
+    ws: &mut WorkspaceModel,
+    current_window: Option<&mut Window>,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
     let handle = ws.preview_window.take();
     ws.opening_preview = false;
     ws.pending_preview_resync = false;
@@ -1366,7 +1371,7 @@ fn clear_bubble_state(ws: &mut WorkspaceModel, cx: &mut App) -> Option<AnyWindow
     ws.preview_capture_excluded = false;
     ws.bubble_bounds = None;
     ws.bubble_backdrop = None;
-    drop_render_image(&mut ws.bubble_glass_image, None, cx);
+    drop_render_image(&mut ws.bubble_glass_image, current_window, cx);
     ws.bubble_anim_phase = BubbleAnimPhase::Idle;
     ws.bubble_displayed_entry_id = None;
     ws.bubble_displayed_content_version = 0;
@@ -1436,6 +1441,10 @@ pub fn close_panel_and_preview_from(
         } else {
             close_window_handle_safe(h, cx);
         }
+    }
+    if !removed_current && current_window.is_some() {
+        tracing::warn!("closing floating window whose handle was already cleared from workspace");
+        removed_current = true;
     }
     if removed_current && let Some(win) = current_window {
         win.remove_window();
@@ -1910,7 +1919,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         let stale = workspace.update(cx, |ws, cx| {
             ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
             ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
-            clear_bubble_state(ws, cx)
+            clear_bubble_state(ws, None, cx)
         });
         if let Some(handle) = stale {
             close_window_handle_safe(handle, cx);
@@ -1988,7 +1997,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
                     if ws.bubble_anim_phase == BubbleAnimPhase::Closing
                         && ws.bubble_close_anim_epoch == close_epoch
                     {
-                        clear_bubble_state(ws, cx)
+                        clear_bubble_state(ws, None, cx)
                     } else {
                         None
                     }
@@ -2010,7 +2019,7 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         let closed_stale_now = cx.update(|cx| {
             let stale = ws_reopen.update(cx, |ws, cx| {
                 if ws.bubble_sync_epoch == sync_epoch && ws.preview_window.is_some() {
-                    clear_bubble_state(ws, cx)
+                    clear_bubble_state(ws, None, cx)
                 } else {
                     None
                 }
@@ -2091,7 +2100,7 @@ pub fn handle_panel_window_moved(
 
         ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
         ws.bubble_close_anim_epoch = ws.bubble_close_anim_epoch.wrapping_add(1);
-        if let Some(stale_preview) = clear_bubble_state(ws, cx) {
+        if let Some(stale_preview) = clear_bubble_state(ws, None, cx) {
             close_window_handle_safe(stale_preview, cx);
         }
 

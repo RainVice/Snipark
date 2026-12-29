@@ -562,12 +562,14 @@ impl MainPanelView {
         match action {
             ContextAction::Paste => {
                 self.close_overlay_and_refocus(window, cx);
+                self.release_panel_images(window, cx);
                 self.workspace.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(false, true, false, Some(window), cx);
                 });
             }
             ContextAction::PastePlain => {
                 self.close_overlay_and_refocus(window, cx);
+                self.release_panel_images(window, cx);
                 self.workspace.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(true, true, false, Some(window), cx);
                 });

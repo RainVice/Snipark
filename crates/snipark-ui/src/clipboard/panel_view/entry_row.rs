@@ -119,6 +119,7 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
             // Always return focus from search_input to the list so Space/Delete/Arrows work immediately.
             panel_click.update(cx, |this, cx| this.focus_list(window, cx));
             if ev.click_count >= 2 {
+                panel_click.update(cx, |this, cx| this.release_panel_images(window, cx));
                 ws_click.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(false, true, false, Some(window), cx);
                 });

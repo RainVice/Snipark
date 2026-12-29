@@ -12,8 +12,9 @@ use snipark_domain::{ContentKind, Entry, EntryId, GlassEngine, PlacementSide, Re
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::clipboard::workspace::{
-    BubbleAnimPhase, WorkspaceModel, close_panel_and_preview_from, match_panel_shortcut,
-    request_open_settings_at, schedule_dual_window_blur_check, spawn_idle_memory_trim,
+    BubbleAnimPhase, WorkspaceModel, clear_bubble_state, close_panel_and_preview_from,
+    match_panel_shortcut, request_open_settings_at, schedule_dual_window_blur_check,
+    spawn_idle_memory_trim,
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
@@ -80,6 +81,23 @@ impl PreviewBubbleView {
                 ws.sync_resolved_appearance(app, cx);
                 cx.notify();
             });
+        });
+
+        let ws_close = workspace.clone();
+        let bubble_handle = window.window_handle();
+        window.on_window_should_close(cx, move |window, cx| {
+            let trim_gen = ws_close.update(cx, |ws, cx| {
+                if ws.preview_window == Some(bubble_handle) {
+                    let _ = clear_bubble_state(ws, Some(window), cx);
+                    Some(ws.bump_idle_trim_generation())
+                } else {
+                    None
+                }
+            });
+            if let Some(trim_gen_id) = trim_gen {
+                spawn_idle_memory_trim(ws_close.clone(), trim_gen_id, cx);
+            }
+            true
         });
 
         // Do NOT call `window.focus` here: PreviewBubble is non-activating (`WS_EX_NOACTIVATE` /
@@ -755,11 +773,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                         .hover(|s| s.bg(theme.row_hover_bg))
                                         .text_size(px(10.5))
                                         .text_color(theme.text_primary)
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                             cx.stop_propagation();
                                             ws_copy.update(cx, |ws, cx| {
                                                 ws.execute_paste_or_copy(
-                                                    true, false, true, None, cx,
+                                                    true,
+                                                    false,
+                                                    true,
+                                                    Some(window),
+                                                    cx,
                                                 );
                                             });
                                         })

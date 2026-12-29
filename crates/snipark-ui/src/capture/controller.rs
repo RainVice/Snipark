@@ -421,6 +421,7 @@ impl CaptureCoordinator {
                             c.active_session = None;
                             c.refresh_in_flight = false;
                         }
+                        c.sync_ui_active(cx);
                         cx.notify();
                     });
                     true
@@ -750,6 +751,7 @@ impl CaptureCoordinator {
                         c.active_session = None;
                         c.refresh_in_flight = false;
                     }
+                    c.sync_ui_active(cx);
                     cx.notify();
                 });
                 true
@@ -818,10 +820,12 @@ impl CaptureCoordinator {
             let h = entry.handle;
             let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close capture overlay window: {err}");
+                }
             });
         }
         self.sync_ui_active(cx);
@@ -840,27 +844,33 @@ impl CaptureCoordinator {
             let h = prev.handle;
             let view = prev.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close scroll preview window: {err}");
+                }
             });
         }
         if let Some(tb) = self.scroll_toolbar.take() {
             let h = tb.handle;
             let view = tb.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close scroll toolbar window: {err}");
+                }
             });
         }
         if let Some(frame_h) = self.scroll_frame.take() {
             cx.defer(move |cx| {
-                let _ = frame_h.update(cx, |_, window, _| {
+                if let Err(err) = frame_h.update(cx, |_, window, _| {
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close scroll frame window: {err}");
+                }
             });
         }
         self.sync_ui_active(cx);
@@ -1059,6 +1069,7 @@ impl CaptureCoordinator {
                 }
                 coord_close.update(cx, |c, cx| {
                     c.pins.remove(&id);
+                    c.sync_ui_active(cx);
                     cx.notify();
                 });
                 true
@@ -1098,10 +1109,12 @@ impl CaptureCoordinator {
             let h = entry.handle;
             let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close pin window: {err}");
+                }
             });
         }
         self.sync_ui_active(cx);
@@ -1115,10 +1128,12 @@ impl CaptureCoordinator {
             let h = entry.handle;
             let view = entry.view;
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     window.remove_window();
-                });
+                }) {
+                    tracing::warn!("failed to close pin window: {err}");
+                }
             });
         }
         self.sync_ui_active(cx);
@@ -1489,10 +1504,11 @@ impl CaptureCoordinator {
                 let handle = gpui::Window::window_handle(window);
                 let coord_close = coord_frame.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
-                    coord_close.update(cx, |c, _| {
+                    coord_close.update(cx, |c, cx| {
                         if c.scroll_frame == Some(handle) {
                             c.scroll_frame = None;
                         }
+                        c.sync_ui_active(cx);
                     });
                     true
                 });
@@ -1572,7 +1588,7 @@ impl CaptureCoordinator {
                     if let Some(v) = view_close.upgrade() {
                         v.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     }
-                    coord_close.update(cx, |c, _| {
+                    coord_close.update(cx, |c, cx| {
                         if c.scroll_preview
                             .as_ref()
                             .is_some_and(|e| e.handle == handle)
@@ -1580,6 +1596,7 @@ impl CaptureCoordinator {
                             c.scroll_preview = None;
                             c.cancel_scroll_capture();
                         }
+                        c.sync_ui_active(cx);
                     });
                     true
                 });
@@ -1707,7 +1724,7 @@ impl CaptureCoordinator {
                     if let Some(v) = view_close.upgrade() {
                         v.update(cx, |v, cx| v.release_gpu_images(window, cx));
                     }
-                    coord_close.update(cx, |c, _| {
+                    coord_close.update(cx, |c, cx| {
                         if c.scroll_toolbar
                             .as_ref()
                             .is_some_and(|e| e.handle == handle)
@@ -1715,6 +1732,7 @@ impl CaptureCoordinator {
                             c.scroll_toolbar = None;
                             c.cancel_scroll_capture();
                         }
+                        c.sync_ui_active(cx);
                     });
                     true
                 });
@@ -1881,7 +1899,9 @@ impl CaptureCoordinator {
     pub fn close_permission_prompt(&mut self, cx: &mut Context<Self>) {
         if let Some(h) = self.permission_window.take() {
             cx.defer(move |cx| {
-                let _ = h.update(cx, |_, window, _| window.remove_window());
+                if let Err(err) = h.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::warn!("failed to close permission prompt window: {err}");
+                }
             });
         }
         self.sync_ui_active(cx);

@@ -446,7 +446,7 @@ impl MainPanelView {
         }
     }
 
-    fn release_panel_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn release_panel_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live_panel_surface = None;
         if let Some(mut old) = self.overlay_glass.take() {
             drop_render_image(&mut old.image, Some(window), cx);
@@ -870,6 +870,14 @@ impl MainPanelView {
                     cx.stop_propagation();
                 }
                 other => {
+                    if matches!(
+                        other,
+                        CommandId::PasteSelected
+                            | CommandId::PastePlainText
+                            | CommandId::QuickPaste { .. }
+                    ) {
+                        self.release_panel_images(window, cx);
+                    }
                     let handled = self.workspace.update(cx, |ws, cx| {
                         ws.dispatch_panel_command(other, Some(window), cx)
                     });
@@ -1187,11 +1195,11 @@ impl MainPanelView {
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.pressed_topbar_btn = Some("start-screenshot-btn");
-                                        shot_cb(cx);
-                                        cx.notify();
+                                        this.release_panel_images(window, cx);
+                                        shot_cb(Some(window), cx);
                                     }),
                                 )
                                 .child(icon(Icon::Crop, 14.0, theme.text_secondary))

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use gpui::{App, Entity, KeyBinding, QuitMode, prelude::*};
+use gpui::{App, Entity, KeyBinding, QuitMode, Window, prelude::*};
 use snipark_application::ClipboardService;
 use snipark_capture::PixelBuffer;
 use snipark_domain::{CategoryFilter, EntryId, IngestOutcome};
@@ -20,8 +20,9 @@ use snipark_platform::{
 
 use crate::capture::{CaptureCoordinator, CaptureHostCallbacks};
 use crate::clipboard::workspace::{
-    ClipboardHostCallbacks, WorkspaceModel, close_panel_and_preview, open_or_toggle_panel,
-    schedule_idle_memory_trim, schedule_preview_bubble_sync, spawn_idle_memory_trim,
+    ClipboardHostCallbacks, WorkspaceModel, close_panel_and_preview, close_panel_and_preview_from,
+    open_or_toggle_panel, schedule_idle_memory_trim, schedule_preview_bubble_sync,
+    spawn_idle_memory_trim,
 };
 use crate::settings::open_settings_window;
 use crate::shared::config_store::{
@@ -151,15 +152,28 @@ impl SniparkAppController {
                                     .is_ok()
                             })
                             .await;
-                        if ok {
-                            let _ = ws_after.update(cx, |ws, cx| {
-                                if ws.panel_window.is_some() {
-                                    ws.reload_data(true);
-                                    cx.notify();
-                                    schedule_preview_bubble_sync(cx.entity(), cx);
-                                }
-                            });
-                        }
+                        cx.update(|cx| {
+                            let trim_req = ws_after
+                                .update(cx, |ws, cx| {
+                                    if ok && ws.panel_window.is_some() {
+                                        ws.reload_data(true);
+                                        cx.notify();
+                                        schedule_preview_bubble_sync(cx.entity(), cx);
+                                        None
+                                    } else if !ws.has_any_window_open()
+                                        && !ws.capture_windows_open.load(Ordering::Acquire)
+                                    {
+                                        Some((cx.entity(), ws.bump_idle_trim_generation()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .ok()
+                                .flatten();
+                            if let Some((ws_entity, trim_gen)) = trim_req {
+                                spawn_idle_memory_trim(ws_entity, trim_gen, cx);
+                            }
+                        });
                     })
                     .detach();
                 }),
@@ -360,8 +374,13 @@ impl SniparkAppController {
                         });
                     }
                 })),
-                on_start_screenshot: Some(Rc::new(move |cx| {
-                    launch_screenshot_after_closing_panel(&ws_close_for_shot, &cap_shot, cx);
+                on_start_screenshot: Some(Rc::new(move |current_window, cx| {
+                    launch_screenshot_after_closing_panel(
+                        &ws_close_for_shot,
+                        &cap_shot,
+                        current_window,
+                        cx,
+                    );
                 })),
             }
         };
@@ -545,7 +564,9 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 GlobalHotkeyAction::StartScreenshot => {
-                                    launch_screenshot_after_closing_panel(&ws_poll, &cap_poll, cx);
+                                    launch_screenshot_after_closing_panel(
+                                        &ws_poll, &cap_poll, None, cx,
+                                    );
                                 }
                                 GlobalHotkeyAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
@@ -568,7 +589,9 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 TrayAction::StartScreenshot => {
-                                    launch_screenshot_after_closing_panel(&ws_poll, &cap_poll, cx);
+                                    launch_screenshot_after_closing_panel(
+                                        &ws_poll, &cap_poll, None, cx,
+                                    );
                                 }
                                 TrayAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
@@ -710,12 +733,13 @@ impl SniparkAppController {
 fn launch_screenshot_after_closing_panel(
     workspace: &Entity<WorkspaceModel>,
     capture: &Entity<CaptureCoordinator>,
+    current_window: Option<&mut Window>,
     cx: &mut App,
 ) {
     let was_open = workspace.update(cx, |ws, cx| {
         let open = ws.panel_window.is_some() || ws.preview_window.is_some();
-        if open {
-            close_panel_and_preview(ws, false, cx);
+        if open || current_window.is_some() {
+            close_panel_and_preview_from(ws, current_window, false, cx);
         }
         open
     });
