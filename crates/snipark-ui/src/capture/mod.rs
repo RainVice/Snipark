@@ -1,4 +1,5 @@
 pub mod controller;
+pub mod ocr_window;
 pub mod overlay_view;
 pub mod pin_view;
 pub mod scroll_hud_view;

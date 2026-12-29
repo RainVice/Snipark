@@ -66,7 +66,6 @@ pub(super) struct OverlayDockSnapshot {
     pub can_redo: bool,
     pub has_selected_ann: bool,
     pub pending_text_pos: Option<(f32, f32)>,
-    pub ocr_loading: bool,
     pub src_entry_ref: Option<(EntryId, u64)>,
 }
 
@@ -578,7 +577,6 @@ impl CaptureOverlayView {
         let main_pal = GlassControlPalette::resolve(dock_dark, is_glass);
         let ink_primary = main_pal.ink_primary;
         let ink_muted = main_pal.ink_muted;
-        let ink_disabled = main_pal.ink_disabled;
         let hover_pill_bg = main_pal.hover_bg;
 
         let track_x = main_x + dock_px;
@@ -987,17 +985,6 @@ impl CaptureOverlayView {
         } else {
             rgb(0xDC2626).into()
         };
-        let ocr_enabled = !snap.ocr_loading;
-        let ocr_tint: Hsla = if snap.ocr_loading {
-            rgb(0x38BDF8).into()
-        } else {
-            ink_primary
-        };
-        let trans_tint: Hsla = if snap.ocr_loading {
-            ink_disabled
-        } else {
-            ink_primary
-        };
         let src_entry_ref = snap.src_entry_ref.clone();
 
         action_group = action_group
@@ -1005,31 +992,23 @@ impl CaptureOverlayView {
                 action_btn(
                     "cap-ocr",
                     Icon::ScanText,
-                    ocr_tint,
-                    if snap.ocr_loading {
-                        TextKey::CaptureOcrLoading
-                    } else {
-                        TextKey::CaptureActionOcr
-                    },
+                    ink_primary,
+                    TextKey::CaptureActionOcr,
                     None,
-                    ocr_enabled,
+                    true,
                 )
-                .when(ocr_enabled, |el| {
-                    el.on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(false, cx)))
-                }),
+                .on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(false, cx))),
             )
             .child(
                 action_btn(
                     "cap-translate",
                     Icon::Languages,
-                    trans_tint,
+                    ink_primary,
                     TextKey::CaptureActionTranslate,
                     None,
-                    ocr_enabled,
+                    true,
                 )
-                .when(ocr_enabled, |el| {
-                    el.on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(true, cx)))
-                }),
+                .on_click(cx.listener(|v, _, _, cx| v.trigger_ocr(true, cx))),
             )
             .child(
                 action_btn(

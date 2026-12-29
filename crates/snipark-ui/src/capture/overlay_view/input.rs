@@ -14,7 +14,6 @@ use super::session::{CaptureUiDrag, HANDLE_HIT_RADIUS_LOGICAL, OverlayDrag};
 use crate::capture::shared_annotation::tool_label_key;
 use crate::shared::config_store::DismissPanel;
 use crate::shared::liquid_glass::compute_segment_drag_geometry;
-use crate::shared::translation::InlineTranslationState;
 
 impl CaptureOverlayView {
     pub(super) fn handle_scroll(
@@ -449,15 +448,6 @@ impl CaptureOverlayView {
                 }
                 if !s.polyline_points.is_empty() {
                     s.commit_polyline(sx);
-                    cx.notify();
-                    return false;
-                }
-                if s.ocr_result.is_some() || s.ocr_error.is_some() || s.ocr_loading {
-                    s.ocr_result = None;
-                    s.ocr_error = None;
-                    s.ocr_loading = false;
-                    s.ocr_copied_flash = false;
-                    s.translation_state = InlineTranslationState::Idle;
                     cx.notify();
                     return false;
                 }
@@ -959,14 +949,6 @@ impl CaptureOverlayView {
                 s.draft_item = None;
                 cx.notify();
                 false
-            } else if s.ocr_result.is_some() || s.ocr_error.is_some() || s.ocr_loading {
-                s.ocr_result = None;
-                s.ocr_error = None;
-                s.ocr_loading = false;
-                s.ocr_copied_flash = false;
-                s.translation_state = InlineTranslationState::Idle;
-                cx.notify();
-                false
             } else if s.annotations.selected_id.is_some() {
                 s.annotations.selected_id = None;
                 cx.notify();
@@ -1207,73 +1189,14 @@ impl CaptureOverlayView {
     pub fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
         let (exported, src_ref) = {
             let s = self.session.read(cx);
-            if s.ocr_loading {
-                return;
-            }
             let Some(img) = s.build_ocr_image() else {
                 return;
             };
             (img, s.source_entry_ref.clone())
         };
-        self.session.update(cx, |s, cx| {
-            s.ocr_loading = true;
-            s.ocr_error = None;
-            s.ocr_copied_flash = false;
-            s.translation_state = InlineTranslationState::Idle;
-            cx.notify();
-        });
-        let weak_session = self.session.downgrade();
-        let weak_view = cx.entity().downgrade();
-        self.coordinator.update(cx, |c, cx| {
-            c.run_ocr_async(
-                exported,
-                src_ref,
-                translate,
-                move |res, cx| {
-                    let mut text_to_translate = None;
-                    let _ = weak_session.update(cx, |s, cx| {
-                        s.ocr_loading = false;
-                        match res {
-                            Ok(r) => {
-                                if translate && !r.is_empty() {
-                                    text_to_translate = Some(r.full_text.clone());
-                                }
-                                s.ocr_result = Some(r);
-                                s.ocr_error = None;
-                            }
-                            Err(err_msg) => {
-                                s.ocr_result = None;
-                                s.ocr_error = Some(err_msg);
-                            }
-                        }
-                        cx.notify();
-                    });
-                    if let Some(full) = text_to_translate {
-                        let _ = weak_view.update(cx, |v, cx| v.start_inline_translation(full, cx));
-                    }
-                },
-                cx,
-            );
-        });
-    }
-
-    pub(super) fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
-        let weak_session = self.session.downgrade();
-        let initial = self.coordinator.update(cx, |c, cx| {
-            c.start_translation_async(
-                text,
-                move |state, cx| {
-                    let _ = weak_session.update(cx, |s, cx| {
-                        s.translation_state = state;
-                        cx.notify();
-                    });
-                },
-                cx,
-            )
-        });
-        self.session.update(cx, |s, cx| {
-            s.translation_state = initial;
-            cx.notify();
+        let coord = self.coordinator.clone();
+        coord.update(cx, |c, cx| {
+            c.open_ocr_window(exported, src_ref, translate, true, cx);
         });
     }
 

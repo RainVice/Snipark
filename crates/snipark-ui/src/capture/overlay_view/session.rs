@@ -3,17 +3,16 @@ use std::time::{Duration, Instant};
 
 use snipark_capture::{
     AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind,
-    AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DisplaySnapshot, OcrResult,
-    PixelBuffer, PixelRect, RgbaColor, SelectionState, ToolSizeMemory, WindowSnapRect,
-    apply_export_style, composite_virtual_pixel_rect, extract_virtual_magnifier_patch,
-    flatten_annotations, hit_test_window_stack,
+    AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DisplaySnapshot, PixelBuffer,
+    PixelRect, RgbaColor, SelectionState, ToolSizeMemory, WindowSnapRect, apply_export_style,
+    composite_virtual_pixel_rect, extract_virtual_magnifier_patch, flatten_annotations,
+    hit_test_window_stack,
 };
 use snipark_domain::{CaptureSettings, EntryId, GlassSettings, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
 
 use crate::capture::shared_annotation::{DraftAnnotationParams, build_draft_annotation_item};
 use crate::shared::glass_controls::StripLensSession;
-use crate::shared::translation::InlineTranslationState;
 
 /// Transparent outer elevation shadow margin around the standalone Liquid Glass editor window.
 pub const EDITOR_GLASS_PAD: f32 = 14.0;
@@ -219,12 +218,6 @@ pub struct CaptureSessionState {
     /// When `Some(id)`, the inline on-canvas editor is modifying an existing `Text` annotation in place.
     pub editing_text_id: Option<AnnotationId>,
 
-    pub ocr_result: Option<OcrResult>,
-    pub ocr_error: Option<String>,
-    pub ocr_copied_flash: bool,
-    pub ocr_loading: bool,
-    pub translation_state: InlineTranslationState,
-
     pub magnifier_patch: Option<PixelBuffer>,
     pub magnifier_last_px: Option<(i32, i32)>,
     pub magnifier_color: RgbaColor,
@@ -335,11 +328,6 @@ impl CaptureSessionState {
             pending_text_pos: None,
             pending_text_display_idx: None,
             editing_text_id: None,
-            ocr_result: None,
-            ocr_error: None,
-            ocr_copied_flash: false,
-            ocr_loading: false,
-            translation_state: InlineTranslationState::Idle,
             magnifier_patch: None,
             magnifier_last_px: None,
             magnifier_color: RgbaColor::rgb(0, 0, 0),
@@ -485,7 +473,7 @@ impl CaptureSessionState {
         self.toolbar_owner_display_index(sel)
     }
 
-    /// Which monitor owns the floating PixPin toolbar & OCR card for `sel`.
+    /// Which monitor owns the floating PixPin toolbar for `sel`.
     pub fn toolbar_owner_display_index(&self, sel: PixelRect) -> usize {
         let br_x = sel.right().saturating_sub(1);
         let br_y = sel.bottom().saturating_sub(1);

@@ -31,9 +31,6 @@ use crate::shared::glass_controls::{
 use crate::shared::icons::{Icon, icon};
 use crate::shared::text_input::{TextInput, adaptive_inline_text_backdrop};
 use crate::shared::theme::ThemeTokens;
-use crate::shared::translation::{
-    InlineTranslationActions, InlineTranslationState, render_inline_translation_card,
-};
 use crate::shared::ui_kit::{
     SolidButtonTone, TrackWheelAccumulator, attach_window_drag, drop_render_image,
     raw_window_handle_of, simple_tooltip, simple_tooltip_with_shortcut, solid_button,
@@ -107,12 +104,6 @@ pub struct PinWindowView {
     dock_wheel_acc: TrackWheelAccumulator,
     hud_toast: Option<String>,
     hud_task: Option<Task<()>>,
-
-    ocr_loading: bool,
-    ocr_error: Option<String>,
-    ocr_copied_flash: bool,
-    show_ocr_panel: bool,
-    translation_state: InlineTranslationState,
     _subs: Vec<Subscription>,
 }
 
@@ -179,11 +170,6 @@ impl PinWindowView {
             dock_wheel_acc: TrackWheelAccumulator::new(),
             hud_toast: None,
             hud_task: None,
-            ocr_loading: false,
-            ocr_error: None,
-            ocr_copied_flash: false,
-            show_ocr_panel: false,
-            translation_state: InlineTranslationState::Idle,
             _subs: vec![text_sub],
         }
     }
@@ -792,12 +778,6 @@ impl PinWindowView {
         } else if self.show_menu {
             self.show_menu = false;
             cx.notify();
-        } else if self.show_ocr_panel || self.ocr_loading {
-            self.show_ocr_panel = false;
-            self.ocr_loading = false;
-            self.ocr_error = None;
-            self.translation_state = InlineTranslationState::Idle;
-            cx.notify();
         } else if self.annot_mode {
             self.annot_mode = false;
             self.hovered_ann_id = None;
@@ -841,16 +821,7 @@ impl PinWindowView {
             }
             "c" if ev.keystroke.modifiers.shift => {
                 cx.stop_propagation();
-                if let Some(ocr) = &self.item.ocr_result
-                    && !ocr.is_empty()
-                {
-                    let txt = ocr.full_text.clone();
-                    self.coordinator.update(cx, |c, cx| {
-                        c.copy_raw_text(txt, TextKey::ToastOcrCopied, cx);
-                    });
-                } else {
-                    self.trigger_ocr(false, cx);
-                }
+                self.trigger_ocr(false, cx);
             }
             "z" if ctrl_or_cmd && self.annot_mode => {
                 cx.stop_propagation();
@@ -905,81 +876,18 @@ impl PinWindowView {
     }
 
     fn trigger_ocr(&mut self, translate: bool, cx: &mut Context<Self>) {
-        if self.ocr_loading {
-            return;
-        }
-        if translate
-            && let Some(existing) = self.item.ocr_result.clone()
-            && !existing.is_empty()
-        {
-            self.show_ocr_panel = true;
-            self.ocr_error = None;
-            self.start_inline_translation(existing.full_text, cx);
-            return;
-        }
         let Some(img) = self.export_image() else {
             return;
         };
-        self.ocr_loading = true;
-        self.ocr_error = None;
-        self.ocr_copied_flash = false;
-        self.show_ocr_panel = true;
-        self.translation_state = InlineTranslationState::Idle;
-        let weak_view = cx.entity().downgrade();
         let src_ref = self
             .item
             .source_entry_id
             .clone()
             .zip(self.item.source_entry_version);
-        self.coordinator.update(cx, |c, cx| {
-            c.run_ocr_async(
-                img,
-                src_ref,
-                translate,
-                move |res, cx| {
-                    let _ = weak_view.update(cx, |v, cx| {
-                        v.ocr_loading = false;
-                        match res {
-                            Ok(r) => {
-                                let is_non_empty = !r.is_empty();
-                                let full = r.full_text.clone();
-                                v.item.ocr_result = Some(r);
-                                v.ocr_error = None;
-                                v.show_ocr_panel = true;
-                                if translate && is_non_empty {
-                                    v.start_inline_translation(full, cx);
-                                }
-                            }
-                            Err(err_msg) => {
-                                v.ocr_error = Some(err_msg);
-                                v.show_ocr_panel = true;
-                            }
-                        }
-                        cx.notify();
-                    });
-                },
-                cx,
-            );
+        let coord = self.coordinator.clone();
+        coord.update(cx, |c, cx| {
+            c.open_ocr_window(img, src_ref, translate, false, cx);
         });
-        cx.notify();
-    }
-
-    fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
-        let weak_view = cx.entity().downgrade();
-        let initial = self.coordinator.update(cx, |c, cx| {
-            c.start_translation_async(
-                text,
-                move |state, cx| {
-                    let _ = weak_view.update(cx, |v, cx| {
-                        v.translation_state = state;
-                        cx.notify();
-                    });
-                },
-                cx,
-            )
-        });
-        self.translation_state = initial;
-        cx.notify();
     }
 }
 
@@ -1030,7 +938,6 @@ impl Render for PinWindowView {
         };
         let can_drag = !self.annot_mode
             && !self.show_menu
-            && !self.show_ocr_panel
             && self.pending_text_pos.is_none()
             && !self.editing_pin_text;
 
@@ -1821,238 +1728,6 @@ impl Render for PinWindowView {
             );
         }
 
-        // Theme-aware inline OCR drawer on pinned image (Loading / Empty / Error + Retry / Result)
-        if self.show_ocr_panel || self.ocr_loading {
-            let ocr_text = self
-                .item
-                .ocr_result
-                .as_ref()
-                .filter(|r| !r.is_empty())
-                .map(|r| r.full_text.clone());
-            let has_text = ocr_text.is_some();
-            let copy_t = ocr_text.clone().unwrap_or_default();
-            let trans_t = ocr_text.clone().unwrap_or_default();
-            let retry_t = ocr_text.clone().unwrap_or_default();
-            let consent_t = ocr_text.clone().unwrap_or_default();
-            let coord_copy = self.coordinator.clone();
-            let coord_consent = self.coordinator.clone();
-            let coord_settings = self.coordinator.clone();
-            let view_retry = cx.entity().downgrade();
-            let view_consent = cx.entity().downgrade();
-            let weak_ocr_copy = cx.entity().downgrade();
-            let weak_ocr_trans = cx.entity().downgrade();
-            let weak_ocr_retry = cx.entity().downgrade();
-
-            let mut drawer = div()
-                .absolute()
-                .inset_0()
-                .bg(theme.solid_panel_bg.opacity(0.95))
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .gap(px(6.0))
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(div().flex().items_center().gap(px(5.0)).when(
-                            has_text && !self.ocr_loading,
-                            |el| {
-                                el.child(solid_button(
-                                    "pin-ocr-copy-all",
-                                    t(
-                                        locale,
-                                        if self.ocr_copied_flash {
-                                            TextKey::CaptureOcrCopied
-                                        } else {
-                                            TextKey::CaptureActionCopy
-                                        },
-                                    ),
-                                    SolidButtonTone::Primary,
-                                    true,
-                                    Some(if self.ocr_copied_flash {
-                                        Icon::Check
-                                    } else {
-                                        Icon::Copy
-                                    }),
-                                    theme,
-                                    move |_w, cx| {
-                                        let txt = copy_t.clone();
-                                        let _ = weak_ocr_copy.update(cx, |v, cx| {
-                                            v.ocr_copied_flash = true;
-                                            v.coordinator.update(cx, |c, cx| {
-                                                c.copy_raw_text(txt, TextKey::ToastOcrCopied, cx);
-                                            });
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(subtle_button(
-                                    "pin-ocr-translate",
-                                    t(locale, TextKey::CaptureActionTranslate),
-                                    true,
-                                    Some(Icon::Languages),
-                                    Some(theme.border),
-                                    theme,
-                                    move |_w, cx| {
-                                        let txt = trans_t.clone();
-                                        let _ = weak_ocr_trans.update(cx, |v, cx| {
-                                            v.start_inline_translation(txt, cx);
-                                        });
-                                    },
-                                ))
-                            },
-                        ))
-                        .child(
-                            div()
-                                .id("pin-ocr-close")
-                                .size(px(24.0))
-                                .rounded(px(6.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.row_hover_bg))
-                                .tooltip(move |_w, cx| {
-                                    simple_tooltip_with_shortcut(
-                                        t(locale, TextKey::CaptureActionCancel),
-                                        "Esc",
-                                        theme,
-                                        cx,
-                                    )
-                                })
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.show_ocr_panel = false;
-                                    v.ocr_loading = false;
-                                    v.ocr_error = None;
-                                    v.translation_state = InlineTranslationState::Idle;
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Close, 13.0, theme.text_secondary)),
-                        ),
-                );
-
-            if self.ocr_loading {
-                drawer = drawer.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(icon(Icon::ScanText, 18.0, theme.accent))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .child(t(locale, TextKey::CaptureOcrLoading)),
-                        ),
-                );
-            } else if let Some(err_msg) = self.ocr_error.clone() {
-                drawer = drawer.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.danger)
-                                .child(err_msg),
-                        )
-                        .child(subtle_button(
-                            "pin-ocr-retry",
-                            t(locale, TextKey::CaptureOcrRetry),
-                            true,
-                            Some(Icon::Refresh),
-                            Some(theme.border),
-                            theme,
-                            move |_w, cx| {
-                                let _ = weak_ocr_retry.update(cx, |v, cx| v.trigger_ocr(false, cx));
-                            },
-                        )),
-                );
-            } else if let Some(full) = ocr_text {
-                drawer = drawer.child(
-                    div()
-                        .id("pin-ocr-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .text_color(theme.text_primary)
-                        .child(div().w_full().child(full)),
-                );
-            } else {
-                drawer = drawer.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .child(t(locale, TextKey::PinOcrEmpty)),
-                        ),
-                );
-            }
-
-            if has_text
-                && let Some(card) = render_inline_translation_card(
-                    &self.translation_state,
-                    locale,
-                    theme.is_dark,
-                    "pin-tr",
-                    InlineTranslationActions {
-                        on_copy: Box::new(move |txt, cx| {
-                            coord_copy.update(cx, |c, cx| {
-                                c.copy_raw_text(txt, TextKey::ToastTranslationCopied, cx);
-                            });
-                        }),
-                        on_retry: Box::new(move |cx| {
-                            let txt = retry_t.clone();
-                            let _ =
-                                view_retry.update(cx, |v, cx| v.start_inline_translation(txt, cx));
-                        }),
-                        on_accept_consent: Box::new(move |cx| {
-                            coord_consent.update(cx, |c, cx| c.accept_translation_consent(cx));
-                            let txt = consent_t.clone();
-                            let _ = view_consent
-                                .update(cx, |v, cx| v.start_inline_translation(txt, cx));
-                        }),
-                        on_open_settings: Box::new(move |cx| {
-                            coord_settings
-                                .update(cx, |c, cx| c.open_settings_from_capture(false, cx));
-                        }),
-                    },
-                )
-            {
-                drawer = drawer.child(card);
-            }
-            root = root.child(drawer);
-        }
-
         // Pointer-clamped scrollable Light/Dark ContextMenu
         if self.show_menu {
             let win_w = self.item.bounds.size.width.max(120.0);
@@ -2161,23 +1836,12 @@ impl Render for PinWindowView {
                         ),
                     )
                     .child(
-                        row(
-                            "pm-ocr",
-                            t(
-                                locale,
-                                if self.ocr_loading {
-                                    TextKey::CaptureOcrLoading
-                                } else {
-                                    TextKey::PinMenuOcr
-                                },
-                            )
-                            .into(),
-                            false,
-                        )
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.show_menu = false;
-                            v.trigger_ocr(false, cx);
-                        })),
+                        row("pm-ocr", t(locale, TextKey::PinMenuOcr).into(), false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.show_menu = false;
+                                v.trigger_ocr(false, cx);
+                            }),
+                        ),
                     )
                     .child(
                         row(

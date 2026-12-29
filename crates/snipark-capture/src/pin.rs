@@ -3,7 +3,6 @@ use snipark_domain::{EntryId, Rect};
 
 use crate::annotation::AnnotationDocument;
 use crate::model::PixelBuffer;
-use crate::ocr::OcrResult;
 
 pub const MIN_PIN_SCALE: f32 = 0.2;
 pub const MAX_PIN_SCALE: f32 = 5.0;
@@ -31,7 +30,6 @@ pub struct PinItemState {
     pub opacity: f32,
     pub click_through: bool,
     pub annotations: AnnotationDocument,
-    pub ocr_result: Option<OcrResult>,
     /// Optional origin reference used solely by the top-level coordinator when attaching OCR back.
     pub source_entry_id: Option<EntryId>,
     pub source_entry_version: Option<u64>,

@@ -26,6 +26,7 @@ use snipark_platform::{
     request_screen_recording_permission, reveal_floating_window, write_png_to_os_clipboard,
 };
 
+use crate::capture::ocr_window::{OcrResultWindowView, OcrWindowConfig, compute_ocr_window_layout};
 use crate::capture::overlay_view::{
     CaptureOverlayConfig, CaptureOverlayView, CaptureSessionConfig, CaptureSessionState,
     EDITOR_GLASS_PAD,
@@ -122,8 +123,13 @@ struct ScrollToolbarEntry {
     view: Entity<ScrollToolbarView>,
 }
 
+struct OcrWindowEntry {
+    handle: AnyWindowHandle,
+    view: Entity<OcrResultWindowView>,
+}
+
 /// Manages per-monitor fullscreen screenshot overlays, scrolling stitching loops,
-/// always-on-top pin windows (image/text/color), and local OCR tasks.
+/// always-on-top pin windows (image/text/color), standalone OCR result window, and local OCR tasks.
 pub struct CaptureCoordinator {
     pub capture_port: Arc<dyn ScreenCapturePort>,
     pub ocr_engine: Arc<dyn OcrEnginePort>,
@@ -142,6 +148,8 @@ pub struct CaptureCoordinator {
     pending_overlay_opens: usize,
     pins: HashMap<PinId, PinWindowEntry>,
     next_pin_id: u64,
+    ocr_window: Option<OcrWindowEntry>,
+    ocr_window_epoch: u64,
 
     // Shared tool preferences remembered across screenshot & pin sessions
     pub last_tool: AnnotationTool,
@@ -185,6 +193,8 @@ impl CaptureCoordinator {
             pending_overlay_opens: 0,
             pins: HashMap::new(),
             next_pin_id: 1,
+            ocr_window: None,
+            ocr_window_epoch: 0,
             last_tool: AnnotationTool::Rect,
             last_color: DEFAULT_PALETTE[0],
             last_stroke_width: 3.0,
@@ -203,6 +213,7 @@ impl CaptureCoordinator {
         !self.overlays.is_empty()
             || self.pending_overlay_opens > 0
             || !self.pins.is_empty()
+            || self.ocr_window.is_some()
             || self.scroll_control.is_some()
             || self.scroll_preview.is_some()
             || self.scroll_toolbar.is_some()
@@ -241,6 +252,11 @@ impl CaptureCoordinator {
         }
         for entry in self.pins.values() {
             entry.view.update(cx, |v, cx| {
+                v.sync_appearance(locale, theme_mode, glass, cx);
+            });
+        }
+        if let Some(ocr_entry) = self.ocr_window.as_ref() {
+            ocr_entry.view.update(cx, |v, cx| {
                 v.sync_appearance(locale, theme_mode, glass, cx);
             });
         }
@@ -578,21 +594,52 @@ impl CaptureCoordinator {
         .detach();
     }
 
+    fn capture_active_monitor_for_window(
+        &self,
+        extra_exclude: &[usize],
+        cx: &App,
+    ) -> Option<DisplaySnapshot> {
+        let mut exclude_tokens = if self.settings.exclude_snipark_windows {
+            (self.callbacks.exclude_tokens_provider)(cx)
+        } else {
+            Vec::new()
+        };
+        for &tok in extra_exclude {
+            if tok != 0 && !exclude_tokens.contains(&tok) {
+                exclude_tokens.push(tok);
+            }
+        }
+        self.capture_port
+            .capture_all_displays(&exclude_tokens)
+            .ok()
+            .and_then(|mut d| (!d.is_empty()).then(|| d.remove(0)))
+    }
+
+    fn crop_monitor_backdrop(
+        active_mon: Option<DisplaySnapshot>,
+        win_rect: Rect,
+    ) -> Option<Arc<PixelBuffer>> {
+        active_mon.and_then(|mon| {
+            let rel_x =
+                ((win_rect.left() - mon.logical_bounds.left()) * mon.scale_factor).round() as i32;
+            let rel_y =
+                ((win_rect.top() - mon.logical_bounds.top()) * mon.scale_factor).round() as i32;
+            let crop_w = (win_rect.size.width * mon.scale_factor).round().max(16.0) as u32;
+            let crop_h = (win_rect.size.height * mon.scale_factor).round().max(16.0) as u32;
+            let clamped = PixelRect::new(rel_x, rel_y, crop_w, crop_h)
+                .clamp_within(PixelRect::new(0, 0, mon.image.width, mon.image.height));
+            (!clamped.is_empty())
+                .then(|| mon.image.crop(clamped).ok())
+                .flatten()
+                .map(Arc::new)
+        })
+    }
+
     /// Opens the annotation/export editor directly on an existing or stitched image (`G07`).
     pub fn open_editor_for_image(
         &mut self,
         image: PixelBuffer,
         source_ref: Option<(EntryId, u64)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_editor_for_image_inner(image, source_ref, false, cx);
-    }
-
-    pub(crate) fn open_editor_for_image_inner(
-        &mut self,
-        image: PixelBuffer,
-        source_ref: Option<(EntryId, u64)>,
-        auto_ocr: bool,
         cx: &mut Context<Self>,
     ) {
         self.close_overlay_windows_only(cx);
@@ -601,17 +648,7 @@ impl CaptureCoordinator {
         let dock_zone_h = 114.0f32;
         let side_pad = 24.0f32;
 
-        let exclude_tokens = if self.settings.exclude_snipark_windows {
-            (self.callbacks.exclude_tokens_provider)(cx)
-        } else {
-            Vec::new()
-        };
-        let active_mon = self
-            .capture_port
-            .capture_all_displays(&exclude_tokens)
-            .ok()
-            .and_then(|mut d| (!d.is_empty()).then(|| d.remove(0)));
-
+        let active_mon = self.capture_active_monitor_for_window(&[], cx);
         let (mon_logical, mon_scale) = active_mon
             .as_ref()
             .map(|d| (d.logical_bounds, d.scale_factor.max(1.0)))
@@ -644,18 +681,7 @@ impl CaptureCoordinator {
         let img_origin_y = pad + header_h + 6.0;
         let image_rect = Rect::new(img_origin_x, img_origin_y, canvas_w, canvas_h);
 
-        let editor_backdrop = active_mon.and_then(|mon| {
-            let rel_x = ((win_x - mon.logical_bounds.left()) * mon.scale_factor).round() as i32;
-            let rel_y = ((win_y - mon.logical_bounds.top()) * mon.scale_factor).round() as i32;
-            let crop_w = (win_w * mon.scale_factor).round().max(16.0) as u32;
-            let crop_h = (win_h * mon.scale_factor).round().max(16.0) as u32;
-            let clamped = PixelRect::new(rel_x, rel_y, crop_w, crop_h)
-                .clamp_within(PixelRect::new(0, 0, mon.image.width, mon.image.height));
-            (!clamped.is_empty())
-                .then(|| mon.image.crop(clamped).ok())
-                .flatten()
-                .map(Arc::new)
-        });
+        let editor_backdrop = Self::crop_monitor_backdrop(active_mon, win_rect);
 
         let phys_bounds = PixelRect::new(0, 0, image.width, image.height);
         let snap = DisplaySnapshot {
@@ -773,41 +799,259 @@ impl CaptureCoordinator {
             if !still_active {
                 view.update(cx, |v, cx| v.release_gpu_images(window, cx));
                 window.remove_window();
-            } else {
-                if auto_ocr {
-                    let view_ocr = view.downgrade();
-                    window.defer(cx, move |_, cx| {
-                        let _ = view_ocr.update(cx, |v, cx| v.trigger_ocr(false, cx));
-                    });
-                }
-                if defer_show {
-                    let coord_reveal = coord.clone();
-                    let view_focus = view.downgrade();
-                    window.refresh();
-                    window.on_next_frame(move |window, cx| {
-                        if coord_reveal.read(cx).overlay_epoch == expected_epoch {
-                            if let Some(raw_handle) = raw_window_handle_of(window) {
-                                position_floating_window(raw_handle, win_rect, mon_scale);
-                                window.bounds_changed(cx);
-                                reveal_floating_window(raw_handle, true);
-                            }
-                            cx.activate(true);
-                            if let Some(v) = view_focus.upgrade() {
-                                v.read(cx).focus_handle(cx).focus(window, cx);
-                            }
+            } else if defer_show {
+                let coord_reveal = coord.clone();
+                let view_focus = view.downgrade();
+                window.refresh();
+                window.on_next_frame(move |window, cx| {
+                    if coord_reveal.read(cx).overlay_epoch == expected_epoch {
+                        if let Some(raw_handle) = raw_window_handle_of(window) {
+                            position_floating_window(raw_handle, win_rect, mon_scale);
+                            window.bounds_changed(cx);
+                            reveal_floating_window(raw_handle, true);
                         }
-                    });
-                } else {
-                    if let Some(raw_handle) = raw_window_handle_of(window) {
-                        force_activate_floating_window(raw_handle);
+                        cx.activate(true);
+                        if let Some(v) = view_focus.upgrade() {
+                            v.read(cx).focus_handle(cx).focus(window, cx);
+                        }
                     }
-                    cx.activate(true);
-                    view.read(cx).focus_handle(cx).focus(window, cx);
+                });
+            } else {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    force_activate_floating_window(raw_handle);
                 }
+                cx.activate(true);
+                view.read(cx).focus_handle(cx).focus(window, cx);
             }
             view
         })
         .detach();
+    }
+
+    /// Opens the standalone Liquid Glass OCR result window (source image on top, recognized text
+    /// & optional inline translation below) and immediately starts local offline OCR.
+    pub fn open_ocr_window(
+        &mut self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        auto_translate: bool,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let extra_exclude: Vec<usize> = if close_overlays {
+            self.overlays
+                .iter()
+                .map(|e| e.raw_token)
+                .filter(|&t| t != 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_mon = self.capture_active_monitor_for_window(&extra_exclude, cx);
+        let (mon_logical, mon_scale) = active_mon
+            .as_ref()
+            .map(|d| (d.logical_bounds, d.scale_factor.max(1.0)))
+            .unwrap_or((Rect::new(0.0, 0.0, 1440.0, 900.0), 1.0));
+        let layout = compute_ocr_window_layout(image.width, image.height, mon_logical);
+        let backdrop = Self::crop_monitor_backdrop(active_mon, layout.win_rect);
+
+        if close_overlays {
+            self.close_overlay_windows_only(cx);
+        }
+        self.close_ocr_window(cx);
+
+        self.ocr_window_epoch = self.ocr_window_epoch.wrapping_add(1);
+        let expected_epoch = self.ocr_window_epoch;
+        let source_arc = Arc::new(image.clone());
+        let win_rect = layout.win_rect;
+        let bounds = Bounds {
+            origin: GpuiPoint {
+                x: px(win_rect.origin.x),
+                y: px(win_rect.origin.y),
+            },
+            size: GpuiSize {
+                width: px(win_rect.size.width),
+                height: px(win_rect.size.height),
+            },
+        };
+        let defer_show = is_windows() || is_macos();
+        let defer_cloak = is_windows();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            focus: !defer_show,
+            show: !defer_show,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let coord = cx.entity();
+        let locale = self.locale;
+        let theme_mode = self.theme_mode;
+        let glass = self.glass;
+        let src_ref_for_view = source_ref.clone();
+
+        cx.open_window(options, move |window, cx| {
+            if let Some(raw_handle) = raw_window_handle_of(window) {
+                configure_pin_window(raw_handle, 1.0, false);
+                position_floating_window(raw_handle, win_rect, mon_scale);
+                window.bounds_changed(cx);
+                if defer_cloak {
+                    prepare_cloaked_floating_window(raw_handle);
+                }
+            }
+            let view = cx.new(|cx| {
+                OcrResultWindowView::new(
+                    OcrWindowConfig {
+                        coordinator: coord.clone(),
+                        source_image: source_arc,
+                        source_ref: src_ref_for_view,
+                        backdrop,
+                        layout,
+                        locale,
+                        theme_mode,
+                        glass,
+                    },
+                    cx,
+                )
+            });
+            view.read(cx).focus_handle(cx).focus(window, cx);
+            let handle = gpui::Window::window_handle(window);
+            let coord_close = coord.clone();
+            let view_close = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                if let Some(v) = view_close.upgrade() {
+                    v.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                }
+                coord_close.update(cx, |c, cx| {
+                    c.clear_ocr_window_state(handle, cx);
+                });
+                true
+            });
+
+            let still_active = coord.update(cx, |c, cx| {
+                if c.ocr_window_epoch == expected_epoch {
+                    c.ocr_window = Some(OcrWindowEntry {
+                        handle,
+                        view: view.clone(),
+                    });
+                    c.sync_ui_active(cx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !still_active {
+                view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                window.remove_window();
+            } else if defer_show {
+                let coord_reveal = coord.clone();
+                let view_focus = view.downgrade();
+                window.refresh();
+                window.on_next_frame(move |window, cx| {
+                    if coord_reveal.read(cx).ocr_window_epoch == expected_epoch {
+                        if let Some(raw_handle) = raw_window_handle_of(window) {
+                            position_floating_window(raw_handle, win_rect, mon_scale);
+                            window.bounds_changed(cx);
+                            reveal_floating_window(raw_handle, true);
+                        }
+                        cx.activate(true);
+                        if let Some(v) = view_focus.upgrade() {
+                            v.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                });
+            } else {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    force_activate_floating_window(raw_handle);
+                }
+                cx.activate(true);
+                view.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            view
+        })
+        .detach();
+
+        self.spawn_ocr_for_window(image, source_ref, auto_translate, expected_epoch, cx);
+    }
+
+    pub(crate) fn rerun_active_ocr_window(
+        &mut self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        auto_translate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ocr_window_epoch = self.ocr_window_epoch.wrapping_add(1);
+        let expected_epoch = self.ocr_window_epoch;
+        self.spawn_ocr_for_window(image, source_ref, auto_translate, expected_epoch, cx);
+    }
+
+    fn spawn_ocr_for_window(
+        &self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        auto_translate: bool,
+        expected_epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let coord_weak = cx.entity().downgrade();
+        self.run_ocr_async(
+            image,
+            source_ref,
+            auto_translate,
+            move |outcome, cx| {
+                let target_view = coord_weak
+                    .update(cx, |c, _| {
+                        (c.ocr_window_epoch == expected_epoch)
+                            .then(|| c.ocr_window.as_ref().map(|e| e.view.downgrade()))
+                            .flatten()
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(view) = target_view {
+                    let _ = view.update(cx, |v, cx| {
+                        v.apply_ocr_outcome(outcome, auto_translate, cx);
+                    });
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn close_ocr_window(&mut self, cx: &mut Context<Self>) {
+        self.ocr_window_epoch = self.ocr_window_epoch.wrapping_add(1);
+        if let Some(entry) = self.ocr_window.take() {
+            let h = entry.handle;
+            let view = entry.view;
+            cx.defer(move |cx| {
+                if let Err(err) = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.release_gpu_images(window, cx));
+                    window.remove_window();
+                }) {
+                    tracing::warn!("failed to close OCR result window: {err}");
+                }
+            });
+        }
+        self.sync_ui_active(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_ocr_window_state(
+        &mut self,
+        handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ocr_window.as_ref().is_some_and(|e| e.handle == handle) {
+            self.ocr_window_epoch = self.ocr_window_epoch.wrapping_add(1);
+            self.ocr_window = None;
+            self.sync_ui_active(cx);
+            cx.notify();
+        }
     }
 
     fn close_overlay_windows_only(&mut self, cx: &mut Context<Self>) {
@@ -897,7 +1141,7 @@ impl CaptureCoordinator {
                     self.handle_save_image(img, false, cx);
                 }
                 ScrollFinishAction::Ocr => {
-                    self.open_editor_for_image_inner(img, None, true, cx);
+                    self.open_ocr_window(img, None, false, false, cx);
                 }
                 ScrollFinishAction::Edit | ScrollFinishAction::Running => {
                     self.open_editor_for_image(img, None, cx);
@@ -1001,7 +1245,6 @@ impl CaptureCoordinator {
             opacity: 1.0,
             click_through: false,
             annotations: AnnotationDocument::new(),
-            ocr_result: None,
             source_entry_id: src_id,
             source_entry_version: src_ver,
             created_at: Utc::now(),
