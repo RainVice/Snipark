@@ -8,7 +8,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_app_kit::NSWorkspace;
 use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVAuthorizationStatus,
@@ -68,7 +68,6 @@ impl ScreenRecordingPort for PlatformScreenRecording {
         };
         match status {
             AVAuthorizationStatus::Authorized => PermissionState::Granted,
-            AVAuthorizationStatus::NotDetermined => PermissionState::NotDetermined,
             _ => PermissionState::Denied,
         }
     }
@@ -467,8 +466,8 @@ impl WriterState {
             let new_pts = CMTime::with_seconds(adj_secs, 600);
             let timing = CMSampleTimingInfo {
                 duration: sample.duration(),
-                presentation_time_stamp: new_pts,
-                decode_time_stamp: kCMTimeInvalid,
+                presentationTimeStamp: new_pts,
+                decodeTimeStamp: kCMTimeInvalid,
             };
             let mut copy_ptr: *mut CMSampleBuffer = std::ptr::null_mut();
             let status = CMSampleBuffer::create_copy_with_new_timing(

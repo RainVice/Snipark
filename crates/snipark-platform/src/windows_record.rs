@@ -47,7 +47,7 @@ const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 2;
 const AUDIO_BITS_PER_SAMPLE: u16 = 16;
 const AUDIO_BLOCK_ALIGN: u16 = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8);
-const AUDIO_AVG_BYTES_PER_SEC: u32 = AUDIO_SAMPLE_RATE * u32::from(AUDIO_BLOCK_ALIGN);
+const AUDIO_AVG_BYTES_PER_SEC: u32 = AUDIO_SAMPLE_RATE * (AUDIO_BLOCK_ALIGN as u32);
 const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct PlatformScreenRecording;
@@ -366,7 +366,7 @@ fn run_windows_mp4_session(
         match WasapiCapture::open(false) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("WASAPI mic open skipped: {e}");
+                eprintln!("snipark: WASAPI mic open skipped: {e}");
                 None
             }
         }
@@ -377,7 +377,7 @@ fn run_windows_mp4_session(
         match WasapiCapture::open(true) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("WASAPI loopback open skipped: {e}");
+                eprintln!("snipark: WASAPI loopback open skipped: {e}");
                 None
             }
         }
@@ -671,7 +671,9 @@ fn setup_sink_writer(
         .collect();
     // SAFETY: Configures Media Foundation H.264 (+ optional AAC) MP4 SinkWriter for `part_path`.
     unsafe {
-        let attrs = MFCreateAttributes(2).map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
+        let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
 
         let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, &attrs)
