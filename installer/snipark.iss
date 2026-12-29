@@ -2,7 +2,7 @@
 ; Produces dist\Snipark-<AppVersion>-x86_64-Setup.exe
 
 #ifndef AppVersion
-  #define AppVersion "0.1.10"
+  #define AppVersion "0.1.11"
 #endif
 
 [Setup]

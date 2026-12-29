@@ -138,6 +138,7 @@ pub struct WorkspaceModel {
     pub event_wake: Option<EventWake>,
     pub any_window_open: Arc<AtomicBool>,
     pub settings_window_open: Arc<AtomicBool>,
+    pub capture_windows_open: Arc<AtomicBool>,
     pub tray_dirty: Arc<AtomicBool>,
     pub host_callbacks: ClipboardHostCallbacks,
     pub last_read_error: bool,
@@ -206,6 +207,7 @@ impl WorkspaceModel {
             event_wake: None,
             any_window_open: Arc::new(AtomicBool::new(false)),
             settings_window_open: Arc::new(AtomicBool::new(false)),
+            capture_windows_open: Arc::new(AtomicBool::new(false)),
             tray_dirty: Arc::new(AtomicBool::new(false)),
             host_callbacks: ClipboardHostCallbacks::default(),
             last_read_error: false,
@@ -1348,9 +1350,11 @@ fn probe_preview_side(
 }
 
 fn close_window_handle_safe(handle: AnyWindowHandle, cx: &mut App) {
-    let _ = handle.update(cx, |_, window, _| {
+    if let Err(err) = handle.update(cx, |_, window, _| {
         window.remove_window();
-    });
+    }) {
+        tracing::warn!("failed to close window handle: {err}");
+    }
 }
 
 fn clear_bubble_state(ws: &mut WorkspaceModel, cx: &mut App) -> Option<AnyWindowHandle> {
@@ -1442,17 +1446,27 @@ pub fn close_panel_and_preview_from(
     }
 }
 
-/// Closes MainPanel + PreviewBubble and schedules idle RAM trimming in one atomic call.
+/// Closes MainPanel + PreviewBubble (passing `current_window` when called inside an active
+/// window callback to prevent re-entrant window borrows) and schedules idle RAM trimming.
+pub fn dismiss_panel_with_trim_from(
+    workspace: Entity<WorkspaceModel>,
+    current_window: Option<&mut Window>,
+    restore_target_focus: bool,
+    cx: &mut App,
+) {
+    let trim_gen = workspace.update(cx, |ws, cx| {
+        close_panel_and_preview_from(ws, current_window, restore_target_focus, cx);
+        ws.bump_idle_trim_generation()
+    });
+    spawn_idle_memory_trim(workspace, trim_gen, cx);
+}
+
 pub fn dismiss_panel_with_trim(
     workspace: Entity<WorkspaceModel>,
     restore_target_focus: bool,
     cx: &mut App,
 ) {
-    let trim_gen = workspace.update(cx, |ws, cx| {
-        close_panel_and_preview(ws, restore_target_focus, cx);
-        ws.bump_idle_trim_generation()
-    });
-    spawn_idle_memory_trim(workspace, trim_gen, cx);
+    dismiss_panel_with_trim_from(workspace, None, restore_target_focus, cx);
 }
 
 pub fn schedule_idle_memory_trim(workspace: Entity<WorkspaceModel>, cx: &mut App) {
@@ -1462,11 +1476,16 @@ pub fn schedule_idle_memory_trim(workspace: Entity<WorkspaceModel>, cx: &mut App
 
 pub fn spawn_idle_memory_trim(workspace: Entity<WorkspaceModel>, trim_gen: u64, cx: &mut App) {
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(Duration::from_secs(2)).await;
-        cx.update(|cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(1500))
+            .await;
+        let should_trim = cx.update(|cx| {
             workspace.update(cx, |ws, cx| {
-                if ws.idle_trim_generation != trim_gen || ws.has_any_window_open() {
-                    return;
+                if ws.idle_trim_generation != trim_gen
+                    || ws.has_any_window_open()
+                    || ws.capture_windows_open.load(Ordering::Acquire)
+                {
+                    return false;
                 }
                 ws.entries.clear();
                 ws.entries.shrink_to_fit();
@@ -1480,8 +1499,16 @@ pub fn spawn_idle_memory_trim(workspace: Entity<WorkspaceModel>, trim_gen: u64, 
                 drop_render_image(&mut ws.bubble_glass_image, None, cx);
                 ws.target_context = None;
                 ws.service.release_idle_memory();
-            });
+                true
+            })
         });
+        if should_trim {
+            cx.background_executor()
+                .spawn(async move {
+                    snipark_platform::trim_idle_working_set();
+                })
+                .await;
+        }
     })
     .detach();
 }

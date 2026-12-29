@@ -24,7 +24,7 @@ use self::entry_row::{EntryRowProps, render_entry_row};
 use self::overlays::{ActiveOverlay, OverlayGlassCache, OverlayKindTag};
 use crate::clipboard::preview_view::{PreviewBodyProps, render_preview_body};
 use crate::clipboard::workspace::{
-    WorkspaceModel, dismiss_panel_with_trim, handle_panel_window_moved, match_panel_shortcut,
+    WorkspaceModel, dismiss_panel_with_trim_from, handle_panel_window_moved, match_panel_shortcut,
     request_open_settings_at, schedule_dual_window_blur_check,
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
@@ -751,7 +751,7 @@ impl MainPanelView {
             return;
         }
         self.release_panel_images(window, cx);
-        dismiss_panel_with_trim(self.workspace.clone(), true, cx);
+        dismiss_panel_with_trim_from(self.workspace.clone(), Some(window), true, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -804,7 +804,7 @@ impl MainPanelView {
                     self.focus_list(window, cx);
                 } else {
                     self.release_panel_images(window, cx);
-                    dismiss_panel_with_trim(self.workspace.clone(), true, cx);
+                    dismiss_panel_with_trim_from(self.workspace.clone(), Some(window), true, cx);
                 }
                 cx.stop_propagation();
                 return;

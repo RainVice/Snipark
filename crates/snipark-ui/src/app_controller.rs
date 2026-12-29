@@ -52,6 +52,7 @@ impl SniparkAppController {
 
         let any_window_open = Arc::new(AtomicBool::new(false));
         let settings_window_open = Arc::new(AtomicBool::new(false));
+        let capture_windows_open = Arc::new(AtomicBool::new(false));
         let tray_dirty = Arc::new(AtomicBool::new(false));
 
         let config_store = cx.new(|_| {
@@ -69,6 +70,7 @@ impl SniparkAppController {
             let mut ws = WorkspaceModel::new(service.clone(), data_dir);
             ws.any_window_open = any_window_open.clone();
             ws.settings_window_open = settings_window_open.clone();
+            ws.capture_windows_open = capture_windows_open.clone();
             ws.tray_dirty = tray_dirty.clone();
             ws.event_wake = Some(event_wake.clone());
             ws
@@ -119,6 +121,8 @@ impl SniparkAppController {
             let cfg_settings = config_store.clone();
             let ws_toast = workspace.clone();
             let ws_excl = workspace.clone();
+            let ws_cap_trim = workspace.clone();
+            let cap_open_flag = capture_windows_open.clone();
 
             CaptureHostCallbacks {
                 on_store_and_optionally_copy_image: Rc::new(move |buf, copy_os, cx| {
@@ -199,6 +203,12 @@ impl SniparkAppController {
                 }),
                 exclude_tokens_provider: Rc::new(move |cx| {
                     ws_excl.read(cx).floating_window_tokens()
+                }),
+                on_capture_ui_active_changed: Rc::new(move |active, cx| {
+                    cap_open_flag.store(active, Ordering::Release);
+                    if !active {
+                        schedule_idle_memory_trim(ws_cap_trim.clone(), cx);
+                    }
                 }),
             }
         };

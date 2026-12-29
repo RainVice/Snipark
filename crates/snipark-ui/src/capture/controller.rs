@@ -50,6 +50,7 @@ pub type AttachOcrCallback = Rc<dyn Fn(EntryId, u64, String, String, &mut App)>;
 pub type UnitActionCallback = Rc<dyn Fn(&mut App)>;
 pub type ToastCallback = Rc<dyn Fn(String, bool, &mut App)>;
 pub type ExcludeTokensProvider = Rc<dyn Fn(&App) -> Vec<usize>>;
+pub type CaptureUiActiveCallback = Rc<dyn Fn(bool, &mut App)>;
 
 /// Narrow upward host callbacks implemented exclusively by `app_controller.rs`.
 /// `capture/` NEVER imports `clipboard/`, `ClipboardService`, `WorkspaceModel`, or `snipark-storage`.
@@ -62,6 +63,7 @@ pub struct CaptureHostCallbacks {
     pub on_open_settings: UnitActionCallback,
     pub on_toast: ToastCallback,
     pub exclude_tokens_provider: ExcludeTokensProvider,
+    pub on_capture_ui_active_changed: CaptureUiActiveCallback,
 }
 
 /// Platform and shared service bundle injected into `CaptureCoordinator`.
@@ -155,6 +157,7 @@ pub struct CaptureCoordinator {
 
     permission_window: Option<AnyWindowHandle>,
     overlay_epoch: u64,
+    last_ui_active: bool,
 }
 
 impl CaptureCoordinator {
@@ -192,6 +195,26 @@ impl CaptureCoordinator {
             scroll_epoch: 0,
             permission_window: None,
             overlay_epoch: 0,
+            last_ui_active: false,
+        }
+    }
+
+    pub fn has_any_active_ui(&self) -> bool {
+        !self.overlays.is_empty()
+            || self.pending_overlay_opens > 0
+            || !self.pins.is_empty()
+            || self.scroll_control.is_some()
+            || self.scroll_preview.is_some()
+            || self.scroll_toolbar.is_some()
+            || self.scroll_frame.is_some()
+            || self.permission_window.is_some()
+    }
+
+    fn sync_ui_active(&mut self, cx: &mut App) {
+        let active = self.has_any_active_ui();
+        if self.last_ui_active != active {
+            self.last_ui_active = active;
+            (self.callbacks.on_capture_ui_active_changed)(active, cx);
         }
     }
 
@@ -286,6 +309,7 @@ impl CaptureCoordinator {
         let defer_show = is_windows() || is_macos();
         let defer_cloak = is_windows();
         self.pending_overlay_opens = displays.len();
+        self.sync_ui_active(cx);
 
         let display_open_specs: Vec<(Option<gpui::DisplayId>, PixelRect, Rect)> = displays
             .iter()
@@ -686,6 +710,7 @@ impl CaptureCoordinator {
         let coord = cx.entity();
         let expected_epoch = self.overlay_epoch;
         self.pending_overlay_opens = 1;
+        self.sync_ui_active(cx);
 
         cx.open_window(options, move |window, cx| {
             let raw_token = if let Some(raw_handle) = raw_window_handle_of(window) {
@@ -799,6 +824,7 @@ impl CaptureCoordinator {
                 });
             });
         }
+        self.sync_ui_active(cx);
         cx.notify();
     }
 
@@ -837,6 +863,7 @@ impl CaptureCoordinator {
                 });
             });
         }
+        self.sync_ui_active(cx);
     }
 
     pub(crate) fn finish_scroll_worker_session(
@@ -1045,6 +1072,7 @@ impl CaptureCoordinator {
                         view: view.clone(),
                     },
                 );
+                c.sync_ui_active(cx);
                 let msg = t(c.locale, TextKey::ToastPinCreated).to_string();
                 (c.callbacks.on_toast)(msg, false, cx);
                 cx.notify();
@@ -1076,6 +1104,7 @@ impl CaptureCoordinator {
                 });
             });
         }
+        self.sync_ui_active(cx);
         cx.notify();
     }
 
@@ -1092,6 +1121,7 @@ impl CaptureCoordinator {
                 });
             });
         }
+        self.sync_ui_active(cx);
         if count > 0 {
             let msg = t(self.locale, TextKey::ToastPinsClosed).to_string();
             (self.callbacks.on_toast)(msg, false, cx);
@@ -1824,15 +1854,17 @@ impl CaptureCoordinator {
             let handle = gpui::Window::window_handle(window);
             let coord_close = coord.clone();
             window.on_window_should_close(cx, move |_window, cx| {
-                coord_close.update(cx, |c, _| {
+                coord_close.update(cx, |c, cx| {
                     if c.permission_window == Some(handle) {
                         c.permission_window = None;
+                        c.sync_ui_active(cx);
                     }
                 });
                 true
             });
-            coord.update(cx, |c, _| {
+            coord.update(cx, |c, cx| {
                 c.permission_window = Some(handle);
+                c.sync_ui_active(cx);
             });
             let view =
                 cx.new(|cx| PermissionPromptView::new(locale, theme_mode, port, coord.clone(), cx));
@@ -1852,5 +1884,6 @@ impl CaptureCoordinator {
                 let _ = h.update(cx, |_, window, _| window.remove_window());
             });
         }
+        self.sync_ui_active(cx);
     }
 }
