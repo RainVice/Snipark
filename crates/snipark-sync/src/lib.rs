@@ -4,9 +4,7 @@ pub mod error;
 pub mod lan;
 pub mod pairing;
 pub mod protocol;
-pub mod remote;
 pub mod transfer;
-pub mod webdav;
 
 pub use crypto::{
     DeviceIdentity, EnvelopeHeader, GroupKey, WrappedGroupKey, compute_fingerprint_hex,
@@ -26,12 +24,7 @@ pub use pairing::{
     parse_pair_uri,
 };
 pub use protocol::{
-    EncryptedEnvelope, EntryFlagField, SYNC_PROTOCOL_VERSION, SyncBatch, SyncOp,
-    SyncedEntryPayload, SyncedImageMeta, SyncedRepresentation,
-};
-pub use remote::{
-    PullBatchesResponse, RegisterDeviceRequest, RegisterDeviceResponse, RemoteDeviceInfo,
-    SelfHostedClient, ServerBatchRecord,
+    EncryptedEnvelope, EntryFlagField, SYNC_PROTOCOL_VERSION, SyncOp, SyncedEntryPayload,
+    SyncedImageMeta, SyncedRepresentation,
 };
 pub use transfer::{resolve_safe_dest_path, save_verified_file_atomic, validate_safe_filename};
-pub use webdav::{WebDavClient, parse_webdav_propfind_names};

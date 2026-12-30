@@ -1983,7 +1983,16 @@ impl SettingsWindowView {
         let res = self.config.update(cx, |cfg, cx| {
             cfg.service
                 .create_category(&name, &color, "tag")
-                .map(|_| {
+                .map(|cat| {
+                    if let Some(ss) = cfg.sync_store.clone()
+                        && cfg.settings.sync.lan_enabled
+                        && !cfg.settings.translation.offline_only
+                    {
+                        let s = cfg.settings.clone();
+                        std::thread::spawn(move || {
+                            ss.on_local_category_upserted(&cat, &s);
+                        });
+                    }
                     cfg.reload_data(true, cx);
                 })
                 .map_err(|e| cfg.localize_app_error(&e))
@@ -2014,6 +2023,17 @@ impl SettingsWindowView {
             cfg.service
                 .rename_category(&cat_id, &next_name)
                 .map(|_| {
+                    if let Some(ss) = cfg.sync_store.clone()
+                        && cfg.settings.sync.lan_enabled
+                        && !cfg.settings.translation.offline_only
+                        && let Ok(cats) = cfg.service.list_custom_categories()
+                        && let Some(cat) = cats.into_iter().find(|c| c.id == cat_id)
+                    {
+                        let s = cfg.settings.clone();
+                        std::thread::spawn(move || {
+                            ss.on_local_category_upserted(&cat, &s);
+                        });
+                    }
                     cfg.reload_data(true, cx);
                 })
                 .map_err(|e| cfg.localize_app_error(&e))
@@ -2288,6 +2308,17 @@ impl SettingsWindowView {
                                                         cfg.service
                                                             .delete_category(&cid)
                                                             .map(|_| {
+                                                                if let Some(ss) =
+                                                                    cfg.sync_store.clone()
+                                                                {
+                                                                    let s = cfg.settings.clone();
+                                                                    let cid_sync = cid.clone();
+                                                                    std::thread::spawn(move || {
+                                                                        ss.on_local_category_deleted(
+                                                                            &cid_sync, &s,
+                                                                        );
+                                                                    });
+                                                                }
                                                                 cfg.reload_data(true, cx);
                                                             })
                                                             .map_err(|e| cfg.localize_app_error(&e))

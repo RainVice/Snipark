@@ -7,7 +7,6 @@ members = [
     "crates/snipark-storage",
     "crates/snipark-translation",
     "crates/snipark-sync",
-    "crates/snipark-server",
     "crates/snipark-application",
     "crates/snipark-platform",
     "crates/snipark-ui",
@@ -54,7 +53,6 @@ subtle = "2.6"
 zeroize = { version = "1.9", features = ["derive"] }
 getrandom = "0.4"
 mdns-sd = "0.23"
-roxmltree = "0.21"
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "gif"] }
 pure-onnx-ocr = "0.3.2"
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }

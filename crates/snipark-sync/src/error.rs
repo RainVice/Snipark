@@ -23,14 +23,8 @@ pub enum SyncError {
     #[error("integrity mismatch: expected {expected}, got {actual}")]
     IntegrityMismatch { expected: String, actual: String },
 
-    #[error("authentication failed (HTTP {status}): {message}")]
-    UnauthorizedRemote { status: u16, message: String },
-
     #[error("network error: {0}")]
     Network(String),
-
-    #[error("remote server error (HTTP {status}): {message}")]
-    RemoteHttp { status: u16, message: String },
 
     #[error("file transfer rejected: {0}")]
     FileTransfer(String),

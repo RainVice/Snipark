@@ -19,8 +19,8 @@ use crate::crypto::{
 };
 use crate::error::SyncError;
 use crate::protocol::{
-    EncryptedEnvelope, EntryFlagField, SYNC_PROTOCOL_VERSION, SyncBatch, SyncOp,
-    SyncedEntryPayload, SyncedImageMeta, SyncedRepresentation,
+    EncryptedEnvelope, EntryFlagField, SYNC_PROTOCOL_VERSION, SyncOp, SyncedEntryPayload,
+    SyncedImageMeta, SyncedRepresentation,
 };
 use crate::transfer::validate_safe_filename;
 
@@ -49,7 +49,7 @@ pub enum ApplyOutcome {
     },
 }
 
-/// Core shared sync engine reused identically by LAN, WebDAV, and self-hosted backends.
+/// Core shared LAN sync engine.
 /// Zero UI dependencies, zero plaintext logs.
 pub struct SyncEngine {
     identity: DeviceIdentity,
@@ -274,28 +274,6 @@ impl SyncEngine {
             created_at: now,
         })?;
         Ok(env)
-    }
-
-    pub fn build_batch_from_outbox(
-        &self,
-        storage: &Storage,
-        target: &str,
-        limit: usize,
-    ) -> Result<Option<(SyncBatch, Vec<String>)>, SyncError> {
-        let recs = storage.list_unacked_outbox_for_target(target, limit)?;
-        if recs.is_empty() {
-            return Ok(None);
-        }
-        let mut envelopes = Vec::with_capacity(recs.len());
-        let mut ids = Vec::with_capacity(recs.len());
-        for rec in recs {
-            let env: EncryptedEnvelope = serde_json::from_str(&rec.envelope_json)?;
-            ids.push(rec.event_id);
-            envelopes.push(env);
-        }
-        let batch_id = Uuid::now_v7().to_string();
-        let batch = SyncBatch::new(batch_id, self.identity.device_id.clone(), envelopes)?;
-        Ok(Some((batch, ids)))
     }
 
     /// Rotates the active group key (`epoch + 1`) after revoking a peer, wraps it solely

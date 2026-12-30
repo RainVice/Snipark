@@ -1,11 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use snipark_domain::{Category, ContentKind, FileRef, SourceApp, SourceConfidence, SourceMethod};
 
 use crate::crypto::WrappedGroupKey;
-use crate::error::SyncError;
 
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 
@@ -123,7 +121,7 @@ impl SyncOp {
     }
 }
 
-/// Encrypted envelope carried over LAN, WebDAV, and self-hosted server backends.
+/// Encrypted envelope carried over authenticated LAN sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedEnvelope {
     pub protocol_version: u32,
@@ -136,62 +134,4 @@ pub struct EncryptedEnvelope {
     pub key_epoch: u64,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
-}
-
-/// Immutable per-device batch for WebDAV and self-hosted remote sync.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncBatch {
-    pub protocol_version: u32,
-    pub batch_id: String,
-    pub device_id: String,
-    pub created_at: DateTime<Utc>,
-    pub envelopes: Vec<EncryptedEnvelope>,
-    pub sha256: String,
-}
-
-impl SyncBatch {
-    pub fn new(
-        batch_id: String,
-        device_id: String,
-        envelopes: Vec<EncryptedEnvelope>,
-    ) -> Result<Self, SyncError> {
-        let mut batch = Self {
-            protocol_version: SYNC_PROTOCOL_VERSION,
-            batch_id,
-            device_id,
-            created_at: Utc::now(),
-            envelopes,
-            sha256: String::new(),
-        };
-        batch.sha256 = batch.compute_sha256()?;
-        Ok(batch)
-    }
-
-    pub fn compute_sha256(&self) -> Result<String, SyncError> {
-        let body = serde_json::to_vec(&(
-            self.protocol_version,
-            &self.batch_id,
-            &self.device_id,
-            self.created_at.to_rfc3339(),
-            &self.envelopes,
-        ))?;
-        Ok(hex::encode(Sha256::digest(&body)))
-    }
-
-    pub fn verify_integrity(&self) -> Result<(), SyncError> {
-        if self.protocol_version != SYNC_PROTOCOL_VERSION {
-            return Err(SyncError::UnsupportedProtocolVersion {
-                found: self.protocol_version,
-                expected: SYNC_PROTOCOL_VERSION,
-            });
-        }
-        let actual = self.compute_sha256()?;
-        if actual != self.sha256 {
-            return Err(SyncError::IntegrityMismatch {
-                expected: self.sha256.clone(),
-                actual,
-            });
-        }
-        Ok(())
-    }
 }

@@ -1,25 +1,21 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use snipark_application::ClipboardService;
-use snipark_domain::{AppSettings, EntryId, RemoteSyncMode, SyncSettings};
+use snipark_domain::{AppSettings, Category, EntryId, SyncSettings};
 use snipark_storage::{
-    FileTransferRecord, PeerStatus, PendingAttachmentRecord, SYNC_RECOVERY_KEY_ACCOUNT,
-    SYNC_SERVER_TOKEN_ACCOUNT, SYNC_WEBDAV_PASSWORD_ACCOUNT, StoredPeer,
+    FileTransferRecord, PeerStatus, PendingAttachmentRecord, SYNC_RECOVERY_KEY_ACCOUNT, StoredPeer,
 };
 use snipark_sync::{
     ApplyOutcome, AuthenticatedChannel, DiscoveredPeer, EntryFlagField, LanServerHandle,
-    MAX_INLINE_ATT_BYTES, PairingSession, RegisterDeviceRequest, SelfHostedClient, SyncEngine,
-    SyncError, SyncOp, SyncedImageMeta, WebDavClient, WireFrame, connect_authenticated,
-    export_recovery_bundle, format_pair_uri, generate_recovery_key, handle_pair_request,
-    import_recovery_bundle, parse_pair_uri, recv_file_from_channel,
-    request_attachment_from_channel, send_attachment_over_channel, send_file_over_channel,
-    sha256_file_hex, start_lan_server, validate_safe_filename,
+    MAX_INLINE_ATT_BYTES, PairingSession, SyncEngine, SyncError, SyncOp, SyncedImageMeta,
+    WireFrame, connect_authenticated, export_recovery_bundle, format_pair_uri,
+    generate_recovery_key, handle_pair_request, import_recovery_bundle, parse_pair_uri,
+    recv_file_from_channel, request_attachment_from_channel, send_attachment_over_channel,
+    send_file_over_channel, sha256_file_hex, start_lan_server, validate_safe_filename,
 };
 use uuid::Uuid;
 
@@ -48,11 +44,8 @@ pub struct SyncUiSnapshot {
     pub active_epoch: u64,
     pub lan_running: bool,
     pub lan_bound_port: Option<u16>,
-    pub remote_running: bool,
-    pub remote_auth_paused: bool,
     pub pending_outbox_count: u64,
     pub last_lan_sync_at: Option<String>,
-    pub last_remote_sync_at: Option<String>,
     pub last_error: Option<String>,
     pub recovery_key_exists: bool,
     pub pairing_code: Option<String>,
@@ -66,13 +59,7 @@ pub struct SyncUiSnapshot {
 
 struct SyncRuntimeState {
     lan_server: Option<LanServerHandle>,
-    remote_stop: Option<Arc<AtomicBool>>,
-    remote_thread: Option<JoinHandle<()>>,
-    sse_stop: Option<Arc<AtomicBool>>,
-    sse_thread: Option<JoinHandle<()>>,
-    remote_auth_paused: bool,
     last_lan_sync_at: Option<String>,
-    last_remote_sync_at: Option<String>,
     last_error: Option<String>,
     pairing: Option<PairingSession>,
     latest_settings: SyncSettings,
@@ -80,14 +67,12 @@ struct SyncRuntimeState {
     sync_sensitive_receive: bool,
 }
 
-/// Neutral sync coordinator shared across `settings/`, `clipboard/`, and `app_controller.rs`.
-/// Guarantees zero background sockets, discovery, or polling threads when sync is disabled
-/// or `offline_only` is active.
+/// Neutral LAN sync coordinator shared across `settings/`, `clipboard/`, and `app_controller.rs`.
+/// Guarantees zero background sockets, mDNS broadcasts, or threads when disabled or offline.
 pub struct SharedSyncStore {
     service: Arc<ClipboardService>,
     engine: Arc<Mutex<SyncEngine>>,
     runtime: Arc<Mutex<SyncRuntimeState>>,
-    remote_wake: Arc<(Mutex<bool>, Condvar)>,
     local_capture_seq: Arc<AtomicU64>,
     remote_dirty: Arc<AtomicBool>,
     on_wake: Arc<dyn Fn() + Send + Sync>,
@@ -109,45 +94,29 @@ impl SharedSyncStore {
             .with_storage_mut(|st| SyncEngine::load_or_init(st, secrets.as_ref(), display_name))
             .map_err(|e| SyncError::Network(e.to_string()))??;
 
-        let store = Self {
+        Ok(Self {
             service,
             engine: Arc::new(Mutex::new(engine)),
             runtime: Arc::new(Mutex::new(SyncRuntimeState {
                 lan_server: None,
-                remote_stop: None,
-                remote_thread: None,
-                sse_stop: None,
-                sse_thread: None,
-                remote_auth_paused: false,
                 last_lan_sync_at: None,
-                last_remote_sync_at: None,
                 last_error: None,
                 pairing: None,
                 latest_settings: initial_settings.sync.clone().clamped(),
                 offline_only: initial_settings.translation.offline_only,
                 sync_sensitive_receive: initial_settings.sync.sync_sensitive_items,
             })),
-            remote_wake: Arc::new((Mutex::new(false), Condvar::new())),
             local_capture_seq: Arc::new(AtomicU64::new(0)),
             remote_dirty: Arc::new(AtomicBool::new(false)),
             on_wake,
-        };
-        Ok(store)
+        })
     }
 
     pub fn take_remote_dirty(&self) -> bool {
         self.remote_dirty.swap(false, Ordering::AcqRel)
     }
 
-    fn wake_remote_worker(&self) {
-        let (lock, cvar) = &*self.remote_wake;
-        if let Ok(mut woken) = lock.lock() {
-            *woken = true;
-            cvar.notify_all();
-        }
-    }
-
-    /// Reconciles active LAN & remote transports with current settings.
+    /// Reconciles active LAN transport with current settings.
     /// Turning `lan_enabled` off or `offline_only` on immediately unregisters mDNS
     /// and releases the listening TCP port without requiring an app restart.
     pub fn apply_settings(self: &Arc<Self>, settings: &AppSettings) {
@@ -164,55 +133,23 @@ impl SharedSyncStore {
         }
 
         let need_lan = !offline && sync_cfg.lan_enabled;
-        let need_remote = !offline && sync_cfg.remote_mode != RemoteSyncMode::Disabled;
-        let need_sse = !offline && sync_cfg.remote_mode == RemoteSyncMode::SelfHosted;
 
-        let (lan_to_stop, remote_to_stop, sse_to_stop) = {
+        let lan_to_stop = {
             let Ok(mut rt) = self.runtime.lock() else {
                 return;
             };
             rt.latest_settings = sync_cfg.clone();
             rt.offline_only = offline;
             rt.sync_sensitive_receive = sync_cfg.sync_sensitive_items;
-            if offline {
-                rt.remote_auth_paused = false;
-            }
-            let stop_lan = if !need_lan {
+            if !need_lan {
                 rt.lan_server.take()
             } else {
                 None
-            };
-            let stop_remote = if !need_remote {
-                let flag = rt.remote_stop.take();
-                let handle = rt.remote_thread.take();
-                Some((flag, handle))
-            } else {
-                None
-            };
-            let stop_sse = if !need_sse {
-                let flag = rt.sse_stop.take();
-                let handle = rt.sse_thread.take();
-                Some((flag, handle))
-            } else {
-                None
-            };
-            (stop_lan, stop_remote, stop_sse)
+            }
         };
 
         if let Some(lan) = lan_to_stop {
             lan.stop();
-        }
-        if let Some((Some(flag), handle)) = sse_to_stop {
-            flag.store(true, Ordering::Release);
-            // Detach SSE socket read thread cleanly (it checks stop flag on next line or read timeout).
-            drop(handle);
-        }
-        if let Some((Some(flag), handle)) = remote_to_stop {
-            flag.store(true, Ordering::Release);
-            self.wake_remote_worker();
-            if let Some(h) = handle {
-                let _ = h.join();
-            }
         }
 
         if need_lan {
@@ -229,59 +166,16 @@ impl SharedSyncStore {
                 }
             }
         }
-
-        if need_remote {
-            let already_running = self
-                .runtime
-                .lock()
-                .map(|rt| rt.remote_thread.is_some())
-                .unwrap_or(false);
-            if !already_running {
-                if sync_cfg.remote_include_existing {
-                    self.maybe_backfill_once("remote_backfill_done", &sync_cfg);
-                }
-                self.start_remote_worker();
-            }
-        }
-
-        if need_sse {
-            let sse_running = self
-                .runtime
-                .lock()
-                .map(|rt| rt.sse_thread.is_some())
-                .unwrap_or(false);
-            if !sse_running {
-                self.start_sse_listener();
-            }
-        }
     }
 
     pub fn shutdown(&self) {
-        let (lan, remote_flag, remote_thread, sse_flag, sse_thread) = {
-            let Ok(mut rt) = self.runtime.lock() else {
-                return;
-            };
-            (
-                rt.lan_server.take(),
-                rt.remote_stop.take(),
-                rt.remote_thread.take(),
-                rt.sse_stop.take(),
-                rt.sse_thread.take(),
-            )
-        };
-        if let Some(flag) = sse_flag {
-            flag.store(true, Ordering::Release);
-        }
-        drop(sse_thread);
+        let lan = self
+            .runtime
+            .lock()
+            .ok()
+            .and_then(|mut rt| rt.lan_server.take());
         if let Some(l) = lan {
             l.stop();
-        }
-        if let Some(flag) = remote_flag {
-            flag.store(true, Ordering::Release);
-        }
-        self.wake_remote_worker();
-        if let Some(h) = remote_thread {
-            let _ = h.join();
         }
     }
 
@@ -292,22 +186,51 @@ impl SharedSyncStore {
         (self.on_wake)();
     }
 
+    fn my_identity_and_name(&self) -> Result<(snipark_sync::DeviceIdentity, String), SyncError> {
+        let eng = self
+            .engine
+            .lock()
+            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
+        let json = eng.identity().to_keyring_json()?;
+        let id = snipark_sync::DeviceIdentity::from_keyring_json(&json)?;
+        Ok((id, eng.display_name().to_string()))
+    }
+
+    fn resolve_peer_addr(&self, peer_device_id: &str) -> Option<SocketAddr> {
+        if let Ok(rt) = self.runtime.lock()
+            && let Some(lan) = rt.lan_server.as_ref()
+            && let Some(disc) = lan
+                .discovered_peers()
+                .into_iter()
+                .find(|p| p.device_id == peer_device_id)
+        {
+            return Some(disc.addr);
+        }
+        self.service
+            .with_storage(|st| st.get_sync_peer(peer_device_id))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .and_then(|p| p.last_addr)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+    }
+
+    fn is_peer_active(&self, device_id: &str) -> bool {
+        self.service
+            .with_storage(|st| st.get_sync_peer(device_id))
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .is_some_and(|p| p.status == PeerStatus::Active)
+    }
+
     fn start_lan_locked(self: &Arc<Self>, port: u16) -> Result<(), SyncError> {
-        let (identity, display_name) = {
-            let eng = self
-                .engine
-                .lock()
-                .map_err(|_| SyncError::Network("sync engine lock poisoned".into()))?;
-            let id = eng.identity();
-            let raw = id.to_keyring_json()?;
-            let cloned = snipark_sync::DeviceIdentity::from_keyring_json(&raw)?;
-            (Arc::new(cloned), eng.display_name().to_string())
-        };
+        let (identity, display_name) = self.my_identity_and_name()?;
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
         let self_weak = Arc::downgrade(self);
         let handle = start_lan_server(
             bind_addr,
-            identity,
+            Arc::new(identity),
             display_name,
             true,
             Arc::new(move |channel, addr| {
@@ -381,15 +304,7 @@ impl SharedSyncStore {
                 (self.on_wake)();
             }
             WireFrame::SyncPush { envelopes } => {
-                // Only paired & non-revoked peers may push sync envelopes.
-                let is_authorized = self
-                    .service
-                    .with_storage(|st| st.get_sync_peer(&channel.peer_device_id))
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .is_some_and(|p| p.status == PeerStatus::Active);
-                if !is_authorized {
+                if !self.is_peer_active(&channel.peer_device_id) {
                     let _ = channel.send_frame(&WireFrame::Error {
                         message: "peer not paired or revoked".into(),
                     });
@@ -437,12 +352,8 @@ impl SharedSyncStore {
                         )) => {
                             acked.push(env.event_id);
                         }
-                        Ok(Err(err)) => {
-                            self.set_error(err.to_string());
-                        }
-                        Err(err) => {
-                            self.set_error(err.to_string());
-                        }
+                        Ok(Err(err)) => self.set_error(err.to_string()),
+                        Err(err) => self.set_error(err.to_string()),
                     }
                 }
                 let _ = channel.send_frame(&WireFrame::SyncAck { event_ids: acked });
@@ -459,27 +370,17 @@ impl SharedSyncStore {
                 (self.on_wake)();
             }
             WireFrame::FileRequest { transfer_id } => {
-                let (authorized, ft_enabled, max_bytes) = {
-                    let is_auth = self
-                        .service
-                        .with_storage(|st| st.get_sync_peer(&channel.peer_device_id))
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .flatten()
-                        .is_some_and(|p| p.status == PeerStatus::Active);
-                    let (en, mb) = self
-                        .runtime
-                        .lock()
-                        .map(|r| {
-                            (
-                                !r.offline_only && r.latest_settings.file_transfer_enabled,
-                                u64::from(r.latest_settings.file_transfer_max_mb) * 1024 * 1024,
-                            )
-                        })
-                        .unwrap_or((false, 0));
-                    (is_auth, en, mb)
-                };
-                if !authorized || !ft_enabled {
+                let (ft_enabled, max_bytes) = self
+                    .runtime
+                    .lock()
+                    .map(|r| {
+                        (
+                            !r.offline_only && r.latest_settings.file_transfer_enabled,
+                            u64::from(r.latest_settings.file_transfer_max_mb) * 1024 * 1024,
+                        )
+                    })
+                    .unwrap_or((false, 0));
+                if !self.is_peer_active(&channel.peer_device_id) || !ft_enabled {
                     let _ = channel.send_frame(&WireFrame::Error {
                         message: "file transfer not permitted".into(),
                     });
@@ -531,14 +432,7 @@ impl SharedSyncStore {
                 }
             }
             WireFrame::FileRejectNotice { transfer_id } => {
-                let is_auth = self
-                    .service
-                    .with_storage(|st| st.get_sync_peer(&channel.peer_device_id))
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .is_some_and(|p| p.status == PeerStatus::Active);
-                if is_auth {
+                if self.is_peer_active(&channel.peer_device_id) {
                     let _ = self.service.with_storage_mut(|st| {
                         if let Some(mut rec) = st.get_file_transfer(&transfer_id)? {
                             rec.status = "rejected".to_string();
@@ -553,14 +447,7 @@ impl SharedSyncStore {
                 attachment_id,
                 sha256,
             } => {
-                let is_auth = self
-                    .service
-                    .with_storage(|st| st.get_sync_peer(&channel.peer_device_id))
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .is_some_and(|p| p.status == PeerStatus::Active);
-                if !is_auth {
+                if !self.is_peer_active(&channel.peer_device_id) {
                     let _ = channel.send_frame(&WireFrame::Error {
                         message: "peer not paired or revoked".into(),
                     });
@@ -600,150 +487,6 @@ impl SharedSyncStore {
                     message: "unexpected frame".into(),
                 });
             }
-        }
-    }
-
-    fn wait_remote_or_stop(&self, stop: &AtomicBool, secs: u64) -> bool {
-        let (lock, cvar) = &*self.remote_wake;
-        let deadline = Duration::from_secs(secs.max(1));
-        if let Ok(mut woken) = lock.lock() {
-            if !*woken && !stop.load(Ordering::Acquire) {
-                let res = cvar.wait_timeout(woken, deadline);
-                woken = match res {
-                    Ok((g, _)) => g,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
-            }
-            *woken = false;
-        }
-        stop.load(Ordering::Acquire)
-    }
-
-    fn start_remote_worker(self: &Arc<Self>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = stop.clone();
-        let store = self.clone();
-        let handle = thread::spawn(move || {
-            let mut backoff_secs = 2u64;
-            while !stop_t.load(Ordering::Acquire) {
-                let (mode, poll_secs, auth_paused, offline) = {
-                    let Ok(rt) = store.runtime.lock() else {
-                        break;
-                    };
-                    let poll = match rt.latest_settings.remote_mode {
-                        RemoteSyncMode::WebDav => rt.latest_settings.webdav_poll_secs,
-                        RemoteSyncMode::SelfHosted => rt.latest_settings.server_poll_secs,
-                        RemoteSyncMode::Disabled => 60,
-                    };
-                    (
-                        rt.latest_settings.remote_mode,
-                        poll,
-                        rt.remote_auth_paused,
-                        rt.offline_only,
-                    )
-                };
-                if offline || mode == RemoteSyncMode::Disabled {
-                    break;
-                }
-                if !auth_paused {
-                    match store.sync_remote_once() {
-                        Ok(_) => {
-                            backoff_secs = 2;
-                        }
-                        Err(SyncError::UnauthorizedRemote { message, .. }) => {
-                            if let Ok(mut rt) = store.runtime.lock() {
-                                rt.remote_auth_paused = true;
-                                rt.last_error = Some(message);
-                            }
-                            (store.on_wake)();
-                        }
-                        Err(err) => {
-                            store.set_error(err.to_string());
-                            backoff_secs = (backoff_secs * 2).min(300);
-                            if store.wait_remote_or_stop(&stop_t, backoff_secs) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if store.wait_remote_or_stop(&stop_t, poll_secs) {
-                    return;
-                }
-            }
-        });
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.remote_stop = Some(stop);
-            rt.remote_thread = Some(handle);
-        }
-    }
-
-    /// Listens to self-hosted SSE change notifications solely to wake the pull worker immediately.
-    /// Zero clipboard data is ever carried over SSE; polling continues as fallback if SSE drops.
-    fn start_sse_listener(self: &Arc<Self>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = stop.clone();
-        let store = self.clone();
-        let handle = thread::spawn(move || {
-            let mut backoff_secs = 2u64;
-            while !stop_t.load(Ordering::Acquire) {
-                let (url, mode, offline, auth_paused) = {
-                    let Ok(rt) = store.runtime.lock() else {
-                        break;
-                    };
-                    (
-                        rt.latest_settings.server_url.clone(),
-                        rt.latest_settings.remote_mode,
-                        rt.offline_only,
-                        rt.remote_auth_paused,
-                    )
-                };
-                if offline || mode != RemoteSyncMode::SelfHosted {
-                    break;
-                }
-                if auth_paused || url.trim().is_empty() {
-                    thread::sleep(Duration::from_secs(5));
-                    continue;
-                }
-                let token = store
-                    .service
-                    .secret_store()
-                    .get_secret(SYNC_SERVER_TOKEN_ACCOUNT)
-                    .ok()
-                    .flatten();
-                let Ok(client) = SelfHostedClient::new(url, token) else {
-                    thread::sleep(Duration::from_secs(10));
-                    continue;
-                };
-                let store_wake = store.clone();
-                match client.listen_sse_notifications(stop_t.clone(), move |_seq| {
-                    store_wake.wake_remote_worker();
-                }) {
-                    Ok(()) => {
-                        backoff_secs = 2;
-                    }
-                    Err(SyncError::UnauthorizedRemote { message, .. }) => {
-                        if let Ok(mut rt) = store.runtime.lock() {
-                            rt.remote_auth_paused = true;
-                            rt.last_error = Some(message);
-                        }
-                        (store.on_wake)();
-                    }
-                    Err(_) => {
-                        backoff_secs = (backoff_secs * 2).min(60);
-                    }
-                }
-                for _ in 0..backoff_secs {
-                    if stop_t.load(Ordering::Acquire) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_secs(1));
-                }
-            }
-        });
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.sse_stop = Some(stop);
-            rt.sse_thread = Some(handle);
         }
     }
 
@@ -791,17 +534,7 @@ impl SharedSyncStore {
         let addr: SocketAddr = addr_str
             .parse()
             .map_err(|e| SyncError::Pairing(format!("invalid peer address {addr_str:?}: {e}")))?;
-        let (my_id_json, my_name) = {
-            let eng = self
-                .engine
-                .lock()
-                .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-            (
-                eng.identity().to_keyring_json()?,
-                eng.display_name().to_string(),
-            )
-        };
-        let my_identity = snipark_sync::DeviceIdentity::from_keyring_json(&my_id_json)?;
+        let (my_identity, my_name) = self.my_identity_and_name()?;
         let mut ch = connect_authenticated(addr, &my_identity, &my_name)?;
         ch.send_frame(&WireFrame::PairRequest {
             code,
@@ -879,7 +612,7 @@ impl SharedSyncStore {
         Ok(())
     }
 
-    /// Revokes a paired device, rotates `key_epoch + 1`, and notifies the self-hosted server if active.
+    /// Revokes a paired device and rotates the LAN group key (`key_epoch + 1`).
     pub fn revoke_peer(&self, device_id: &str) -> Result<u64, SyncError> {
         let secrets = self.service.secret_store();
         let new_epoch = self
@@ -892,24 +625,6 @@ impl SharedSyncStore {
                 eng.rotate_group_key_after_revoke(st, secrets.as_ref(), device_id)
             })
             .map_err(|e| SyncError::Network(e.to_string()))??;
-
-        let (remote_mode, server_url) = self
-            .runtime
-            .lock()
-            .map(|r| {
-                (
-                    r.latest_settings.remote_mode,
-                    r.latest_settings.server_url.clone(),
-                )
-            })
-            .unwrap_or((RemoteSyncMode::Disabled, String::new()));
-        if remote_mode == RemoteSyncMode::SelfHosted
-            && !server_url.is_empty()
-            && let Ok(Some(token)) = secrets.get_secret(SYNC_SERVER_TOKEN_ACCOUNT)
-            && let Ok(client) = SelfHostedClient::new(server_url, Some(token))
-        {
-            let _ = client.revoke_device(device_id);
-        }
         (self.on_wake)();
         Ok(new_epoch)
     }
@@ -960,73 +675,10 @@ impl SharedSyncStore {
         Ok(count)
     }
 
-    pub fn test_remote_connection(&self, sync_cfg: &SyncSettings) -> Result<(), SyncError> {
-        let cfg = sync_cfg.clone().clamped();
-        let secrets = self.service.secret_store();
-        let my_id = self
-            .engine
-            .lock()
-            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?
-            .identity()
-            .device_id
-            .clone();
-        match cfg.remote_mode {
-            RemoteSyncMode::Disabled => Ok(()),
-            RemoteSyncMode::WebDav => {
-                let pw = secrets.get_secret(SYNC_WEBDAV_PASSWORD_ACCOUNT)?;
-                let client =
-                    WebDavClient::new(cfg.webdav_url, cfg.webdav_folder, cfg.webdav_username, pw)?;
-                client.test_connection(&my_id)
-            }
-            RemoteSyncMode::SelfHosted => {
-                let token = secrets.get_secret(SYNC_SERVER_TOKEN_ACCOUNT)?;
-                let client = SelfHostedClient::new(cfg.server_url, token)?;
-                client.health_check()
-            }
-        }
-    }
-
-    pub fn register_self_hosted_device(
-        &self,
-        server_url: &str,
-        bootstrap_token: &str,
-    ) -> Result<(), SyncError> {
-        let client = SelfHostedClient::new(server_url.to_string(), None)?;
-        let req = {
-            let eng = self
-                .engine
-                .lock()
-                .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-            let id = eng.identity();
-            RegisterDeviceRequest {
-                bootstrap_token: bootstrap_token.trim().to_string(),
-                device_id: id.device_id.clone(),
-                display_name: eng.display_name().to_string(),
-                signing_pubkey_hex: id.signing_pubkey_hex(),
-                dh_pubkey_hex: id.dh_pubkey_hex(),
-                fingerprint: id.fingerprint.clone(),
-            }
-        };
-        let resp = client.register_device(&req)?;
-        self.service
-            .secret_store()
-            .set_secret(SYNC_SERVER_TOKEN_ACCOUNT, &resp.device_token)?;
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.remote_auth_paused = false;
-            rt.last_error = None;
-        }
-        (self.on_wake)();
-        Ok(())
-    }
-
     pub fn sync_now(&self) -> Result<usize, SyncError> {
-        let mut applied = self.push_outbox_to_lan_peers()?;
-        applied += self.sync_remote_once()?;
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.remote_auth_paused = false;
-        }
+        let sent = self.push_outbox_to_lan_peers()?;
         (self.on_wake)();
-        Ok(applied)
+        Ok(sent)
     }
 
     fn maybe_backfill_once(&self, state_key: &str, cfg: &SyncSettings) {
@@ -1059,9 +711,27 @@ impl SharedSyncStore {
         });
     }
 
+    fn enqueue_and_push_lan(&self, entity_id: &str, op: &SyncOp, settings: &AppSettings) {
+        if settings.translation.offline_only || !settings.sync.lan_enabled {
+            return;
+        }
+        let enqueued = self
+            .service
+            .with_storage_mut(|st| {
+                let Ok(eng) = self.engine.lock() else {
+                    return false;
+                };
+                eng.encrypt_and_enqueue_op(st, entity_id, op).is_ok()
+            })
+            .unwrap_or(false);
+        if enqueued {
+            let _ = self.push_outbox_to_lan_peers();
+        }
+    }
+
     pub fn on_local_entry_captured(&self, entry_id: &EntryId, settings: &AppSettings) {
         self.local_capture_seq.fetch_add(1, Ordering::AcqRel);
-        if settings.translation.offline_only || !settings.sync.is_any_channel_enabled() {
+        if settings.translation.offline_only || !settings.sync.lan_enabled {
             return;
         }
         let enqueued = self
@@ -1085,7 +755,7 @@ impl SharedSyncStore {
                     .is_ok()
             })
             .unwrap_or(false);
-        if enqueued && settings.sync.lan_enabled {
+        if enqueued {
             let _ = self.push_outbox_to_lan_peers();
         }
     }
@@ -1097,25 +767,66 @@ impl SharedSyncStore {
         value: bool,
         settings: &AppSettings,
     ) {
-        if settings.translation.offline_only || !settings.sync.is_any_channel_enabled() {
-            return;
-        }
+        self.enqueue_and_push_lan(
+            &entry_id.0,
+            &SyncOp::SetEntryFlag {
+                entry_id: entry_id.0.clone(),
+                field: field.to_entry_flag(),
+                value,
+            },
+            settings,
+        );
+    }
+
+    pub fn on_local_category_upserted(&self, category: &Category, settings: &AppSettings) {
+        self.enqueue_and_push_lan(
+            &category.id,
+            &SyncOp::UpsertCategory(category.clone()),
+            settings,
+        );
+    }
+
+    pub fn on_local_category_deleted(&self, category_id: &str, settings: &AppSettings) {
+        let now = Utc::now();
         let _ = self.service.with_storage_mut(|st| {
             if let Ok(eng) = self.engine.lock() {
-                let _ = eng.encrypt_and_enqueue_op(
-                    st,
-                    &entry_id.0,
-                    &SyncOp::SetEntryFlag {
-                        entry_id: entry_id.0.clone(),
-                        field: field.to_entry_flag(),
-                        value,
-                    },
-                );
+                if let Ok(clock) =
+                    st.next_logical_clock(&eng.identity().device_id, now.timestamp_millis())
+                {
+                    let _ = st.record_tombstone(category_id, "category", &clock, now);
+                }
+                if !settings.translation.offline_only && settings.sync.lan_enabled {
+                    let _ = eng.encrypt_and_enqueue_op(
+                        st,
+                        category_id,
+                        &SyncOp::DeleteCategory {
+                            category_id: category_id.to_string(),
+                        },
+                    );
+                }
             }
         });
-        if settings.sync.lan_enabled {
+        if !settings.translation.offline_only && settings.sync.lan_enabled {
             let _ = self.push_outbox_to_lan_peers();
         }
+    }
+
+    pub fn on_local_entry_category_changed(
+        &self,
+        entry_id: &EntryId,
+        category_id: &str,
+        present: bool,
+        settings: &AppSettings,
+    ) {
+        self.enqueue_and_push_lan(
+            &entry_id.0,
+            &SyncOp::SetEntryCategory {
+                entry_id: entry_id.0.clone(),
+                category_id: category_id.to_string(),
+                present,
+            },
+            settings,
+        );
     }
 
     pub fn on_local_global_delete(&self, entry_id: &EntryId, settings: &AppSettings) {
@@ -1127,7 +838,7 @@ impl SharedSyncStore {
                 {
                     let _ = st.record_tombstone(&entry_id.0, "entry", &clock, now);
                 }
-                if !settings.translation.offline_only && settings.sync.is_any_channel_enabled() {
+                if !settings.translation.offline_only && settings.sync.lan_enabled {
                     let _ = eng.encrypt_and_enqueue_op(
                         st,
                         &entry_id.0,
@@ -1203,35 +914,6 @@ impl SharedSyncStore {
         }
         (self.on_wake)();
         Ok(transfer_id)
-    }
-
-    fn my_identity_and_name(&self) -> Result<(snipark_sync::DeviceIdentity, String), SyncError> {
-        let eng = self
-            .engine
-            .lock()
-            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-        let json = eng.identity().to_keyring_json()?;
-        let id = snipark_sync::DeviceIdentity::from_keyring_json(&json)?;
-        Ok((id, eng.display_name().to_string()))
-    }
-
-    fn resolve_peer_addr(&self, peer_device_id: &str) -> Option<SocketAddr> {
-        if let Ok(rt) = self.runtime.lock()
-            && let Some(lan) = rt.lan_server.as_ref()
-            && let Some(disc) = lan
-                .discovered_peers()
-                .into_iter()
-                .find(|p| p.device_id == peer_device_id)
-        {
-            return Some(disc.addr);
-        }
-        self.service
-            .with_storage(|st| st.get_sync_peer(peer_device_id))
-            .ok()
-            .and_then(|r| r.ok())
-            .flatten()
-            .and_then(|p| p.last_addr)
-            .and_then(|s| s.parse::<SocketAddr>().ok())
     }
 
     pub fn accept_incoming_transfer(
@@ -1322,9 +1004,8 @@ impl SharedSyncStore {
         Ok(())
     }
 
-    /// Downloads a pending image attachment on demand (trying active LAN peers first, then
-    /// configured remote storage), decrypts with its `key_epoch`, verifies SHA-256, and stores
-    /// locally without modifying the OS clipboard.
+    /// Downloads a pending image attachment on demand from active LAN peers,
+    /// decrypts with its `key_epoch`, verifies SHA-256, and stores locally.
     pub fn download_pending_attachment(
         &self,
         attachment_id: &str,
@@ -1333,6 +1014,9 @@ impl SharedSyncStore {
         let offline = self.runtime.lock().map(|r| r.offline_only).unwrap_or(true);
         if offline {
             return Err(SyncError::Network("offline mode is enabled".into()));
+        }
+        if !cfg.lan_enabled {
+            return Err(SyncError::Network("LAN sync is disabled".into()));
         }
         let pending = self
             .service
@@ -1349,93 +1033,40 @@ impl SharedSyncStore {
             thumbnail_png_b64: pending.thumbnail_png_b64.clone(),
         };
 
-        // 1) Try active LAN peers
-        if cfg.lan_enabled
-            && let Ok((my_id, my_name)) = self.my_identity_and_name()
-        {
-            let peers = self
-                .service
-                .with_storage(|st| st.list_sync_peers())
-                .unwrap_or_else(|_| Ok(Vec::new()))
-                .unwrap_or_default();
-            for peer in peers.into_iter().filter(|p| p.status == PeerStatus::Active) {
-                let Some(addr) = self.resolve_peer_addr(&peer.device_id) else {
-                    continue;
-                };
-                if let Ok(mut ch) = connect_authenticated(addr, &my_id, &my_name)
-                    && let Ok((key_epoch, blob)) = request_attachment_from_channel(
-                        &mut ch,
-                        &pending.attachment_id,
-                        &pending.sha256,
-                    )
-                {
-                    let res = self.service.with_storage_mut(|st| {
-                        let eng = self
-                            .engine
-                            .lock()
-                            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-                        eng.verify_and_store_attachment(st, &meta, key_epoch, &blob)
-                    });
-                    if matches!(res, Ok(Ok(_))) {
-                        self.remote_dirty.store(true, Ordering::Release);
-                        (self.on_wake)();
-                        return Ok(());
-                    }
-                }
-            }
-        }
-
-        // 2) Remote backend fallback (WebDAV / Self-Hosted)
-        let secrets = self.service.secret_store();
-        let blob_opt = match cfg.remote_mode {
-            RemoteSyncMode::WebDav => {
-                let pw = secrets.get_secret(SYNC_WEBDAV_PASSWORD_ACCOUNT)?;
-                let client = WebDavClient::new(
-                    cfg.webdav_url.clone(),
-                    cfg.webdav_folder.clone(),
-                    cfg.webdav_username.clone(),
-                    pw,
-                )?;
-                Some(client.get_attachment(&pending.sha256)?)
-            }
-            RemoteSyncMode::SelfHosted => {
-                let token = secrets.get_secret(SYNC_SERVER_TOKEN_ACCOUNT)?;
-                let client = SelfHostedClient::new(cfg.server_url.clone(), token)?;
-                Some(client.get_attachment(&pending.sha256)?)
-            }
-            RemoteSyncMode::Disabled => None,
-        };
-        let blob = blob_opt
-            .ok_or_else(|| SyncError::FileTransfer("attachment unavailable from peers".into()))?;
-        let epochs: Vec<u64> = self
-            .engine
-            .lock()
-            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?
-            .all_group_keys()
-            .into_iter()
-            .rev()
-            .map(|k| k.epoch)
-            .collect();
-        let mut last_err = SyncError::FileTransfer("no matching key epoch for attachment".into());
-        for epoch in epochs {
-            let res = self.service.with_storage_mut(|st| {
-                let eng = self
-                    .engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-                eng.verify_and_store_attachment(st, &meta, epoch, &blob)
-            });
-            match res {
-                Ok(Ok(_)) => {
+        let (my_id, my_name) = self.my_identity_and_name()?;
+        let peers = self
+            .service
+            .with_storage(|st| st.list_sync_peers())
+            .unwrap_or_else(|_| Ok(Vec::new()))
+            .unwrap_or_default();
+        for peer in peers.into_iter().filter(|p| p.status == PeerStatus::Active) {
+            let Some(addr) = self.resolve_peer_addr(&peer.device_id) else {
+                continue;
+            };
+            if let Ok(mut ch) = connect_authenticated(addr, &my_id, &my_name)
+                && let Ok((key_epoch, blob)) = request_attachment_from_channel(
+                    &mut ch,
+                    &pending.attachment_id,
+                    &pending.sha256,
+                )
+            {
+                let res = self.service.with_storage_mut(|st| {
+                    let eng = self
+                        .engine
+                        .lock()
+                        .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
+                    eng.verify_and_store_attachment(st, &meta, key_epoch, &blob)
+                });
+                if matches!(res, Ok(Ok(_))) {
                     self.remote_dirty.store(true, Ordering::Release);
                     (self.on_wake)();
                     return Ok(());
                 }
-                Ok(Err(err)) => last_err = err,
-                Err(err) => last_err = SyncError::Network(err.to_string()),
             }
         }
-        Err(last_err)
+        Err(SyncError::FileTransfer(
+            "attachment unavailable from paired LAN peers".into(),
+        ))
     }
 
     fn push_outbox_to_lan_peers(&self) -> Result<usize, SyncError> {
@@ -1451,23 +1082,10 @@ impl SharedSyncStore {
             .service
             .with_storage(|st| st.list_sync_peers())
             .map_err(|e| SyncError::Network(e.to_string()))??;
-        let (my_id_json, my_name) = {
-            let eng = self
-                .engine
-                .lock()
-                .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-            (
-                eng.identity().to_keyring_json()?,
-                eng.display_name().to_string(),
-            )
-        };
-        let my_id = snipark_sync::DeviceIdentity::from_keyring_json(&my_id_json)?;
+        let (my_id, my_name) = self.my_identity_and_name()?;
         let mut sent = 0usize;
         for peer in peers.into_iter().filter(|p| p.status == PeerStatus::Active) {
-            let Some(addr_s) = peer.last_addr else {
-                continue;
-            };
-            let Ok(addr) = addr_s.parse::<SocketAddr>() else {
+            let Some(addr) = self.resolve_peer_addr(&peer.device_id) else {
                 continue;
             };
             let target = format!("lan:{}", peer.device_id);
@@ -1504,142 +1122,6 @@ impl SharedSyncStore {
         Ok(sent)
     }
 
-    fn sync_remote_once(&self) -> Result<usize, SyncError> {
-        let (cfg, offline, allow_sens) = self
-            .runtime
-            .lock()
-            .map(|r| {
-                (
-                    r.latest_settings.clone(),
-                    r.offline_only,
-                    r.sync_sensitive_receive,
-                )
-            })
-            .unwrap_or((SyncSettings::default(), true, false));
-        if offline || cfg.remote_mode == RemoteSyncMode::Disabled {
-            return Ok(0);
-        }
-        let secrets = self.service.secret_store();
-        let mut applied_count = 0usize;
-        match cfg.remote_mode {
-            RemoteSyncMode::Disabled => return Ok(0),
-            RemoteSyncMode::WebDav => {
-                let pw = secrets.get_secret(SYNC_WEBDAV_PASSWORD_ACCOUNT)?;
-                let client =
-                    WebDavClient::new(cfg.webdav_url, cfg.webdav_folder, cfg.webdav_username, pw)?;
-                let batch_opt = self
-                    .service
-                    .with_storage(|st| {
-                        let eng = self
-                            .engine
-                            .lock()
-                            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-                        eng.build_batch_from_outbox(st, "webdav", 50)
-                    })
-                    .map_err(|e| SyncError::Network(e.to_string()))??;
-                if let Some((batch, ids)) = batch_opt {
-                    client.push_batch(&batch)?;
-                    let _ = self.service.with_storage_mut(|st| {
-                        st.ack_outbox_for_target(&ids, "webdav", Utc::now())
-                    });
-                }
-                for dev in client.list_device_folders()? {
-                    for file in client.list_batches_for_device(&dev)? {
-                        let batch_id = file.trim_end_matches(".enc.json");
-                        let done = self
-                            .service
-                            .with_storage(|st| st.is_remote_batch_applied("webdav", batch_id))
-                            .unwrap_or(Ok(false))
-                            .unwrap_or(false);
-                        if done {
-                            continue;
-                        }
-                        let batch = client.fetch_batch(&dev, &file)?;
-                        applied_count += self.apply_batch("webdav", &batch, allow_sens)?;
-                    }
-                }
-            }
-            RemoteSyncMode::SelfHosted => {
-                let token = secrets.get_secret(SYNC_SERVER_TOKEN_ACCOUNT)?;
-                let client = SelfHostedClient::new(cfg.server_url, token)?;
-                let batch_opt = self
-                    .service
-                    .with_storage(|st| {
-                        let eng = self
-                            .engine
-                            .lock()
-                            .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-                        eng.build_batch_from_outbox(st, "server", 50)
-                    })
-                    .map_err(|e| SyncError::Network(e.to_string()))??;
-                if let Some((batch, ids)) = batch_opt {
-                    let _ = client.push_batch(&batch)?;
-                    let _ = self.service.with_storage_mut(|st| {
-                        st.ack_outbox_for_target(&ids, "server", Utc::now())
-                    });
-                }
-                let since: u64 = self
-                    .service
-                    .with_storage(|st| st.get_sync_state("server_cursor"))
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let pulled = client.pull_batches(since, 50)?;
-                for rec in &pulled.batches {
-                    applied_count += self.apply_batch("server", &rec.batch, allow_sens)?;
-                }
-                if pulled.next_cursor > since {
-                    let _ = self.service.with_storage_mut(|st| {
-                        st.set_sync_state("server_cursor", &pulled.next_cursor.to_string())
-                    });
-                }
-            }
-        }
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.last_remote_sync_at = Some(Utc::now().to_rfc3339());
-            rt.last_error = None;
-        }
-        if applied_count > 0 {
-            self.remote_dirty.store(true, Ordering::Release);
-            (self.on_wake)();
-        }
-        Ok(applied_count)
-    }
-
-    fn apply_batch(
-        &self,
-        channel: &str,
-        batch: &snipark_sync::SyncBatch,
-        allow_sens: bool,
-    ) -> Result<usize, SyncError> {
-        let secrets = self.service.secret_store();
-        let mut count = 0usize;
-        for env in &batch.envelopes {
-            let res = self.service.with_storage_mut(|st| {
-                let mut eng = self
-                    .engine
-                    .lock()
-                    .map_err(|_| SyncError::Network("engine lock poisoned".into()))?;
-                eng.apply_incoming_envelope(st, secrets.as_ref(), env, channel, false, allow_sens)
-            });
-            if let Ok(Ok(ApplyOutcome::Applied { .. })) = res {
-                count += 1;
-            }
-        }
-        let _ = self.service.with_storage_mut(|st| {
-            st.mark_remote_batch_applied(
-                channel,
-                &batch.batch_id,
-                &batch.device_id,
-                &batch.sha256,
-                Utc::now(),
-            )
-        });
-        Ok(count)
-    }
-
     pub fn snapshot(&self) -> SyncUiSnapshot {
         let (device_id, display_name, fingerprint, active_epoch) = self
             .engine
@@ -1663,10 +1145,7 @@ impl SharedSyncStore {
         let (
             lan_running,
             lan_bound_port,
-            remote_running,
-            remote_auth_paused,
             last_lan_sync_at,
-            last_remote_sync_at,
             last_error,
             pairing_code,
             pairing_uri,
@@ -1699,10 +1178,7 @@ impl SharedSyncStore {
                 (
                     rt.lan_server.is_some(),
                     rt.lan_server.as_ref().map(|s| s.bound_addr.port()),
-                    rt.remote_thread.is_some(),
-                    rt.remote_auth_paused,
                     rt.last_lan_sync_at.clone(),
-                    rt.last_remote_sync_at.clone(),
                     rt.last_error.clone(),
                     code,
                     uri,
@@ -1732,11 +1208,8 @@ impl SharedSyncStore {
             active_epoch,
             lan_running,
             lan_bound_port,
-            remote_running,
-            remote_auth_paused,
             pending_outbox_count,
             last_lan_sync_at,
-            last_remote_sync_at,
             last_error,
             recovery_key_exists,
             pairing_code,

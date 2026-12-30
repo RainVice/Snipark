@@ -9,8 +9,7 @@ pub use db::{ClearRange, EntryQuery, NewCapturedEntry, SourceFacet, Storage, Sto
 pub use error::StorageError;
 pub use secrets::{
     MemorySecretStore, OsKeyringSecretStore, SYNC_DEVICE_IDENTITY_ACCOUNT,
-    SYNC_RECOVERY_KEY_ACCOUNT, SYNC_SERVER_TOKEN_ACCOUNT, SYNC_WEBDAV_PASSWORD_ACCOUNT,
-    SecretStore, is_os_keyring_available, sync_group_key_account,
+    SYNC_RECOVERY_KEY_ACCOUNT, SecretStore, is_os_keyring_available, sync_group_key_account,
 };
 pub use sync_store::{
     FileTransferRecord, LogicalClockStamp, PeerStatus, PendingAttachmentRecord, StoredPeer,

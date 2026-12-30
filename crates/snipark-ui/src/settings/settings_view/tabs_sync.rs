@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{AnyElement, Context, div, prelude::*, px};
-use snipark_domain::{RemoteSyncMode, ResolvedLocale, SyncSettings};
+use snipark_domain::{ResolvedLocale, SyncSettings};
 use snipark_i18n::{TextKey, t, t_args};
-use snipark_storage::{PeerStatus, SYNC_WEBDAV_PASSWORD_ACCOUNT};
+use snipark_storage::PeerStatus;
 
 use crate::shared::icons::{Icon, icon};
 use crate::shared::theme::RADIUS_CHIP;
@@ -35,11 +35,6 @@ impl SettingsWindowView {
 
     fn save_sync_forms(&mut self, cx: &mut Context<Self>) {
         let dev_name = self.sync_device_name_input.read(cx).text().to_string();
-        let wd_url = self.sync_webdav_url_input.read(cx).text().to_string();
-        let wd_user = self.sync_webdav_user_input.read(cx).text().to_string();
-        let wd_folder = self.sync_webdav_folder_input.read(cx).text().to_string();
-        let wd_pass = self.sync_webdav_pass_input.read(cx).text().to_string();
-        let srv_url = self.sync_server_url_input.read(cx).text().to_string();
         let ft_dir = self
             .sync_ft_save_dir_input
             .read(cx)
@@ -47,20 +42,8 @@ impl SettingsWindowView {
             .trim()
             .to_string();
 
-        if !wd_pass.is_empty() {
-            let secrets = self.config.read(cx).service.secret_store();
-            let _ = secrets.set_secret(SYNC_WEBDAV_PASSWORD_ACCOUNT, &wd_pass);
-            self.sync_webdav_pass_input.update(cx, |i, cx| {
-                i.set_text(String::new(), cx);
-            });
-        }
-
         let mut next = self.config.read(cx).settings.sync.clone();
         next.device_display_name = dev_name;
-        next.webdav_url = wd_url;
-        next.webdav_username = wd_user;
-        next.webdav_folder = wd_folder;
-        next.server_url = srv_url;
         next.file_transfer_save_dir = (!ft_dir.is_empty()).then_some(ft_dir);
         self.apply_sync_settings(next, cx);
     }
@@ -823,131 +806,11 @@ impl SettingsWindowView {
             );
         }
 
-        col = col.child(section_label(
-            theme,
-            t(locale, TextKey::SyncLanSectionTitle),
-        ));
-        col = col.child(setting_card(style, lan_rows));
-
-        // ---- Card 3: Remote Sync (M6: WebDAV / Self-Hosted) ----
-        let mut remote_rows: Vec<AnyElement> = vec![card_control_row(
-            theme,
-            t(locale, TextKey::SyncRemoteSectionTitle),
-            segmented_control(
-                "seg-sync-remote-mode",
-                style,
-                [
-                    (
-                        RemoteSyncMode::Disabled,
-                        t(locale, TextKey::SyncRemoteModeOff),
-                    ),
-                    (
-                        RemoteSyncMode::WebDav,
-                        t(locale, TextKey::SyncRemoteModeWebDav),
-                    ),
-                    (
-                        RemoteSyncMode::SelfHosted,
-                        t(locale, TextKey::SyncRemoteModeSelfHosted),
-                    ),
-                ]
-                .into_iter()
-                .map(|(mode, label)| SegmentChoice {
-                    id: format!("rem-mode-{mode:?}"),
-                    label: label.to_string(),
-                    active: sync_cfg.remote_mode == mode,
-                    on_select: {
-                        let ve = view.clone();
-                        Rc::new(move |cx| {
-                            ve.update(cx, |this, cx| {
-                                let mut next = this.config.read(cx).settings.sync.clone();
-                                next.remote_mode = mode;
-                                this.apply_sync_settings(next, cx);
-                            });
-                        })
-                    },
-                })
-                .collect(),
-                cx,
-            ),
-        )];
-
-        if snap.remote_auth_paused {
-            remote_rows.push(
-                div()
-                    .px(px(16.0))
-                    .py(px(6.0))
-                    .child(status_banner(
-                        BannerTone::Error,
-                        t(locale, TextKey::SyncAuthPausedWarn),
-                        theme,
-                        None,
-                    ))
-                    .into_any_element(),
-            );
-        }
-
-        match sync_cfg.remote_mode {
-            RemoteSyncMode::WebDav => {
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncWebDavUrlLabel),
-                    self.sync_webdav_url_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncWebDavUsernameLabel),
-                    self.sync_webdav_user_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncWebDavFolderLabel),
-                    self.sync_webdav_folder_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncWebDavPasswordLabel),
-                    self.sync_webdav_pass_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-            }
-            RemoteSyncMode::SelfHosted => {
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncServerUrlLabel),
-                    self.sync_server_url_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-                remote_rows.push(form_field_row(
-                    theme,
-                    t(locale, TextKey::SyncServerBootstrapLabel),
-                    self.sync_server_token_input.clone(),
-                    None,
-                    None,
-                    None,
-                ));
-            }
-            RemoteSyncMode::Disabled => {}
-        }
-
         let last_sync_str = snap
-            .last_remote_sync_at
+            .last_lan_sync_at
             .clone()
-            .or_else(|| snap.last_lan_sync_at.clone())
             .unwrap_or_else(|| t(locale, TextKey::SyncNeverSynced).to_string());
-        remote_rows.push(stat_card_row(
+        lan_rows.push(stat_card_row(
             theme,
             t(locale, TextKey::SyncLastSuccessLabel),
             format!(
@@ -982,128 +845,40 @@ impl SettingsWindowView {
                 },
             ));
         }
-        if sync_cfg.remote_mode == RemoteSyncMode::SelfHosted {
+        {
             let ve = view.clone();
             let ss = sync_store.clone();
             action_bar = action_bar.child(subtle_button(
-                "sync-srv-register",
-                t(locale, TextKey::SyncServerRegisterBtn),
-                ss.is_some() && !offline,
-                None,
+                "sync-now-btn",
+                t(locale, TextKey::SyncNowBtn),
+                ss.is_some() && !offline && sync_cfg.lan_enabled,
+                Some(Icon::Refresh),
                 None,
                 theme,
                 move |_, cx| {
                     let Some(store) = ss.clone() else { return };
                     ve.update(cx, |this, cx| {
                         let loc = this.config.read(cx).locale;
-                        let url = this.sync_server_url_input.read(cx).text().to_string();
-                        let tok = this.sync_server_token_input.read(cx).text().to_string();
-                        match store.register_self_hosted_device(&url, &tok) {
-                            Ok(()) => {
-                                this.sync_server_token_input.update(cx, |i, cx| {
-                                    i.set_text(String::new(), cx);
-                                });
-                                this.save_sync_forms(cx);
-                                this.set_status_banner(
-                                    t(loc, TextKey::SyncToastRegistered).to_string(),
-                                    BannerTone::Success,
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                this.set_status_banner(
-                                    t_args(
-                                        loc,
-                                        TextKey::SyncToastFailed,
-                                        &[("error", &err.to_string())],
-                                    ),
-                                    BannerTone::Error,
-                                    cx,
-                                );
-                            }
+                        if let Err(err) = store.sync_now() {
+                            this.set_status_banner(
+                                t_args(
+                                    loc,
+                                    TextKey::SyncToastFailed,
+                                    &[("error", &err.to_string())],
+                                ),
+                                BannerTone::Error,
+                                cx,
+                            );
                         }
                         cx.notify();
                     });
                 },
             ));
         }
-        if sync_cfg.remote_mode != RemoteSyncMode::Disabled {
-            {
-                let ve = view.clone();
-                let ss = sync_store.clone();
-                action_bar = action_bar.child(subtle_button(
-                    "sync-test-conn",
-                    t(locale, TextKey::SyncTestConnBtn),
-                    ss.is_some() && !offline,
-                    None,
-                    None,
-                    theme,
-                    move |_, cx| {
-                        let Some(store) = ss.clone() else { return };
-                        ve.update(cx, |this, cx| {
-                            let loc = this.config.read(cx).locale;
-                            this.save_sync_forms(cx);
-                            let cfg = this.config.read(cx).settings.sync.clone();
-                            match store.test_remote_connection(&cfg) {
-                                Ok(()) => {
-                                    this.set_status_banner(
-                                        t(loc, TextKey::SyncToastConnOk).to_string(),
-                                        BannerTone::Success,
-                                        cx,
-                                    );
-                                }
-                                Err(err) => {
-                                    this.set_status_banner(
-                                        t_args(
-                                            loc,
-                                            TextKey::SyncToastFailed,
-                                            &[("error", &err.to_string())],
-                                        ),
-                                        BannerTone::Error,
-                                        cx,
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        });
-                    },
-                ));
-            }
-            {
-                let ve = view.clone();
-                let ss = sync_store.clone();
-                action_bar = action_bar.child(subtle_button(
-                    "sync-now-btn",
-                    t(locale, TextKey::SyncNowBtn),
-                    ss.is_some() && !offline,
-                    Some(Icon::Refresh),
-                    None,
-                    theme,
-                    move |_, cx| {
-                        let Some(store) = ss.clone() else { return };
-                        ve.update(cx, |this, cx| {
-                            let loc = this.config.read(cx).locale;
-                            if let Err(err) = store.sync_now() {
-                                this.set_status_banner(
-                                    t_args(
-                                        loc,
-                                        TextKey::SyncToastFailed,
-                                        &[("error", &err.to_string())],
-                                    ),
-                                    BannerTone::Error,
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        });
-                    },
-                ));
-            }
-        }
-        remote_rows.push(action_bar.into_any_element());
+        lan_rows.push(action_bar.into_any_element());
 
         // Privacy gates
-        remote_rows.push(toggle_card_row(
+        lan_rows.push(toggle_card_row(
             "tog-sync-sensitive",
             t(locale, TextKey::SyncPrivacySensitiveOptIn),
             None,
@@ -1121,7 +896,7 @@ impl SettingsWindowView {
             },
             cx,
         ));
-        remote_rows.push(toggle_card_row(
+        lan_rows.push(toggle_card_row(
             "tog-sync-filerefs",
             t(locale, TextKey::SyncPrivacyFileRefsOptIn),
             None,
@@ -1142,9 +917,9 @@ impl SettingsWindowView {
 
         col = col.child(section_label(
             theme,
-            t(locale, TextKey::SyncRemoteSectionTitle),
+            t(locale, TextKey::SyncLanSectionTitle),
         ));
-        col = col.child(setting_card(style, remote_rows));
+        col = col.child(setting_card(style, lan_rows));
 
         // ---- Card 4: Cross-Device File Transfer (E07) ----
         let mut ft_rows: Vec<AnyElement> = vec![

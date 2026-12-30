@@ -796,6 +796,9 @@ impl MainPanelView {
             } else {
                 let _ = ws.service.assign_category(entry_id, cat_id);
             }
+            if let Some(cb) = ws.host_callbacks.on_entry_category_changed.clone() {
+                cb(entry_id.clone(), cat_id.to_string(), !assigned, cx);
+            }
             ws.reload_data(true);
             cx.notify();
         });
@@ -818,6 +821,12 @@ impl MainPanelView {
             match ws.service.create_category(&name, "#2563EB", "tag") {
                 Ok(cat) => {
                     let _ = ws.service.assign_category(&entry_id, &cat.id);
+                    if let Some(cb) = ws.host_callbacks.on_category_upserted.clone() {
+                        cb(cat.clone(), cx);
+                    }
+                    if let Some(cb) = ws.host_callbacks.on_entry_category_changed.clone() {
+                        cb(entry_id.clone(), cat.id, true, cx);
+                    }
                     ws.reload_data(true);
                     cx.notify();
                     Ok(())

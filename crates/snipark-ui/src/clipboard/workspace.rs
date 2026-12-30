@@ -48,6 +48,8 @@ const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
 pub type EntryHostCallback = Rc<dyn Fn(EntryId, &mut App)>;
 pub type EntryFlagHostCallback = Rc<dyn Fn(EntryId, SyncFlagKind, bool, &mut App)>;
+pub type CategoryHostCallback = Rc<dyn Fn(Category, &mut App)>;
+pub type EntryCategoryHostCallback = Rc<dyn Fn(EntryId, String, bool, &mut App)>;
 pub type StringHostCallback = Rc<dyn Fn(String, &mut App)>;
 pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
 pub type StartScreenshotHostCallback = Rc<dyn Fn(Option<&mut Window>, &mut App)>;
@@ -67,6 +69,8 @@ pub struct ClipboardHostCallbacks {
     pub on_run_ocr_entry: Option<EntryHostCallback>,
     pub on_start_screenshot: Option<StartScreenshotHostCallback>,
     pub on_entry_flag_changed: Option<EntryFlagHostCallback>,
+    pub on_category_upserted: Option<CategoryHostCallback>,
+    pub on_entry_category_changed: Option<EntryCategoryHostCallback>,
     pub on_delete_entry_global: Option<EntryHostCallback>,
     pub on_send_file_to_peer: Option<EntryHostCallback>,
     pub on_download_pending_attachment: Option<StringHostCallback>,

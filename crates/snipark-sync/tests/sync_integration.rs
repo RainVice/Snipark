@@ -1,21 +1,20 @@
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use chrono::{Duration, Utc};
 use snipark_domain::{
-    ContentKind, Entry, EntryId, Occurrence, Representation, SourceApp, SourceConfidence,
-    SourceMethod, build_summary, compute_payload_hash,
+    Category, CategoryFilter, ContentKind, Entry, EntryId, Occurrence, Representation, SourceApp,
+    SourceConfidence, SourceMethod, build_summary, compute_payload_hash,
 };
 use snipark_storage::{EntryQuery, MemorySecretStore, NewCapturedEntry, PeerStatus, Storage};
 use snipark_sync::{
-    ApplyOutcome, EntryFlagField, GroupKey, PairingSession, SyncBatch, SyncEngine, SyncError,
-    SyncOp, SyncedImageMeta, WebDavClient, WireFrame, connect_authenticated,
-    export_recovery_bundle, format_pair_uri, generate_recovery_key, handle_pair_request,
-    import_recovery_bundle, parse_pair_uri, parse_webdav_propfind_names, recv_file_from_channel,
-    request_attachment_from_channel, save_verified_file_atomic, send_attachment_over_channel,
-    send_file_over_channel, sha256_file_hex, sha256_hex, start_lan_server, validate_safe_filename,
+    ApplyOutcome, EntryFlagField, GroupKey, PairingSession, SyncEngine, SyncError, SyncOp,
+    SyncedImageMeta, WireFrame, connect_authenticated, export_recovery_bundle, format_pair_uri,
+    generate_recovery_key, handle_pair_request, import_recovery_bundle, parse_pair_uri,
+    recv_file_from_channel, request_attachment_from_channel, save_verified_file_atomic,
+    send_attachment_over_channel, send_file_over_channel, sha256_file_hex, sha256_hex,
+    start_lan_server, validate_safe_filename,
 };
 
 fn insert_text_entry(
@@ -248,7 +247,7 @@ fn lan_pair_sync_idempotency_delete_wins_lww_revoke_rotate_and_port_release() {
         .unwrap();
     assert!(matches!(first_apply, ApplyOutcome::Applied { .. }));
     let dup_apply = eng_b
-        .apply_incoming_envelope(&mut st_b, &sec_b, &env, "webdav", false, false)
+        .apply_incoming_envelope(&mut st_b, &sec_b, &env, "lan-replay", false, false)
         .unwrap();
     assert_eq!(dup_apply, ApplyOutcome::Duplicate);
     assert_eq!(st_b.count_pending_outbox().unwrap(), 0);
@@ -508,62 +507,6 @@ fn storage_device_and_app_filter_must_match_same_occurrence() {
 }
 
 #[test]
-fn webdav_propfind_xml_and_mock_batch_integrity_and_401() {
-    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/dav/snipark-sync/v1/batches/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/snipark-sync/v1/batches/dev-1/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
-  <d:response><d:href>/dav/snipark-sync/v1/batches/dev-1/b1.enc.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
-</d:multistatus>"#;
-    assert_eq!(
-        parse_webdav_propfind_names(xml, true).unwrap(),
-        vec!["dev-1"]
-    );
-    assert_eq!(
-        parse_webdav_propfind_names(xml, false).unwrap(),
-        vec!["b1.enc.json"]
-    );
-
-    let batch = SyncBatch::new("b-1".into(), "dev-1".into(), vec![]).unwrap();
-    let mut tampered = batch.clone();
-    tampered.device_id = "dev-evil".into();
-    assert!(tampered.verify_integrity().is_err());
-
-    // Minimal one-shot loopback server returning 401 to verify UnauthorizedRemote mapping.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let srv = thread::spawn(move || {
-        if let Ok((mut sock, _)) = listener.accept() {
-            let mut req_buf = Vec::new();
-            let mut tmp = [0u8; 512];
-            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                match sock.read(&mut tmp) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
-                }
-            }
-            let _ = sock.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
-            let _ = sock.flush();
-        }
-    });
-    let client = WebDavClient::new(
-        format!("http://{addr}"),
-        "snipark-sync".into(),
-        "u".into(),
-        Some("bad".into()),
-    )
-    .unwrap();
-    let res = client.test_connection("dev-1");
-    assert!(
-        matches!(res, Err(SyncError::UnauthorizedRemote { status: 401, .. })),
-        "expected UnauthorizedRemote(401), got {res:?}"
-    );
-    let _ = srv.join();
-}
-
-#[test]
 fn lan_chunked_file_transfer_and_sealed_attachment_loopback() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
@@ -728,4 +671,116 @@ fn lan_chunked_file_transfer_and_sealed_attachment_loopback() {
     );
 
     srv.stop();
+}
+
+#[test]
+fn lan_category_upsert_membership_and_delete_sync() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut st_a = Storage::open(dir_a.path()).unwrap();
+    let mut st_b = Storage::open(dir_b.path()).unwrap();
+    let sec_a = MemorySecretStore::default();
+    let sec_b = MemorySecretStore::default();
+
+    let eng_a = SyncEngine::load_or_init(&mut st_a, &sec_a, "Desk A".into()).unwrap();
+    let mut eng_b = SyncEngine::load_or_init(&mut st_b, &sec_b, "Desk B".into()).unwrap();
+    let gk = eng_a.active_group_key().unwrap().clone();
+    eng_b
+        .install_group_key(&mut st_b, &sec_b, gk, true)
+        .unwrap();
+
+    // Create entry + custom category on A and sync both + membership to B.
+    let eid = insert_text_entry(&mut st_a, "category synced payload", false, None).unwrap();
+    let entry = st_a.get_entry(&eid).unwrap().unwrap();
+    let cat = Category {
+        id: "cat-lan-work".into(),
+        name: "Work".into(),
+        color_hex: "#2563EB".into(),
+        icon_name: "tag".into(),
+        sort_order: 1,
+        hidden: false,
+        is_system: false,
+    };
+    st_a.upsert_category_direct(&cat).unwrap();
+    st_a.add_entry_to_category(&eid, &cat.id).unwrap();
+
+    let payload = eng_a.build_entry_payload(&st_a, &entry, false).unwrap();
+    let env_entry = eng_a
+        .encrypt_and_enqueue_op(&mut st_a, &eid.0, &SyncOp::UpsertEntry(Box::new(payload)))
+        .unwrap();
+    let env_cat = eng_a
+        .encrypt_and_enqueue_op(&mut st_a, &cat.id, &SyncOp::UpsertCategory(cat.clone()))
+        .unwrap();
+    let env_rel = eng_a
+        .encrypt_and_enqueue_op(
+            &mut st_a,
+            &eid.0,
+            &SyncOp::SetEntryCategory {
+                entry_id: eid.0.clone(),
+                category_id: cat.id.clone(),
+                present: true,
+            },
+        )
+        .unwrap();
+
+    for env in [env_entry, env_cat, env_rel] {
+        let outcome = eng_b
+            .apply_incoming_envelope(&mut st_b, &sec_b, &env, "lan", false, false)
+            .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { .. }));
+    }
+
+    let cats_b = st_b.list_custom_categories().unwrap();
+    assert!(cats_b.iter().any(|c| c.id == cat.id && c.name == "Work"));
+    let filtered_b = st_b
+        .query_entries(&EntryQuery {
+            category: CategoryFilter::Custom(cat.id.clone()),
+            ..EntryQuery::default()
+        })
+        .unwrap();
+    assert_eq!(filtered_b.len(), 1);
+    assert_eq!(filtered_b[0].id, eid);
+
+    // Rename category on A -> updates on B.
+    let mut renamed = cat.clone();
+    renamed.name = "Work Projects".into();
+    let env_rename = eng_a
+        .encrypt_and_enqueue_op(&mut st_a, &cat.id, &SyncOp::UpsertCategory(renamed))
+        .unwrap();
+    assert!(matches!(
+        eng_b
+            .apply_incoming_envelope(&mut st_b, &sec_b, &env_rename, "lan", false, false)
+            .unwrap(),
+        ApplyOutcome::Applied { .. }
+    ));
+    assert!(
+        st_b.list_custom_categories()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == cat.id && c.name == "Work Projects")
+    );
+
+    // Delete category on A -> removed on B, while the entry itself stays intact.
+    let env_del = eng_a
+        .encrypt_and_enqueue_op(
+            &mut st_a,
+            &cat.id,
+            &SyncOp::DeleteCategory {
+                category_id: cat.id.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        eng_b
+            .apply_incoming_envelope(&mut st_b, &sec_b, &env_del, "lan", false, false)
+            .unwrap(),
+        ApplyOutcome::Applied { .. }
+    ));
+    assert!(
+        st_b.list_custom_categories()
+            .unwrap()
+            .iter()
+            .all(|c| c.id != cat.id)
+    );
+    assert_eq!(st_b.query_entries(&EntryQuery::default()).unwrap().len(), 1);
 }

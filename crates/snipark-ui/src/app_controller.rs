@@ -356,6 +356,10 @@ impl SniparkAppController {
             let ws_close_for_shot = workspace.clone();
             let sync_flag = sync_store.clone();
             let svc_flag = service.clone();
+            let sync_cat = sync_store.clone();
+            let svc_cat = service.clone();
+            let sync_ecat = sync_store.clone();
+            let svc_ecat = service.clone();
             let sync_del = sync_store.clone();
             let svc_del = service.clone();
             let sync_send = sync_store.clone();
@@ -428,9 +432,7 @@ impl SniparkAppController {
                     Rc::new(
                         move |entry_id: EntryId, field, value: bool, _cx: &mut App| {
                             let settings = svc.settings();
-                            if settings.sync.is_any_channel_enabled()
-                                && !settings.translation.offline_only
-                            {
+                            if settings.sync.lan_enabled && !settings.translation.offline_only {
                                 let ss_t = ss.clone();
                                 std::thread::spawn(move || {
                                     ss_t.on_local_flag_changed(&entry_id, field, value, &settings);
@@ -438,6 +440,34 @@ impl SniparkAppController {
                             }
                         },
                     ) as crate::clipboard::workspace::EntryFlagHostCallback
+                }),
+                on_category_upserted: sync_cat.map(|ss| {
+                    let svc = svc_cat.clone();
+                    Rc::new(move |cat, _cx: &mut App| {
+                        let settings = svc.settings();
+                        if settings.sync.lan_enabled && !settings.translation.offline_only {
+                            let ss_t = ss.clone();
+                            std::thread::spawn(move || {
+                                ss_t.on_local_category_upserted(&cat, &settings);
+                            });
+                        }
+                    }) as crate::clipboard::workspace::CategoryHostCallback
+                }),
+                on_entry_category_changed: sync_ecat.map(|ss| {
+                    let svc = svc_ecat.clone();
+                    Rc::new(
+                        move |entry_id: EntryId, cat_id: String, present: bool, _cx: &mut App| {
+                            let settings = svc.settings();
+                            if settings.sync.lan_enabled && !settings.translation.offline_only {
+                                let ss_t = ss.clone();
+                                std::thread::spawn(move || {
+                                    ss_t.on_local_entry_category_changed(
+                                        &entry_id, &cat_id, present, &settings,
+                                    );
+                                });
+                            }
+                        },
+                    ) as crate::clipboard::workspace::EntryCategoryHostCallback
                 }),
                 on_delete_entry_global: sync_del.map(|ss| {
                     let svc = svc_del.clone();

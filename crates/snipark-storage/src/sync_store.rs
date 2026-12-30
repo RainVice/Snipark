@@ -190,15 +190,6 @@ pub fn ensure_sync_tables(conn: &Connection) -> Result<(), StorageError> {
             created_at TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS sync_remote_batches (
-            channel TEXT NOT NULL,
-            batch_id TEXT NOT NULL,
-            device_id TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            applied_at TEXT NOT NULL,
-            PRIMARY KEY (channel, batch_id)
-        );
-
         CREATE TABLE IF NOT EXISTS sync_file_transfers (
             transfer_id TEXT PRIMARY KEY,
             direction TEXT NOT NULL,
@@ -768,37 +759,6 @@ impl Storage {
             ],
         )?;
         Ok(true)
-    }
-
-    // ---- Remote Batches ----
-
-    pub fn is_remote_batch_applied(
-        &self,
-        channel: &str,
-        batch_id: &str,
-    ) -> Result<bool, StorageError> {
-        let exists: bool = self.conn_ref().query_row(
-            "SELECT COUNT(*) > 0 FROM sync_remote_batches WHERE channel = ?1 AND batch_id = ?2",
-            params![channel, batch_id],
-            |row| row.get(0),
-        )?;
-        Ok(exists)
-    }
-
-    pub fn mark_remote_batch_applied(
-        &mut self,
-        channel: &str,
-        batch_id: &str,
-        device_id: &str,
-        sha256: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), StorageError> {
-        self.conn_ref().execute(
-            "INSERT OR IGNORE INTO sync_remote_batches (channel, batch_id, device_id, sha256, applied_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![channel, batch_id, device_id, sha256, now.to_rfc3339()],
-        )?;
-        Ok(())
     }
 
     // ---- Pending Attachments (thumbnails first, full image on-demand) ----

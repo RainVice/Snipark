@@ -493,15 +493,6 @@ impl Default for CaptureSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteSyncMode {
-    #[default]
-    Disabled,
-    WebDav,
-    SelfHosted,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSettings {
     /// Optional human-readable device name advertised on LAN discovery.
@@ -522,24 +513,6 @@ pub struct SyncSettings {
     /// Whether user explicitly chose "from now on" vs "include existing" on first LAN enable.
     #[serde(default)]
     pub lan_history_choice_made: bool,
-    /// M6 remote sync backend (strictly default Disabled).
-    #[serde(default)]
-    pub remote_mode: RemoteSyncMode,
-    /// Whether enabling remote sync initially backfills existing history (default OFF = from now on).
-    #[serde(default)]
-    pub remote_include_existing: bool,
-    #[serde(default)]
-    pub webdav_url: String,
-    #[serde(default)]
-    pub webdav_username: String,
-    #[serde(default = "default_webdav_folder")]
-    pub webdav_folder: String,
-    #[serde(default = "default_webdav_poll_secs")]
-    pub webdav_poll_secs: u64,
-    #[serde(default)]
-    pub server_url: String,
-    #[serde(default = "default_server_poll_secs")]
-    pub server_poll_secs: u64,
     /// D07 / 11-sync: `is_sensitive` entries never leave device unless explicitly opted in.
     #[serde(default)]
     pub sync_sensitive_items: bool,
@@ -561,18 +534,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_webdav_folder() -> String {
-    "snipark-sync".to_string()
-}
-
-fn default_webdav_poll_secs() -> u64 {
-    60
-}
-
-fn default_server_poll_secs() -> u64 {
-    30
-}
-
 fn default_file_transfer_max_mb() -> u32 {
     100
 }
@@ -586,14 +547,6 @@ impl Default for SyncSettings {
             lan_include_existing: false,
             lan_auto_connect: true,
             lan_history_choice_made: false,
-            remote_mode: RemoteSyncMode::Disabled,
-            remote_include_existing: false,
-            webdav_url: String::new(),
-            webdav_username: String::new(),
-            webdav_folder: default_webdav_folder(),
-            webdav_poll_secs: default_webdav_poll_secs(),
-            server_url: String::new(),
-            server_poll_secs: default_server_poll_secs(),
             sync_sensitive_items: false,
             sync_file_refs: false,
             file_transfer_enabled: false,
@@ -606,17 +559,6 @@ impl Default for SyncSettings {
 impl SyncSettings {
     pub fn clamped(mut self) -> Self {
         self.device_display_name = self.device_display_name.trim().chars().take(64).collect();
-        self.webdav_url = self.webdav_url.trim().trim_end_matches('/').to_string();
-        self.webdav_username = self.webdav_username.trim().to_string();
-        let folder = self.webdav_folder.trim().trim_matches('/').to_string();
-        self.webdav_folder = if folder.is_empty() {
-            default_webdav_folder()
-        } else {
-            folder
-        };
-        self.webdav_poll_secs = self.webdav_poll_secs.clamp(15, 3600);
-        self.server_url = self.server_url.trim().trim_end_matches('/').to_string();
-        self.server_poll_secs = self.server_poll_secs.clamp(5, 3600);
         self.file_transfer_max_mb = self.file_transfer_max_mb.clamp(1, 2048);
         self.file_transfer_save_dir = self
             .file_transfer_save_dir
@@ -626,7 +568,7 @@ impl SyncSettings {
     }
 
     pub fn is_any_channel_enabled(&self) -> bool {
-        self.lan_enabled || self.remote_mode != RemoteSyncMode::Disabled
+        self.lan_enabled
     }
 }
 

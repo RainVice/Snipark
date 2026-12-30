@@ -24,6 +24,6 @@ pub use settings::{
     GIF_MAX_MB_OPTIONS, GIF_MAX_SECS_OPTIONS, GlassEngine, GlassSettings, LanguageSetting,
     MP4_FPS_OPTIONS, MP4_MAX_SECS_OPTIONS, Mp4Quality, OcrEngineChoice, PanelPlacementMode,
     PreviewDisplayMode, PrivacySettings, RecordingFormat, RecordingScale, RecordingSettings,
-    RemoteSyncMode, ResolvedLocale, RetentionLimits, SyncSettings, ThemeMode, TranslationSettings,
+    ResolvedLocale, RetentionLimits, SyncSettings, ThemeMode, TranslationSettings,
     TranslationTargetLanguage,
 };
