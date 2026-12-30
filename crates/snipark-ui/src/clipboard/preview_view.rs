@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -24,6 +26,7 @@ use crate::clipboard::workspace::{
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
+use crate::shared::glass_controls::SegmentRectsMap;
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP, motion_duration_ms, spring_for_motion,
@@ -54,6 +57,7 @@ pub struct PreviewBubbleView {
     cached_entry_key: Option<(EntryId, u64)>,
     cached_file_exists: Vec<bool>,
     cached_image_exists: Option<bool>,
+    segment_rects: SegmentRectsMap,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -118,6 +122,7 @@ impl PreviewBubbleView {
             cached_entry_key: None,
             cached_file_exists: Vec::new(),
             cached_image_exists: None,
+            segment_rects: Rc::new(RefCell::new(HashMap::new())),
             _subscriptions: vec![ws_obs, act_obs, app_obs],
         };
         view.sync_fs_caches(cx);
@@ -334,11 +339,13 @@ impl Render for PreviewBubbleView {
             .child(render_preview_body(PreviewBodyProps {
                 workspace: self.workspace.clone(),
                 theme,
+                is_glass: !is_solid,
                 locale,
                 hide_preview,
                 selected,
                 translation_state,
                 target_language,
+                segment_rects: Some(self.segment_rects.clone()),
                 force_load_id,
                 data_dir: &data_dir,
                 scroll_handle: Some(&self.scroll_handle),
@@ -438,11 +445,13 @@ pub fn content_kind_icon(kind: ContentKind) -> Icon {
 pub struct PreviewBodyProps<'a> {
     pub workspace: Entity<WorkspaceModel>,
     pub theme: ThemeTokens,
+    pub is_glass: bool,
     pub locale: ResolvedLocale,
     pub hide_preview: bool,
     pub selected: Option<Entry>,
     pub translation_state: TranslationViewState,
     pub target_language: TranslationTargetLanguage,
+    pub segment_rects: Option<SegmentRectsMap>,
     pub force_load_id: Option<EntryId>,
     pub data_dir: &'a Path,
     pub scroll_handle: Option<&'a ScrollHandle>,
@@ -457,11 +466,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
     let PreviewBodyProps {
         workspace,
         theme,
+        is_glass,
         locale,
         hide_preview,
         selected,
         translation_state,
         target_language,
+        segment_rects,
         force_load_id,
         data_dir,
         scroll_handle,
@@ -531,14 +542,18 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     provider,
                     locale,
                     theme,
+                    is_glass,
                     "preview-consent",
+                    segment_rects.clone(),
                     on_switch_provider,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
                     locale,
                     theme,
+                    is_glass,
                     "preview-consent",
+                    segment_rects,
                     on_switch_target_lang,
                 ))
                 .child(
@@ -685,14 +700,18 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     provider,
                     locale,
                     theme,
+                    is_glass,
                     "preview-loading",
+                    segment_rects.clone(),
                     on_switch_provider,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
                     locale,
                     theme,
+                    is_glass,
                     "preview-loading",
+                    segment_rects,
                     on_switch_target_lang,
                 ))
                 .child(
@@ -744,6 +763,22 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             let lang_label = localized_lang_name(&target_lang_code, locale);
             let enter_key = format_keycap_label("Enter");
             let esc_key = format_keycap_label("Esc");
+
+            let pill_bg = if is_glass {
+                theme.glass_btn_bg
+            } else {
+                theme.chip_bg
+            };
+            let pill_hover = if is_glass {
+                theme.glass_btn_hover_bg
+            } else {
+                theme.row_hover_bg
+            };
+            let pill_rim = if is_glass {
+                theme.glass_btn_rim
+            } else {
+                gpui::transparent_black()
+            };
 
             let mut scroll_box = div()
                 .id("translated-scroll")
@@ -810,6 +845,11 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                         .py(px(3.0))
                                         .rounded_full()
                                         .bg(theme.accent_solid)
+                                        .when(is_glass, |el| {
+                                            el.border_1()
+                                                .border_color(rgba(0xFFFFFF44))
+                                                .shadow(theme.control_lift_shadow())
+                                        })
                                         .hover(|s| s.opacity(0.90))
                                         .text_size(px(10.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
@@ -841,8 +881,11 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                         .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded_full()
-                                        .bg(theme.chip_bg)
-                                        .hover(|s| s.bg(theme.row_hover_bg))
+                                        .bg(pill_bg)
+                                        .border_1()
+                                        .border_color(pill_rim)
+                                        .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
+                                        .hover(move |s| s.bg(pill_hover))
                                         .text_size(px(10.5))
                                         .text_color(theme.text_primary)
                                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -870,8 +913,11 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                         .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded_full()
-                                        .bg(theme.chip_bg)
-                                        .hover(|s| s.bg(theme.row_hover_bg))
+                                        .bg(pill_bg)
+                                        .border_1()
+                                        .border_color(pill_rim)
+                                        .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
+                                        .hover(move |s| s.bg(pill_hover))
                                         .text_size(px(10.5))
                                         .text_color(theme.text_secondary)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -893,21 +939,25 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .px(px(12.0))
                         .pb(px(6.0))
                         .child(render_provider_switcher_bar(
                             provider,
                             locale,
                             theme,
+                            is_glass,
                             "preview-tr",
+                            segment_rects.clone(),
                             on_switch_provider,
                         ))
                         .child(render_target_lang_switcher_bar(
                             target_language,
                             locale,
                             theme,
+                            is_glass,
                             "preview-tr",
+                            segment_rects,
                             on_switch_target_lang,
                         )),
                 )
@@ -934,14 +984,18 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     provider,
                     locale,
                     theme,
+                    is_glass,
                     "preview-err",
+                    segment_rects.clone(),
                     on_switch_provider,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
                     locale,
                     theme,
+                    is_glass,
                     "preview-err",
+                    segment_rects,
                     on_switch_target_lang,
                 ))
                 .child(
@@ -1025,11 +1079,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             &PreviewBodyProps {
                 workspace,
                 theme,
+                is_glass,
                 locale,
                 hide_preview,
                 selected: None,
                 translation_state: TranslationViewState::Idle,
                 target_language,
+                segment_rects,
                 force_load_id,
                 data_dir,
                 scroll_handle,

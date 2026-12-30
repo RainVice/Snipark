@@ -1,12 +1,16 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnimationExt, AnyElement, App, BoxShadow, Context, Hsla, ObjectFit, RenderImage, SharedString,
-    SpringAnimation, Window, div, img, prelude::*, px, rgb, rgba,
+    AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Hsla, MouseButton, ObjectFit,
+    RenderImage, SharedString, SpringAnimation, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use snipark_domain::{GlassEngine, GlassSettings, Rect, ThemeMode};
 use snipark_platform::{BackdropRgba, capture_own_window_region_rgba};
 
+use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     DockGlassSpec, LENS_SHADOW_PAD, LensSpec, SPRING_GLASS_PRESS, SPRING_SLIDE_CAPSULE,
     SliderBackdropStrip, spring_for_motion, synthesize_dock_glass_surface,
@@ -14,7 +18,8 @@ use crate::shared::liquid_glass::{
 };
 use crate::shared::theme::ThemeTokens;
 use crate::shared::ui_kit::{
-    drop_render_image, raw_window_handle_of, replace_render_image, resolve_adaptive_dark,
+    TrackPillMetric, drop_render_image, raw_window_handle_of, replace_render_image,
+    resolve_adaptive_dark,
 };
 
 /// Resolved Liquid Glass / Solid visual palette for interactive controls (tracks, resting pills,
@@ -204,6 +209,291 @@ pub fn glass_resting_pill(spec: RestingPillSpec<'_>) -> AnyElement {
         )
         .into_any_element()
     }
+}
+
+/// Visual tone for [`glass_action_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassButtonTone {
+    /// Translucent Tahoe Liquid Glass pill button with specular hairline rim and lift shadow.
+    Glass,
+    /// Luminous accent-tinted Liquid Glass primary pill button with crisp white typography.
+    Accent,
+}
+
+/// Renders a macOS 26 Tahoe Liquid Glass pill action button (falling back cleanly to crisp
+/// elevated Solid buttons when `is_glass == false`).
+pub fn glass_action_button<F>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: GlassButtonTone,
+    is_glass: bool,
+    leading_icon: Option<Icon>,
+    theme: ThemeTokens,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let (bg, hover_bg, border, text_color, icon_color) = match (tone, is_glass) {
+        (GlassButtonTone::Glass, true) => (
+            theme.glass_btn_bg,
+            theme.glass_btn_hover_bg,
+            theme.glass_btn_rim,
+            theme.text_primary,
+            theme.text_secondary,
+        ),
+        (GlassButtonTone::Glass, false) => (
+            theme.chip_bg,
+            theme.row_hover_bg,
+            theme.border,
+            theme.text_primary,
+            theme.text_secondary,
+        ),
+        (GlassButtonTone::Accent, true) => {
+            let bg: Hsla = if theme.is_dark {
+                rgba(0x3B82F6D8).into()
+            } else {
+                rgba(0x2563EBD9).into()
+            };
+            let hover: Hsla = if theme.is_dark {
+                rgba(0x60A5FAEC).into()
+            } else {
+                rgba(0x1D4ED8EB).into()
+            };
+            let rim: Hsla = if theme.is_dark {
+                rgba(0xFFFFFF44).into()
+            } else {
+                rgba(0xFFFFFF58).into()
+            };
+            (bg, hover, rim, theme.text_on_accent, theme.text_on_accent)
+        }
+        (GlassButtonTone::Accent, false) => (
+            theme.accent_solid,
+            theme.accent_solid.opacity(0.90),
+            gpui::transparent_black(),
+            theme.text_on_accent,
+            theme.text_on_accent,
+        ),
+    };
+
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .px(px(11.0))
+        .py(px(4.5))
+        .when(is_glass, |el| {
+            el.rounded_full().shadow(theme.control_lift_shadow())
+        })
+        .when(!is_glass, |el| el.rounded(px(7.0)))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(11.5))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(text_color)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .when_some(leading_icon, |el, ic| el.child(icon(ic, 12.0, icon_color)))
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Shared layout metric store backing spring-animated Liquid Glass segmented controls.
+pub type SegmentRectsMap = Rc<RefCell<HashMap<String, Vec<TrackPillMetric>>>>;
+
+/// Single option inside [`render_glass_segmented_control`].
+pub struct GlassSegmentItem {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub active: bool,
+    pub on_select: Box<dyn Fn(&mut App)>,
+}
+
+/// Layout and visual parameters for [`render_glass_segmented_control`].
+pub struct GlassSegmentedSpec<'a> {
+    pub control_id: &'a str,
+    pub height: f32,
+    pub font_size: f32,
+    pub item_px: f32,
+    pub is_glass: bool,
+    pub theme: ThemeTokens,
+    pub rects_cache: Option<SegmentRectsMap>,
+}
+
+/// Renders a compact macOS 26 Tahoe Liquid Glass segmented control: a recessed translucent glass
+/// groove with a hairline specular rim and a floating spring-animated Liquid Glass capsule that
+/// glides smoothly to the active option (shared across OCR Window and Clipboard Preview Bubble).
+pub fn render_glass_segmented_control(
+    spec: GlassSegmentedSpec<'_>,
+    items: Vec<GlassSegmentItem>,
+) -> AnyElement {
+    const TRACK_PAD: f32 = 2.5;
+    let theme = spec.theme;
+    let is_glass = spec.is_glass;
+    let item_h = (spec.height - TRACK_PAD * 2.0).max(18.0);
+    let item_count = items.len();
+    let active_idx = items.iter().position(|item| item.active);
+    let palette = GlassControlPalette::resolve(theme.is_dark, is_glass);
+
+    let measured: Option<Vec<TrackPillMetric>> = spec.rects_cache.as_ref().and_then(|map| {
+        map.borrow()
+            .get(spec.control_id)
+            .filter(|v| v.len() == item_count)
+            .cloned()
+    });
+    let rest_metric =
+        active_idx.and_then(|idx| measured.as_ref().and_then(|v| v.get(idx).copied()));
+    let has_slider = rest_metric.is_some();
+
+    let track_bg: Hsla = if !is_glass {
+        theme.input_bg
+    } else if theme.is_dark {
+        rgba(0x00000050).into()
+    } else {
+        rgba(0x0F172A12).into()
+    };
+    let track_rim: Hsla = if is_glass {
+        theme.settings_glass_rim
+    } else {
+        theme.divider
+    };
+
+    let rest_capsule = rest_metric.map(|metric| {
+        glass_resting_pill(RestingPillSpec {
+            id_prefix: spec.control_id,
+            x: metric.left,
+            width: metric.width,
+            height: item_h,
+            top_offset: 0.0,
+            dragging: false,
+            hide_when_dragging: false,
+            palette: &palette,
+        })
+    });
+
+    let mut items_row = div()
+        .relative()
+        .h(px(item_h))
+        .flex()
+        .items_center()
+        .gap(px(2.0));
+
+    if let Some(cache) = spec.rects_cache {
+        let key_owned = spec.control_id.to_string();
+        items_row = items_row.on_children_prepainted(move |bounds, window, _cx| {
+            if bounds.is_empty() {
+                return;
+            }
+            let origin_x = bounds[0].origin.x.as_f32();
+            let next: Vec<TrackPillMetric> = bounds
+                .iter()
+                .map(|b| TrackPillMetric {
+                    left: b.origin.x.as_f32() - origin_x,
+                    width: b.size.width.as_f32(),
+                })
+                .collect();
+            let changed = {
+                let map = cache.borrow();
+                map.get(&key_owned).is_none_or(|prev| {
+                    prev.len() != next.len()
+                        || prev.iter().zip(next.iter()).any(|(a, b)| {
+                            (a.left - b.left).abs() > 0.5 || (a.width - b.width).abs() > 0.5
+                        })
+                })
+            };
+            if changed {
+                cache.borrow_mut().insert(key_owned.clone(), next);
+                window.refresh();
+            }
+        });
+    }
+
+    let pill_bg = palette.pill_bg;
+    let pill_border = palette.pill_border;
+    let hover_bg = theme.row_hover_bg;
+    let text_primary = theme.text_primary;
+    let text_secondary = theme.text_secondary;
+    let font_size = spec.font_size;
+    let item_px = spec.item_px;
+
+    for item in items {
+        let active = item.active;
+        let on_select = item.on_select;
+        items_row = items_row.child(
+            div()
+                .id(item.id)
+                .relative()
+                .cursor_pointer()
+                .h(px(item_h))
+                .px(px(item_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .when(is_glass, |el| el.rounded_full())
+                .when(!is_glass, |el| el.rounded(px(6.0)))
+                .bg(if active && !has_slider {
+                    pill_bg
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(active && !has_slider, |el| {
+                    el.border_1()
+                        .border_color(pill_border)
+                        .shadow(theme.control_lift_shadow())
+                })
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(hover_bg).text_color(text_primary)
+                    }
+                })
+                .text_size(px(font_size))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active { text_primary } else { text_secondary })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_select(cx);
+                })
+                .child(item.label),
+        );
+    }
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .h(px(spec.height))
+        .p(px(TRACK_PAD))
+        .when(is_glass, |el| el.rounded_full())
+        .when(!is_glass, |el| el.rounded(px(8.0)))
+        .bg(track_bg)
+        .border_1()
+        .border_color(track_rim)
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .relative()
+                .h(px(item_h))
+                .flex()
+                .items_center()
+                .when_some(rest_capsule, |el, pill| el.child(pill))
+                .child(items_row),
+        )
+        .into_any_element()
 }
 
 /// Geometry and image specification for [`glass_drag_capsule_layer`] and

@@ -31,7 +31,8 @@ use crate::clipboard::workspace::{
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::keystroke_to_chord;
 use crate::shared::glass_controls::{
-    GlassControlPalette, RestingPillSpec, StripCaptureParams, StripLensSession, glass_resting_pill,
+    GlassControlPalette, RestingPillSpec, SegmentRectsMap, StripCaptureParams, StripLensSession,
+    glass_resting_pill,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
@@ -100,6 +101,7 @@ pub struct MainPanelView {
     cat_drag: Option<ActiveCategoryDrag>,
     next_cat_drag_id: u64,
     pressed_topbar_btn: Option<&'static str>,
+    segment_rects: SegmentRectsMap,
     _subscriptions: Vec<Subscription>,
     _live_glass_task: Task<()>,
 }
@@ -427,6 +429,7 @@ impl MainPanelView {
             cat_drag: None,
             next_cat_drag_id: 0,
             pressed_topbar_btn: None,
+            segment_rects: Rc::new(RefCell::new(std::collections::HashMap::new())),
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
             _live_glass_task: live_glass_task,
         }
@@ -2619,11 +2622,13 @@ impl Render for MainPanelView {
                         .child(render_preview_body(PreviewBodyProps {
                             workspace: self.workspace.clone(),
                             theme,
+                            is_glass: glass_settings.engine != GlassEngine::Solid,
                             locale,
                             hide_preview,
                             selected,
                             translation_state,
                             target_language: translation_target_language,
+                            segment_rects: Some(self.segment_rects.clone()),
                             force_load_id,
                             data_dir: &data_dir,
                             scroll_handle: None,

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Point as GpuiPoint, RenderImage,
-    Size as GpuiSize, Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, prelude::*, px,
+    Size as GpuiSize, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
+    prelude::*, px,
 };
 use snipark_application::{
     AppError, ClipboardService, PasteResult, TargetWindowContext, TranslationSession,
@@ -26,9 +26,9 @@ use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
     BackdropRgba, capture_screen_region_rgba, capture_window_backdrop_downsampled,
     configure_floating_window, display_id_from_work_area, has_accessibility_permission,
-    has_native_liquid_glass, is_any_floating_window_foreground, is_macos, is_windows,
-    native_window_token, position_floating_window, prefers_reduced_motion,
-    prepare_cloaked_floating_window, reveal_floating_window, uses_custom_glass_backdrop,
+    is_any_floating_window_foreground, is_macos, is_windows, native_window_token,
+    position_floating_window, prefers_reduced_motion, prepare_cloaked_floating_window,
+    reveal_floating_window, uses_custom_glass_backdrop,
 };
 use snipark_storage::{EntryQuery, FrequentPhrase, SourceFacet, StorageError};
 
@@ -44,7 +44,9 @@ use crate::shared::liquid_glass::{
 use crate::shared::sync_store::SyncFlagKind;
 use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
 use crate::shared::translation::check_translation_preflight;
-use crate::shared::ui_kit::{drop_render_image, raw_window_handle_of, replace_render_image};
+use crate::shared::ui_kit::{
+    drop_render_image, floating_window_background, raw_window_handle_of, replace_render_image,
+};
 
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
@@ -1586,24 +1588,6 @@ pub fn compute_open_anchor(
     let ax = ((pt.x - panel_rect.origin.x) / w).clamp(0.08, 0.92);
     let ay = ((pt.y - panel_rect.origin.y) / h).clamp(0.08, 0.92);
     (ax, ay)
-}
-
-fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance {
-    if is_windows() {
-        WindowBackgroundAppearance::Transparent
-    } else if is_macos() {
-        if engine == GlassEngine::Solid {
-            WindowBackgroundAppearance::Opaque
-        } else if has_native_liquid_glass() {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Blurred
-        }
-    } else if engine == GlassEngine::Solid {
-        WindowBackgroundAppearance::Opaque
-    } else {
-        WindowBackgroundAppearance::Blurred
-    }
 }
 
 fn probe_preview_side(

@@ -10,6 +10,10 @@ use snipark_translation::{
     FreeMachineTranslator, TranslationError, TranslationRequest, TranslationResponse,
 };
 
+use crate::shared::glass_controls::{
+    GlassButtonTone, GlassSegmentItem, GlassSegmentedSpec, SegmentRectsMap, glass_action_button,
+    render_glass_segmented_control,
+};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::theme::{RADIUS_CARD, ThemeTokens};
 use crate::shared::ui_kit::simple_tooltip;
@@ -85,126 +89,92 @@ pub fn localized_target_lang_short(
     }
 }
 
-/// Compact pill bar allowing users to switch free keyless translation providers in-place
-/// (shared between Clipboard Preview Bubble and OCR Result Window translation pane).
+/// Tahoe Liquid Glass segmented control allowing users to switch free keyless translation
+/// providers in-place with a spring-sliding glass capsule.
 pub fn render_provider_switcher_bar(
     active: TranslationProvider,
     locale: ResolvedLocale,
     theme: ThemeTokens,
+    is_glass: bool,
     id_prefix: &'static str,
+    rects_cache: Option<SegmentRectsMap>,
     on_select: SwitchProviderHandler,
 ) -> AnyElement {
-    let mut row = div().flex().flex_wrap().items_center().gap(px(4.0));
-    for provider in TranslationProvider::ALL {
-        let is_active = provider == active;
-        let cb = Rc::clone(&on_select);
-        let label = localized_provider_name(provider, locale);
-        let pill = div()
-            .id(SharedString::from(format!("{id_prefix}-prov-{provider:?}")))
-            .cursor_pointer()
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded_full()
-            .text_size(px(10.5))
-            .font_weight(if is_active {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
-            .bg(if is_active {
-                theme.accent_solid
-            } else {
-                theme.chip_bg
-            })
-            .text_color(if is_active {
-                theme.text_on_accent
-            } else {
-                theme.text_secondary
-            })
-            .hover(move |s| {
-                if is_active {
-                    s.opacity(0.92)
-                } else {
-                    s.bg(theme.row_hover_bg).text_color(theme.text_primary)
-                }
-            })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                cb(provider, cx);
-            })
-            .child(label);
-        row = row.child(pill);
-    }
-    row.into_any_element()
+    let control_id = format!("{id_prefix}-prov-seg");
+    let items: Vec<GlassSegmentItem> = TranslationProvider::ALL
+        .into_iter()
+        .map(|provider| {
+            let cb = Rc::clone(&on_select);
+            GlassSegmentItem {
+                id: SharedString::from(format!("{id_prefix}-prov-{provider:?}")),
+                label: SharedString::from(localized_provider_name(provider, locale)),
+                active: provider == active,
+                on_select: Box::new(move |cx| cb(provider, cx)),
+            }
+        })
+        .collect();
+
+    div()
+        .flex()
+        .items_center()
+        .child(render_glass_segmented_control(
+            GlassSegmentedSpec {
+                control_id: &control_id,
+                height: 28.0,
+                font_size: 11.0,
+                item_px: 10.0,
+                is_glass,
+                theme,
+                rects_cache,
+            },
+            items,
+        ))
+        .into_any_element()
 }
 
-/// Compact pill bar allowing users to switch target translation language directly inside
-/// the Clipboard Preview Bubble or OCR Result Window without opening Settings.
+/// Tahoe Liquid Glass segmented control allowing users to switch target translation language
+/// directly inside the Clipboard Preview Bubble or OCR Result Window without opening Settings.
 pub fn render_target_lang_switcher_bar(
     active: TranslationTargetLanguage,
     locale: ResolvedLocale,
     theme: ThemeTokens,
+    is_glass: bool,
     id_prefix: &'static str,
+    rects_cache: Option<SegmentRectsMap>,
     on_select: SwitchTargetLangHandler,
 ) -> AnyElement {
-    let mut row =
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .pr(px(2.0))
-                    .child(icon(Icon::Globe, 11.0, theme.text_tertiary)),
-            );
-    for lang in TranslationTargetLanguage::ALL {
-        let is_active = lang == active;
-        let cb = Rc::clone(&on_select);
-        let label = localized_target_lang_short(lang, locale);
-        let pill = div()
-            .id(SharedString::from(format!("{id_prefix}-lang-{lang:?}")))
-            .cursor_pointer()
-            .px(px(7.0))
-            .py(px(2.5))
-            .rounded_full()
-            .border_1()
-            .border_color(if is_active {
-                theme.accent.opacity(0.45)
-            } else {
-                gpui::transparent_black()
-            })
-            .text_size(px(10.5))
-            .font_weight(if is_active {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
-            .bg(if is_active {
-                theme.accent_soft
-            } else {
-                theme.chip_bg
-            })
-            .text_color(if is_active {
-                theme.accent
-            } else {
-                theme.text_secondary
-            })
-            .hover(move |s| {
-                if is_active {
-                    s.opacity(0.92)
-                } else {
-                    s.bg(theme.row_hover_bg).text_color(theme.text_primary)
-                }
-            })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
-                cb(lang, cx);
-            })
-            .child(label);
-        row = row.child(pill);
-    }
-    row.into_any_element()
+    let control_id = format!("{id_prefix}-lang-seg");
+    let items: Vec<GlassSegmentItem> = TranslationTargetLanguage::ALL
+        .into_iter()
+        .map(|lang| {
+            let cb = Rc::clone(&on_select);
+            GlassSegmentItem {
+                id: SharedString::from(format!("{id_prefix}-lang-{lang:?}")),
+                label: SharedString::from(localized_target_lang_short(lang, locale)),
+                active: lang == active,
+                on_select: Box::new(move |cx| cb(lang, cx)),
+            }
+        })
+        .collect();
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(icon(Icon::Globe, 12.0, theme.text_tertiary))
+        .child(render_glass_segmented_control(
+            GlassSegmentedSpec {
+                control_id: &control_id,
+                height: 26.0,
+                font_size: 10.5,
+                item_px: 8.5,
+                is_glass,
+                theme,
+                rects_cache,
+            },
+            items,
+        ))
+        .into_any_element()
 }
 
 /// UI state for lightweight inline translation panels (OCR Result Window).
@@ -341,6 +311,18 @@ pub type ActionHandler = Box<dyn Fn(&mut App)>;
 pub type SwitchProviderHandler = Rc<dyn Fn(TranslationProvider, &mut App) + 'static>;
 pub type SwitchTargetLangHandler = Rc<dyn Fn(TranslationTargetLanguage, &mut App) + 'static>;
 
+/// Visual and layout styling bundle for [`render_inline_translation_card`].
+pub struct InlineTranslationCardStyle {
+    pub active_target: TranslationTargetLanguage,
+    pub locale: ResolvedLocale,
+    pub theme: ThemeTokens,
+    pub is_glass: bool,
+    pub card_bg: Hsla,
+    pub card_border: Hsla,
+    pub id_prefix: &'static str,
+    pub segment_rects: Option<SegmentRectsMap>,
+}
+
 /// Callback bundle for the side-by-side translation pane inside `OcrResultWindowView`.
 pub struct InlineTranslationActions {
     pub on_copy: CopyTextHandler,
@@ -352,23 +334,25 @@ pub struct InlineTranslationActions {
     pub on_close: ActionHandler,
 }
 
-/// Renders a full-height sibling translation card beside the OCR text card without touching the
-/// clipboard. Supports in-place provider switching, target language switching, copy, and collapse.
+/// Renders a full-height sibling Liquid Glass translation card beside the OCR text card without
+/// touching the clipboard. Uses Tahoe Liquid Glass segmented controls and pill buttons.
 pub fn render_inline_translation_card(
     state: &InlineTranslationState,
-    active_target: TranslationTargetLanguage,
-    locale: ResolvedLocale,
-    theme: ThemeTokens,
-    card_bg: Hsla,
-    id_prefix: &'static str,
+    style: InlineTranslationCardStyle,
     actions: InlineTranslationActions,
 ) -> Option<AnyElement> {
-    let border: Hsla = theme.border;
+    let InlineTranslationCardStyle {
+        active_target,
+        locale,
+        theme,
+        is_glass,
+        card_bg,
+        card_border,
+        id_prefix,
+        segment_rects,
+    } = style;
     let text_primary: Hsla = theme.text_primary;
     let text_muted: Hsla = theme.text_secondary;
-    let accent_btn_bg: Hsla = theme.accent_solid;
-    let secondary_btn_bg: Hsla = theme.chip_bg;
-    let secondary_btn_hover: Hsla = theme.row_hover_bg;
 
     let provider = match state {
         InlineTranslationState::Idle => return None,
@@ -408,27 +392,34 @@ pub fn render_inline_translation_card(
         ),
     };
 
+    let close_bg = if is_glass {
+        theme.glass_btn_bg
+    } else {
+        gpui::transparent_black()
+    };
+    let close_rim = if is_glass {
+        theme.glass_btn_rim
+    } else {
+        gpui::transparent_black()
+    };
+    let close_hover = if is_glass {
+        theme.glass_btn_hover_bg
+    } else {
+        theme.row_hover_bg
+    };
+
     let mut header_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
     if let Some(copy_text) = copy_payload {
         let on_copy = actions.on_copy;
-        header_right = header_right.child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-copy-trans")))
-                .px(px(9.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .bg(accent_btn_bg)
-                .hover(|s| s.opacity(0.90))
-                .text_size(px(11.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_on_accent)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    on_copy(copy_text.clone(), cx);
-                })
-                .child(t(locale, TextKey::CaptureCopyTranslation)),
-        );
+        header_right = header_right.child(glass_action_button(
+            SharedString::from(format!("{id_prefix}-copy-trans")),
+            t(locale, TextKey::CaptureCopyTranslation),
+            GlassButtonTone::Accent,
+            is_glass,
+            Some(Icon::Copy),
+            theme,
+            move |_w, cx| on_copy(copy_text.clone(), cx),
+        ));
     }
     header_right = header_right.child(
         div()
@@ -436,11 +427,15 @@ pub fn render_inline_translation_card(
             .w(px(24.0))
             .h(px(24.0))
             .rounded_full()
+            .bg(close_bg)
+            .border_1()
+            .border_color(close_rim)
+            .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .hover(move |s| s.bg(secondary_btn_hover))
+            .hover(move |s| s.bg(close_hover))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 on_close(cx);
@@ -448,7 +443,7 @@ pub fn render_inline_translation_card(
             .tooltip(move |_w, cx| {
                 simple_tooltip(t(locale, TextKey::CaptureCloseTranslation), theme, cx)
             })
-            .child(icon(Icon::Close, 12.5, text_muted)),
+            .child(icon(Icon::Close, 12.0, text_muted)),
     );
 
     let header = div()
@@ -475,19 +470,23 @@ pub fn render_inline_translation_card(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(render_provider_switcher_bar(
             provider,
             locale,
             theme,
+            is_glass,
             id_prefix,
+            segment_rects.clone(),
             on_switch_provider,
         ))
         .child(render_target_lang_switcher_bar(
             active_target,
             locale,
             theme,
+            is_glass,
             id_prefix,
+            segment_rects,
             on_switch_target_lang,
         ));
 
@@ -550,24 +549,19 @@ pub fn render_inline_translation_card(
                         )),
                 )
                 .child(
-                    div().flex().gap(px(6.0)).pt(px(2.0)).child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-consent-ok")))
-                            .px(px(11.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(accent_btn_bg)
-                            .hover(|s| s.opacity(0.90))
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_on_accent)
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                cx.stop_propagation();
-                                on_accept(cx);
-                            })
-                            .child(t(locale, TextKey::PreviewTranslateConsentAccept)),
-                    ),
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .pt(px(2.0))
+                        .child(glass_action_button(
+                            SharedString::from(format!("{id_prefix}-consent-ok")),
+                            t(locale, TextKey::PreviewTranslateConsentAccept),
+                            GlassButtonTone::Accent,
+                            is_glass,
+                            None,
+                            theme,
+                            move |_w, cx| on_accept(cx),
+                        )),
                 )
                 .into_any_element()
         }
@@ -581,46 +575,26 @@ pub fn render_inline_translation_card(
             let on_settings = actions.on_open_settings;
             let mut row = div().flex().flex_wrap().gap(px(6.0));
             if *needs_config {
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-open-settings")))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(accent_btn_bg)
-                        .hover(|s| s.opacity(0.90))
-                        .text_size(px(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_on_accent)
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            on_settings(cx);
-                        })
-                        .child(t(locale, TextKey::PreviewTranslateOpenSettings)),
-                );
+                row = row.child(glass_action_button(
+                    SharedString::from(format!("{id_prefix}-open-settings")),
+                    t(locale, TextKey::PreviewTranslateOpenSettings),
+                    GlassButtonTone::Accent,
+                    is_glass,
+                    Some(Icon::Settings),
+                    theme,
+                    move |_w, cx| on_settings(cx),
+                ));
             }
             if *retryable {
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-retry")))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(secondary_btn_bg)
-                        .border_1()
-                        .border_color(border)
-                        .hover(move |s| s.bg(secondary_btn_hover))
-                        .text_size(px(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(text_primary)
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            on_retry(cx);
-                        })
-                        .child(t(locale, TextKey::PreviewTranslateRetry)),
-                );
+                row = row.child(glass_action_button(
+                    SharedString::from(format!("{id_prefix}-retry")),
+                    t(locale, TextKey::PreviewTranslateRetry),
+                    GlassButtonTone::Glass,
+                    is_glass,
+                    Some(Icon::Refresh),
+                    theme,
+                    move |_w, cx| on_retry(cx),
+                ));
             }
             div()
                 .id(SharedString::from(format!("{id_prefix}-err-scroll")))
@@ -680,7 +654,7 @@ pub fn render_inline_translation_card(
             .rounded(px(RADIUS_CARD))
             .bg(card_bg)
             .border_1()
-            .border_color(border)
+            .border_color(card_border)
             .p(px(12.0))
             .flex()
             .flex_col()

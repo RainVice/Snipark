@@ -1,31 +1,44 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, ObjectFit,
-    Render, RenderImage, SharedString, Window, div, img, prelude::*, px, rgb, rgba,
+    Render, RenderImage, SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
+    rgba,
 };
 use snipark_capture::{OcrResult, PixelBuffer};
 use snipark_domain::{EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t, t_args};
+use snipark_platform::{
+    configure_floating_window, has_native_liquid_glass, uses_custom_glass_backdrop,
+};
 
 use crate::capture::controller::CaptureCoordinator;
-use crate::capture::overlay_view::EDITOR_GLASS_PAD;
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::bgra_to_render_image;
 use crate::shared::glass_controls::{
-    CachedDockGlass, DockSurfaceRequest, GlassControlPalette, resolve_dock_glass_surface,
-    synthetic_fallback_backdrop,
+    GlassButtonTone, GlassControlPalette, SegmentRectsMap, glass_action_button,
 };
 use crate::shared::icons::{Icon, icon};
+use crate::shared::liquid_glass::{
+    GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, WindowGlassSpec,
+    synthesize_realtime_window_glass,
+};
 use crate::shared::theme::{
-    RADIUS_BUBBLE, RADIUS_CARD, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
+    RADIUS_CARD, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_PANEL, RADIUS_ROW, ThemeTokens,
 };
 use crate::shared::translation::{
-    InlineTranslationActions, InlineTranslationState, render_inline_translation_card,
+    InlineTranslationActions, InlineTranslationCardStyle, InlineTranslationState,
+    render_inline_translation_card,
 };
 use crate::shared::ui_kit::{
-    BannerTone, SolidButtonTone, attach_window_drag, drop_render_image, format_keycap_label,
-    simple_tooltip, simple_tooltip_with_shortcut, solid_button, status_banner, subtle_button,
+    BannerTone, LiveGlassFrameKey, LiveGlassFrameRequest, LiveGlassFrameResult, attach_window_drag,
+    capture_and_synthesize_live_frame, drop_render_image, floating_window_background,
+    format_keycap_label, raw_window_handle_of, render_glass_backdrop_outset, replace_render_image,
+    resolve_adaptive_dark, simple_tooltip, simple_tooltip_with_shortcut, status_banner,
 };
 
 const OCR_HEADER_H: f32 = 38.0;
@@ -36,6 +49,8 @@ const OCR_TEXT_SECTION_H: f32 = 360.0;
 const OCR_MIN_ZOOM: f32 = 1.0;
 const OCR_MAX_ZOOM: f32 = 2.5;
 const OCR_ZOOM_STEP: f32 = 0.25;
+
+type FallbackGlassKey = (i32, i32, i32, i32, GlassSettings, bool);
 
 /// Computed logical geometry for the standalone top-image / bottom-text+translation OCR window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,7 +66,7 @@ pub struct OcrWindowLayout {
 /// Computes a centered, monitor-clamped Liquid Glass OCR window with generous room for the
 /// top source image well and side-by-side recognized text + translation panes below.
 pub fn compute_ocr_window_layout(img_w: u32, img_h: u32, mon_logical: Rect) -> OcrWindowLayout {
-    let pad = EDITOR_GLASS_PAD;
+    let pad = GLASS_SHADOW_PAD;
     let max_card_w = (mon_logical.size.width - 64.0).clamp(560.0, 960.0);
     let max_card_h = (mon_logical.size.height - 64.0).clamp(520.0, 860.0);
     let card_w = 820.0f32.clamp(560.0, max_card_w);
@@ -97,29 +112,39 @@ pub struct OcrWindowConfig {
     pub coordinator: Entity<CaptureCoordinator>,
     pub source_image: Arc<PixelBuffer>,
     pub source_ref: Option<(EntryId, u64)>,
-    pub backdrop: Option<Arc<PixelBuffer>>,
+    pub monitor_backdrop: Option<MonitorGlassBackdrop>,
+    pub native_token: Option<usize>,
+    pub capture_excluded: bool,
     pub layout: OcrWindowLayout,
     pub locale: ResolvedLocale,
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
 }
 
-/// Standalone Snipark Liquid Glass OCR result window matching `CaptureOverlayView`'s `editor_only`
-/// studio shell: crisp source image on top (with zoom controls) and scrollable recognized text +
-/// optional inline translation card below.
+/// Standalone real-time Liquid Glass OCR & Translation window matching Snipark's `MainPanelView`
+/// and `SettingsWindowView`: crisp source image on top (with Liquid Glass zoom controls) and
+/// side-by-side translucent glass OCR text + translation cards with spring-animated segmented
+/// controls below.
 pub struct OcrResultWindowView {
     coordinator: Entity<CaptureCoordinator>,
     source_image: Arc<PixelBuffer>,
     source_ref: Option<(EntryId, u64)>,
     source_tex: Option<Arc<RenderImage>>,
-    backdrop: Option<Arc<PixelBuffer>>,
-    shell_glass: CachedDockGlass,
+    monitor_backdrop: Option<MonitorGlassBackdrop>,
+    native_token: Option<usize>,
+    capture_excluded: bool,
+    window_glass_img: Option<Arc<RenderImage>>,
+    resolved_dark: bool,
+    last_live_key: Option<LiveGlassFrameKey>,
+    last_fallback_key: Option<FallbackGlassKey>,
+    live_capture_in_flight: bool,
     layout: OcrWindowLayout,
 
     locale: ResolvedLocale,
     theme_mode: ThemeMode,
     glass: GlassSettings,
     focus_handle: FocusHandle,
+    segment_rects: SegmentRectsMap,
 
     img_zoom: f32,
     ocr_loading: bool,
@@ -127,34 +152,83 @@ pub struct OcrResultWindowView {
     ocr_error: Option<String>,
     copied_flash: bool,
     translation_state: InlineTranslationState,
+
+    _live_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl OcrResultWindowView {
-    pub fn new(config: OcrWindowConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: OcrWindowConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let source_tex = bgra_to_render_image(
             config.source_image.width,
             config.source_image.height,
             config.source_image.to_bgra8(),
         );
-        Self {
+        let initial_dark = ThemeTokens::is_dark_mode(config.theme_mode, window.appearance());
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.refresh_window_glass(window, cx);
+        });
+        let app_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.refresh_window_glass(window, cx);
+            cx.notify();
+        });
+
+        // 20 FPS real-time desktop-penetration Liquid Glass loop on Windows
+        // (`capture_and_synthesize_live_frame` hashes the backdrop and short-circuits static frames).
+        let live_task = if uses_custom_glass_backdrop() {
+            let handle = window.window_handle();
+            Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let still_open = cx
+                        .update_window(handle, |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.spawn_live_capture_step(window, cx);
+                            });
+                        })
+                        .is_ok();
+                    if !still_open {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let mut view = Self {
             coordinator: config.coordinator,
             source_image: config.source_image,
             source_ref: config.source_ref,
             source_tex,
-            backdrop: config.backdrop,
-            shell_glass: CachedDockGlass::default(),
+            monitor_backdrop: config.monitor_backdrop,
+            native_token: config.native_token,
+            capture_excluded: config.capture_excluded,
+            window_glass_img: None,
+            resolved_dark: initial_dark,
+            last_live_key: None,
+            last_fallback_key: None,
+            live_capture_in_flight: false,
             layout: config.layout,
             locale: config.locale,
             theme_mode: config.theme_mode,
             glass: config.glass,
             focus_handle: cx.focus_handle(),
+            segment_rects: Rc::new(RefCell::new(HashMap::new())),
             img_zoom: 1.0,
             ocr_loading: true,
             ocr_result: None,
             ocr_error: None,
             copied_flash: false,
             translation_state: InlineTranslationState::Idle,
-        }
+            _live_task: live_task,
+            _subscriptions: vec![bounds_sub, app_sub],
+        };
+        view.refresh_window_glass(window, cx);
+        view
     }
 
     pub fn sync_appearance(
@@ -162,12 +236,24 @@ impl OcrResultWindowView {
         locale: ResolvedLocale,
         theme_mode: ThemeMode,
         glass: GlassSettings,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let glass_changed = self.glass != glass;
         self.locale = locale;
         self.theme_mode = theme_mode;
         self.glass = glass;
-        self.shell_glass.key = None;
+        self.last_live_key = None;
+        self.last_fallback_key = None;
+        if let Some(win) = window {
+            if glass_changed {
+                win.set_background_appearance(floating_window_background(glass.engine));
+                if let Some(raw) = raw_window_handle_of(win) {
+                    self.capture_excluded = configure_floating_window(raw, false, &glass);
+                }
+            }
+            self.refresh_window_glass(win, cx);
+        }
         cx.notify();
     }
 
@@ -206,54 +292,161 @@ impl OcrResultWindowView {
     }
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._live_task = None;
         drop_render_image(&mut self.source_tex, Some(window), cx);
-        self.shell_glass.release(Some(window), cx);
-        self.backdrop = None;
+        drop_render_image(&mut self.window_glass_img, Some(window), cx);
+        self.monitor_backdrop = None;
+        self.last_live_key = None;
+        self.last_fallback_key = None;
     }
 
-    fn resolve_shell_glass(
-        &mut self,
-        card_w: f32,
-        card_h: f32,
-        os_dark: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (Option<Arc<RenderImage>>, bool) {
-        let fallback_rgba;
-        let (src_rgba, src_w, src_h): (&[u8], u32, u32) = if let Some(b) = self.backdrop.as_deref()
-        {
-            (&b.rgba, b.width, b.height)
-        } else {
-            let dark_hint = match self.theme_mode {
-                ThemeMode::Light => false,
-                ThemeMode::Dark => true,
-                ThemeMode::System => os_dark,
-            };
-            fallback_rgba = synthetic_fallback_backdrop(64, 64, dark_hint);
-            (&fallback_rgba, 64, 64)
+    fn spawn_live_capture_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !uses_custom_glass_backdrop() || self.live_capture_in_flight {
+            return;
+        }
+        let glass = self.glass.clamped();
+        if glass.engine == GlassEngine::Solid || !self.capture_excluded {
+            return;
+        }
+        let Some(window_token) = self.native_token else {
+            return;
         };
-        let win_w = card_w + EDITOR_GLASS_PAD * 2.0;
-        let win_h = card_h + EDITOR_GLASS_PAD * 2.0;
-        resolve_dock_glass_surface(
-            &mut self.shell_glass,
-            DockSurfaceRequest {
-                src_rgba,
-                src_w,
-                src_h,
-                image_rect: Rect::new(0.0, 0.0, win_w, win_h),
-                scale_x: src_w as f32 / win_w.max(1.0),
-                scale_y: src_h as f32 / win_h.max(1.0),
-                ui_rect: Rect::new(EDITOR_GLASS_PAD, EDITOR_GLASS_PAD, card_w, card_h),
-                corner_radius: RADIUS_BUBBLE,
-                shadow_pad: EDITOR_GLASS_PAD,
-                theme_mode: self.theme_mode,
-                os_dark,
-                glass: self.glass.clamped(),
-                scene_rev: 0,
-            },
-            Some(window),
-            cx,
-        )
+        let b = window.bounds();
+        let width = b.size.width.as_f32().max(self.layout.win_rect.size.width);
+        let height = b.size.height.as_f32().max(self.layout.win_rect.size.height);
+        let os_dark = ThemeTokens::is_dark_mode(self.theme_mode, window.appearance());
+        let req = LiveGlassFrameRequest {
+            window_token,
+            width,
+            height,
+            corner_radius: RADIUS_PANEL,
+            shadow_pad: GLASS_SHADOW_PAD,
+            glass,
+            profile: RealtimeGlassProfile::FloatingPanel,
+            theme_mode: self.theme_mode,
+            os_dark,
+            prev_dark: self.resolved_dark,
+            forced_dark: None,
+            extra_flag: false,
+            last_key: self.last_live_key,
+        };
+
+        self.live_capture_in_flight = true;
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let LiveGlassFrameResult {
+                next_dark,
+                image,
+                key,
+            } = cx
+                .background_executor()
+                .spawn(async move { capture_and_synthesize_live_frame(req) })
+                .await;
+
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.live_capture_in_flight = false;
+                    let mut changed = false;
+                    if this.resolved_dark != next_dark {
+                        this.resolved_dark = next_dark;
+                        changed = true;
+                    }
+                    if let Some(new_img) = image {
+                        replace_render_image(
+                            &mut this.window_glass_img,
+                            Some(new_img),
+                            Some(window),
+                            cx,
+                        );
+                        this.last_live_key = key;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_window_glass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let glass = self.glass.clamped();
+        let is_glass = glass.engine != GlassEngine::Solid;
+        let os_dark = ThemeTokens::is_dark_mode(self.theme_mode, window.appearance());
+
+        if !uses_custom_glass_backdrop() || !is_glass {
+            self.resolved_dark = os_dark;
+            if !is_glass {
+                drop_render_image(&mut self.window_glass_img, Some(window), cx);
+                self.last_live_key = None;
+                self.last_fallback_key = None;
+            }
+            return;
+        }
+
+        let b = window.bounds();
+        let win_rect = Rect::new(
+            b.origin.x.as_f32(),
+            b.origin.y.as_f32(),
+            b.size.width.as_f32().max(self.layout.win_rect.size.width),
+            b.size.height.as_f32().max(self.layout.win_rect.size.height),
+        );
+
+        // Always synthesize an immediate first frame from the monitor backdrop so Frame 1 never
+        // flashes solid before the async live penetration capture returns, and smoothly tracks
+        // drags even if `allow_screen_capture` disabled `WDA_EXCLUDEFROMCAPTURE`.
+        if !self.capture_excluded || self.window_glass_img.is_none() {
+            let luma = self
+                .monitor_backdrop
+                .as_ref()
+                .map(|m| m.measure_region_luminance(win_rect));
+            let prev = self
+                .window_glass_img
+                .is_some()
+                .then_some(self.resolved_dark);
+            let desired_dark = resolve_adaptive_dark(self.theme_mode, luma, os_dark, prev);
+            let key: FallbackGlassKey = (
+                win_rect.origin.x.round() as i32,
+                win_rect.origin.y.round() as i32,
+                win_rect.size.width.round() as i32,
+                win_rect.size.height.round() as i32,
+                glass,
+                desired_dark,
+            );
+            if self.last_fallback_key != Some(key) {
+                self.last_fallback_key = Some(key);
+                self.resolved_dark = desired_dark;
+                if let Some(snap) = self.monitor_backdrop.as_ref() {
+                    let next_img = synthesize_realtime_window_glass(
+                        snap,
+                        win_rect,
+                        WindowGlassSpec {
+                            width: win_rect.size.width,
+                            height: win_rect.size.height,
+                            corner_radius: RADIUS_PANEL,
+                            shadow_pad: GLASS_SHADOW_PAD,
+                            is_dark: desired_dark,
+                            settings: glass,
+                            profile: RealtimeGlassProfile::FloatingPanel,
+                        },
+                    );
+                    if next_img.is_some() {
+                        replace_render_image(
+                            &mut self.window_glass_img,
+                            next_img,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+
+        if self.capture_excluded {
+            self.last_live_key = None;
+            self.spawn_live_capture_step(window, cx);
+        }
     }
 
     fn rerun_ocr(&mut self, cx: &mut Context<Self>) {
@@ -390,41 +583,79 @@ impl Focusable for OcrResultWindowView {
 
 impl Drop for OcrResultWindowView {
     fn drop(&mut self) {
+        self._live_task = None;
         self.source_tex = None;
-        self.shell_glass.image = None;
-        self.backdrop = None;
+        self.window_glass_img = None;
+        self.monitor_backdrop = None;
     }
 }
 
 impl Render for OcrResultWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let vp = window.viewport_size();
-        let win_w = f32::from(vp.width).max(self.layout.win_rect.size.width);
-        let win_h = f32::from(vp.height).max(self.layout.win_rect.size.height);
-        let card_w = (win_w - EDITOR_GLASS_PAD * 2.0).max(240.0);
-        let card_h = (win_h - EDITOR_GLASS_PAD * 2.0).max(240.0);
-        let os_dark = ThemeTokens::is_dark_mode(ThemeMode::System, window.appearance());
         let glass = self.glass.clamped();
-        let (shell_glass, shell_dark) =
-            self.resolve_shell_glass(card_w, card_h, os_dark, window, cx);
-
-        let theme = if shell_dark {
-            ThemeTokens::dark()
-        } else {
-            ThemeTokens::light()
-        };
         let is_glass = glass.engine != GlassEngine::Solid;
+        let has_optical_backing = self.window_glass_img.is_some() || has_native_liquid_glass();
+        let theme =
+            if is_glass && (self.window_glass_img.is_some() || self.monitor_backdrop.is_some()) {
+                if self.resolved_dark {
+                    ThemeTokens::dark()
+                } else {
+                    ThemeTokens::light()
+                }
+            } else {
+                ThemeTokens::resolve(self.theme_mode, window.appearance())
+            };
+        let shell_dark = theme.is_dark;
         let pal = GlassControlPalette::resolve(shell_dark, is_glass);
+        let surface_bg = theme.floating_surface_bg(glass.engine, has_optical_backing);
         let locale = self.locale;
+
         let close_tint: Hsla = if shell_dark {
             rgb(0xFCA5A5).into()
         } else {
             rgb(0xDC2626).into()
         };
-        let frame_border = if shell_dark {
-            rgba(0xFFFFFF2E)
+        let card_surface_bg: Hsla = if is_glass {
+            if shell_dark {
+                rgba(0xFFFFFF10).into()
+            } else {
+                rgba(0xFFFFFF46).into()
+            }
         } else {
-            rgba(0x0F172A1E)
+            theme.solid_card_bg
+        };
+        let card_border: Hsla = if is_glass {
+            if shell_dark {
+                rgba(0xFFFFFF24).into()
+            } else {
+                theme.settings_glass_rim
+            }
+        } else {
+            theme.border
+        };
+        let img_well_bg: Hsla = if is_glass {
+            if shell_dark {
+                rgba(0x00000028).into()
+            } else {
+                rgba(0x0F172A0A).into()
+            }
+        } else {
+            pal.track_bg
+        };
+        let glass_btn_bg = if is_glass {
+            theme.glass_btn_bg
+        } else {
+            theme.chip_bg
+        };
+        let glass_btn_hover = if is_glass {
+            theme.glass_btn_hover_bg
+        } else {
+            theme.row_hover_bg
+        };
+        let glass_btn_rim = if is_glass {
+            theme.glass_btn_rim
+        } else {
+            theme.border
         };
 
         let ocr_text = self
@@ -462,47 +693,7 @@ impl Render for OcrResultWindowView {
         let copy_key = format_keycap_label("Ctrl+C");
         let trans_key = format_keycap_label("Ctrl+T");
 
-        // Outer transparent shadow host wrapping the centered Liquid Glass studio card.
-        let mut root = div()
-            .id("ocr-window-root")
-            .relative()
-            .size_full()
-            .bg(gpui::transparent_black())
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::handle_dismiss_action))
-            .on_key_down(cx.listener(Self::handle_key_down));
-
-        let mut shell = div()
-            .absolute()
-            .left(px(EDITOR_GLASS_PAD))
-            .top(px(EDITOR_GLASS_PAD))
-            .w(px(card_w))
-            .h(px(card_h))
-            .rounded(px(RADIUS_BUBBLE))
-            .overflow_hidden()
-            .flex()
-            .flex_col();
-
-        if let Some(glass_img) = shell_glass {
-            shell = shell.child(
-                div()
-                    .absolute()
-                    .left(px(-EDITOR_GLASS_PAD))
-                    .top(px(-EDITOR_GLASS_PAD))
-                    .w(px(card_w + EDITOR_GLASS_PAD * 2.0))
-                    .h(px(card_h + EDITOR_GLASS_PAD * 2.0))
-                    .child(img(glass_img).size_full().object_fit(ObjectFit::Fill)),
-            );
-        } else {
-            shell = shell
-                .bg(theme.solid_card_bg)
-                .border_1()
-                .border_color(theme.border)
-                .shadow(theme.popover_shadow());
-        }
-
-        // 1. Draggable 38px studio header bar (exact match to `cap-editor-header`).
-        let hover_bg = pal.hover_bg;
+        // 1. Draggable 38px Liquid Glass studio header bar.
         let ocr_loading = self.ocr_loading;
         let header = attach_window_drag(
             div()
@@ -537,7 +728,9 @@ impl Render for OcrResultWindowView {
                         .px(px(8.0))
                         .py(px(2.5))
                         .rounded_full()
-                        .bg(pal.track_bg)
+                        .bg(glass_btn_bg)
+                        .border_1()
+                        .border_color(glass_btn_rim)
                         .text_size(px(11.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(pal.ink_primary)
@@ -548,7 +741,7 @@ impl Render for OcrResultWindowView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .flex_shrink_0()
                 .child(
                     div()
@@ -556,13 +749,17 @@ impl Render for OcrResultWindowView {
                         .w(px(26.0))
                         .h(px(26.0))
                         .rounded_full()
+                        .bg(glass_btn_bg)
+                        .border_1()
+                        .border_color(glass_btn_rim)
+                        .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
                         .flex()
                         .items_center()
                         .justify_center()
                         .opacity(if ocr_loading { 0.4 } else { 1.0 })
                         .when(!ocr_loading, |el| {
                             el.cursor_pointer()
-                                .hover(move |st| st.bg(hover_bg))
+                                .hover(move |st| st.bg(glass_btn_hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|v, _, _, cx| v.rerun_ocr(cx)))
                         })
@@ -577,7 +774,11 @@ impl Render for OcrResultWindowView {
                         .w(px(26.0))
                         .h(px(26.0))
                         .rounded_full()
-                        .hover(move |st| st.bg(hover_bg))
+                        .bg(glass_btn_bg)
+                        .border_1()
+                        .border_color(glass_btn_rim)
+                        .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
+                        .hover(move |st| st.bg(glass_btn_hover))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -596,12 +797,7 @@ impl Render for OcrResultWindowView {
                 ),
         );
 
-        // 2. Top source image pane (concentric `RADIUS_IMAGE_INNER` frame + quiet zoom pill).
-        let zoom_pill_bg: Hsla = if shell_dark {
-            rgba(0x0F172AC2).into()
-        } else {
-            rgba(0xFFFFFFDC).into()
-        };
+        // 2. Top source image pane (concentric `RADIUS_IMAGE_INNER` frame + Liquid Glass zoom pill).
         let zoom_btn_hover: Hsla = pal.hover_bg;
         let can_zoom_out = self.img_zoom > OCR_MIN_ZOOM + 0.001;
         let can_zoom_in = self.img_zoom < OCR_MAX_ZOOM - 0.001;
@@ -613,9 +809,9 @@ impl Render for OcrResultWindowView {
             .w_full()
             .h(px(self.layout.img_well_h))
             .rounded(px(RADIUS_IMAGE_INNER))
-            .bg(pal.track_bg)
+            .bg(img_well_bg)
             .border_1()
-            .border_color(frame_border)
+            .border_color(card_border)
             .overflow_hidden()
             .flex()
             .items_center()
@@ -649,7 +845,7 @@ impl Render for OcrResultWindowView {
             }
         }
 
-        // Quiet floating zoom pill inside bottom-right of image well.
+        // Floating Liquid Glass zoom pill inside bottom-right of image well.
         img_well = img_well.child(
             div()
                 .absolute()
@@ -661,9 +857,10 @@ impl Render for OcrResultWindowView {
                 .px(px(3.0))
                 .py(px(2.0))
                 .rounded_full()
-                .bg(zoom_pill_bg)
+                .bg(glass_btn_bg)
                 .border_1()
-                .border_color(frame_border)
+                .border_color(glass_btn_rim)
+                .when(is_glass, |el| el.shadow(theme.control_lift_shadow()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -735,16 +932,7 @@ impl Render for OcrResultWindowView {
                 ),
         );
 
-        // 3. Bottom recognized text & optional translation card (`RADIUS_CARD`).
-        let card_surface_bg: Hsla = if is_glass {
-            if shell_dark {
-                rgba(0xFFFFFF10).into()
-            } else {
-                rgba(0xFFFFFF8C).into()
-            }
-        } else {
-            theme.solid_panel_bg
-        };
+        // 3. Bottom translucent Liquid Glass cards: left OCR text + right side-by-side translation.
         let weak_copy = cx.entity().downgrade();
         let weak_trans = cx.entity().downgrade();
         let weak_retry = cx.entity().downgrade();
@@ -772,7 +960,7 @@ impl Render for OcrResultWindowView {
             .rounded(px(RADIUS_CARD))
             .bg(card_surface_bg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(card_border)
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -818,12 +1006,12 @@ impl Render for OcrResultWindowView {
                             .gap(px(6.0))
                             .flex_shrink_0()
                             .when(has_text && !ocr_loading, |el| {
-                                el.child(subtle_button(
+                                el.child(glass_action_button(
                                     "ocr-win-translate",
                                     t(locale, TextKey::CaptureActionTranslate),
-                                    true,
+                                    GlassButtonTone::Glass,
+                                    is_glass,
                                     Some(Icon::Languages),
-                                    Some(theme.border),
                                     theme,
                                     move |_w, cx| {
                                         let txt = text_for_trans.clone();
@@ -832,7 +1020,7 @@ impl Render for OcrResultWindowView {
                                         });
                                     },
                                 ))
-                                .child(solid_button(
+                                .child(glass_action_button(
                                     "ocr-win-copy",
                                     t(
                                         locale,
@@ -842,8 +1030,8 @@ impl Render for OcrResultWindowView {
                                             TextKey::CaptureActionCopy
                                         },
                                     ),
-                                    SolidButtonTone::Primary,
-                                    true,
+                                    GlassButtonTone::Accent,
+                                    is_glass,
                                     Some(if copied_flash {
                                         Icon::Check
                                     } else {
@@ -894,12 +1082,12 @@ impl Render for OcrResultWindowView {
                     .justify_center()
                     .gap(px(10.0))
                     .child(status_banner(BannerTone::Error, err_msg, theme, None))
-                    .child(subtle_button(
+                    .child(glass_action_button(
                         "ocr-win-retry",
                         t(locale, TextKey::CaptureOcrRetry),
-                        true,
+                        GlassButtonTone::Glass,
+                        is_glass,
                         Some(Icon::Refresh),
-                        Some(theme.border),
                         theme,
                         move |_w, cx| {
                             let _ = weak_retry.update(cx, |v, cx| v.rerun_ocr(cx));
@@ -962,11 +1150,16 @@ impl Render for OcrResultWindowView {
             let weak_tr_close = cx.entity().downgrade();
             render_inline_translation_card(
                 &self.translation_state,
-                active_target,
-                locale,
-                theme,
-                card_surface_bg,
-                "ocr-win-tr",
+                InlineTranslationCardStyle {
+                    active_target,
+                    locale,
+                    theme,
+                    is_glass,
+                    card_bg: card_surface_bg,
+                    card_border,
+                    id_prefix: "ocr-win-tr",
+                    segment_rects: Some(self.segment_rects.clone()),
+                },
                 InlineTranslationActions {
                     on_copy: Box::new(move |txt, cx| {
                         coord_tr_copy.update(cx, |c, cx| {
@@ -1091,22 +1284,57 @@ impl Render for OcrResultWindowView {
                     .child(t(locale, TextKey::OcrWindowLineCopyHint)),
             );
 
-        shell = shell.child(header).child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .px(px(OCR_SIDE_PAD))
-                .flex()
-                .flex_col()
-                .gap(px(OCR_GAP))
-                .child(img_well)
-                .child(bottom_workspace),
-        );
-        shell = shell.child(footer);
+        let shell_card = div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(RADIUS_PANEL))
+            .overflow_hidden()
+            .bg(surface_bg)
+            .when(!is_glass, |el| {
+                el.border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.popover_shadow())
+            })
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(OCR_SIDE_PAD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(OCR_GAP))
+                    .child(img_well)
+                    .child(bottom_workspace),
+            )
+            .child(footer);
 
-        root = root.child(shell);
-        root
+        let glass_shell = div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .children(render_glass_backdrop_outset(
+                self.window_glass_img.clone(),
+                GLASS_SHADOW_PAD,
+            ))
+            .child(shell_card);
+
+        div()
+            .id("ocr-window-root")
+            .relative()
+            .size_full()
+            .p(px(GLASS_SHADOW_PAD))
+            .bg(gpui::transparent_black())
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_dismiss_action))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(glass_shell)
     }
 }
 

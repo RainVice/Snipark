@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnimationExt, AnyElement, AnyView, App, Context, Div, ElementId, Hsla, InteractiveElement,
     MouseButton, ObjectFit, RenderImage, ScrollDelta, SharedString, SpringAnimation, Stateful,
-    Window, WindowControlArea, div, img, prelude::*, px,
+    Window, WindowBackgroundAppearance, WindowControlArea, div, img, prelude::*, px,
 };
 use raw_window_handle::RawWindowHandle;
 use snipark_domain::{GlassEngine, GlassSettings, ThemeMode};
@@ -61,6 +61,26 @@ pub fn raw_window_handle_of(window: &Window) -> Option<RawWindowHandle> {
     raw_window_handle::HasWindowHandle::window_handle(window)
         .ok()
         .map(|h| h.as_raw())
+}
+
+/// Canonical GPUI `WindowBackgroundAppearance` for floating Liquid Glass windows
+/// (`MainPanelView`, `PreviewBubbleView`, `OcrResultWindowView`) across Windows, macOS, and Linux.
+pub fn floating_window_background(engine: GlassEngine) -> WindowBackgroundAppearance {
+    if snipark_platform::is_windows() {
+        WindowBackgroundAppearance::Transparent
+    } else if snipark_platform::is_macos() {
+        if engine == GlassEngine::Solid {
+            WindowBackgroundAppearance::Opaque
+        } else if snipark_platform::has_native_liquid_glass() {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
+    } else if engine == GlassEngine::Solid {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::Blurred
+    }
 }
 
 /// Full-bleed absolute Liquid Glass `RenderImage` backdrop layer (e.g., Settings window).

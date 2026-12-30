@@ -25,12 +25,12 @@ use snipark_domain::{
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
-    configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
-    configure_scroll_hud_window, display_id_from_work_area, force_activate_floating_window,
-    is_macos, is_windows, native_window_token, position_capture_overlay_window_physical,
-    position_floating_window, prepare_cloaked_floating_window, raise_floating_window,
-    request_screen_recording_permission, reveal_floating_window, write_file_ref_to_os_clipboard,
-    write_png_to_os_clipboard,
+    BackdropRgba, configure_capture_overlay_window, configure_floating_window,
+    configure_pin_window, configure_scroll_frame_window, configure_scroll_hud_window,
+    display_id_from_work_area, force_activate_floating_window, is_macos, is_windows,
+    native_window_token, position_capture_overlay_window_physical, position_floating_window,
+    prepare_cloaked_floating_window, raise_floating_window, request_screen_recording_permission,
+    reveal_floating_window, write_file_ref_to_os_clipboard, write_png_to_os_clipboard,
 };
 
 use crate::capture::ocr_window::{OcrResultWindowView, OcrWindowConfig, compute_ocr_window_layout};
@@ -52,10 +52,11 @@ use crate::capture::scroll_runner::{
     PermissionPromptView, PreviewSlot, ScrollWorkerControl, ScrollWorkerLaunch, ToolbarSlot,
     compute_scroll_preview_rect, spawn_scroll_stitch_worker,
 };
+use crate::shared::liquid_glass::MonitorGlassBackdrop;
 use crate::shared::translation::{
     InlineTranslationState, SharedTranslator, format_translation_error,
 };
-use crate::shared::ui_kit::raw_window_handle_of;
+use crate::shared::ui_kit::{floating_window_background, raw_window_handle_of};
 
 pub type StoreImageCallback = Rc<dyn Fn(PixelBuffer, bool, &mut App)>;
 pub type CopyTextCallback = Rc<dyn Fn(String, &mut App)>;
@@ -306,8 +307,14 @@ impl CaptureCoordinator {
             });
         }
         if let Some(ocr_entry) = self.ocr_window.as_ref() {
-            ocr_entry.view.update(cx, |v, cx| {
-                v.sync_appearance(locale, theme_mode, glass, cx);
+            let h = ocr_entry.handle;
+            let view = ocr_entry.view.clone();
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        v.sync_appearance(locale, theme_mode, glass, Some(window), cx);
+                    });
+                });
             });
         }
         if let Some(rec_tb) = self.record_toolbar.as_ref() {
@@ -951,7 +958,17 @@ impl CaptureCoordinator {
             .map(|d| (d.logical_bounds, d.scale_factor.max(1.0)))
             .unwrap_or((Rect::new(0.0, 0.0, 1440.0, 900.0), 1.0));
         let layout = compute_ocr_window_layout(image.width, image.height, mon_logical);
-        let backdrop = Self::crop_monitor_backdrop(active_mon, layout.win_rect);
+        let monitor_backdrop = active_mon.as_ref().and_then(|snap| {
+            MonitorGlassBackdrop::from_backdrop_rgba(
+                snap.logical_bounds,
+                snap.scale_factor.max(1.0),
+                BackdropRgba {
+                    width: snap.image.width,
+                    height: snap.image.height,
+                    rgba: snap.image.rgba.clone(),
+                },
+            )
+        });
 
         if close_overlays {
             self.close_overlay_windows_only(cx);
@@ -974,6 +991,11 @@ impl CaptureCoordinator {
         };
         let defer_show = is_windows() || is_macos();
         let defer_cloak = is_windows();
+        let coord = cx.entity();
+        let locale = self.locale;
+        let theme_mode = self.theme_mode;
+        let glass = self.glass;
+        let src_ref_for_view = source_ref.clone();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -983,20 +1005,18 @@ impl CaptureCoordinator {
             is_movable: true,
             is_resizable: false,
             is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
+            window_background: floating_window_background(glass.engine),
             ..Default::default()
         };
-        let coord = cx.entity();
-        let locale = self.locale;
-        let theme_mode = self.theme_mode;
-        let glass = self.glass;
-        let src_ref_for_view = source_ref.clone();
 
         cx.open_window(options, move |window, cx| {
+            let mut native_token = None;
+            let mut capture_excluded = false;
             if let Some(raw_handle) = raw_window_handle_of(window) {
-                configure_pin_window(raw_handle, 1.0, false);
+                capture_excluded = configure_floating_window(raw_handle, false, &glass);
                 position_floating_window(raw_handle, win_rect, mon_scale);
                 window.bounds_changed(cx);
+                native_token = native_window_token(raw_handle);
                 if defer_cloak {
                     prepare_cloaked_floating_window(raw_handle);
                 }
@@ -1007,12 +1027,15 @@ impl CaptureCoordinator {
                         coordinator: coord.clone(),
                         source_image: source_arc,
                         source_ref: src_ref_for_view,
-                        backdrop,
+                        monitor_backdrop,
+                        native_token,
+                        capture_excluded,
                         layout,
                         locale,
                         theme_mode,
                         glass,
                     },
+                    window,
                     cx,
                 )
             });
