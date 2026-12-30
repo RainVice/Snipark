@@ -12,7 +12,12 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+# Zero security vulnerabilities are ignored (zbus/zvariant advisories RUSTSEC-2026-0724/0740/0741
+# were patched in Cargo.lock). Only non-vulnerability unmaintained notices awaiting a dedicated
+# cross-crate migration may be listed here with an explicit reason.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.46 is marked unmaintained (non-security notice); migration to jiff/time across 8 crates is tracked separately" },
+]
 
 [licenses]
 version = 2
@@ -44,6 +49,8 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Snipark workspace crates are private/unpublished path dependencies; external '*' stays denied.
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
