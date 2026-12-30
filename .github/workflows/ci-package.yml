@@ -26,10 +26,11 @@ jobs:
         with:
           command: check advisories licenses bans sources
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Audit Cargo.lock against RustSec advisories (cargo-audit)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       - name: Check for unused workspace dependencies (cargo-machete)
         uses: bnjbvr/cargo-machete@v0.9.1
