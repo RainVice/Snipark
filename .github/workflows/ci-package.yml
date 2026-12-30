@@ -5,6 +5,16 @@ on:
     branches: ["main", "**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS arm64 runner label (switch pool if macos-latest/macos-26 is congested)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
 
 permissions:
   contents: read
@@ -216,7 +226,7 @@ jobs:
 
   macos-build-and-package:
     name: macOS (arm64) Verify & Package
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
