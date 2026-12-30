@@ -160,6 +160,7 @@ pub struct CaptureSessionConfig {
     pub initial_color: RgbaColor,
     pub initial_stroke: f32,
     pub editor_only: bool,
+    pub recording_mode: bool,
     pub source_entry_ref: Option<(EntryId, u64)>,
 }
 
@@ -175,6 +176,7 @@ pub struct CaptureSessionState {
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
     pub editor_only: bool,
+    pub recording_mode: bool,
     pub source_entry_ref: Option<(EntryId, u64)>,
 
     pub selection: SelectionState,
@@ -238,6 +240,7 @@ impl CaptureSessionState {
             initial_color,
             initial_stroke,
             editor_only,
+            recording_mode,
             source_entry_ref,
         } = cfg;
         let metas: Vec<SessionDisplayMeta> = displays
@@ -293,6 +296,7 @@ impl CaptureSessionState {
             theme_mode,
             glass,
             editor_only,
+            recording_mode: recording_mode && !editor_only,
             source_entry_ref,
             selection,
             hover_snap_stack: Vec::new(),

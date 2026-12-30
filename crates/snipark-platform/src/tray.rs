@@ -17,6 +17,7 @@ pub enum TrayStatus {
 pub enum TrayAction {
     OpenPanel,
     StartScreenshot,
+    StartRecording,
     PinClipboard,
     RestoreClickThroughPins,
     CloseAllPins,
@@ -67,6 +68,7 @@ impl NativeTrayController {
                 let action = match evt.id().as_ref() {
                     "open" => Some(TrayAction::OpenPanel),
                     "screenshot" => Some(TrayAction::StartScreenshot),
+                    "recording" => Some(TrayAction::StartRecording),
                     "pin_clipboard" => Some(TrayAction::PinClipboard),
                     "restore_pins" => Some(TrayAction::RestoreClickThroughPins),
                     "close_pins" => Some(TrayAction::CloseAllPins),
@@ -174,6 +176,12 @@ fn build_tray_menu(locale: ResolvedLocale, status: TrayStatus) -> tray_icon::men
         true,
         None,
     );
+    let recording_item = MenuItem::with_id(
+        "recording",
+        t(locale, TextKey::TrayStartRecording),
+        true,
+        None,
+    );
     let pin_item = MenuItem::with_id(
         "pin_clipboard",
         t(locale, TextKey::TrayPinClipboard),
@@ -196,6 +204,7 @@ fn build_tray_menu(locale: ResolvedLocale, status: TrayStatus) -> tray_icon::men
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&open_item);
     let _ = menu.append(&screenshot_item);
+    let _ = menu.append(&recording_item);
     let _ = menu.append(&pin_item);
     let _ = menu.append(&restore_pins);
     let _ = menu.append(&close_pins);

@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use gpui::{AnyElement, Context, MouseButton, Window, div, prelude::*, px};
 use snipark_domain::{
-    CommandId, KeybindingProfile, ResolvedLocale, TranslationTargetLanguage, current_platform_tag,
+    CommandId, KeybindingProfile, ResolvedLocale, TranslationProvider, TranslationTargetLanguage,
+    current_platform_tag,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{activate_settings_window, is_macos};
@@ -11,7 +12,7 @@ use snipark_storage::ClearRange;
 use crate::shared::event_wake::format_bytes;
 use crate::shared::icons::{Icon, icon};
 use crate::shared::theme::{RADIUS_CHIP, RADIUS_MENU_ITEM, RADIUS_ROW, ThemeTokens};
-use crate::shared::translation::localized_lang_name;
+use crate::shared::translation::{localized_lang_name, localized_provider_name};
 use crate::shared::ui_kit::{
     BannerTone, SolidButtonTone, format_keycap_label, raw_window_handle_of, solid_button,
     status_banner, subtle_button,
@@ -19,13 +20,14 @@ use crate::shared::ui_kit::{
 
 use super::SettingsWindowView;
 use super::controls::{
-    SegmentChoice, SettingsVisualStyle, card_control_row, form_field_row, section_label,
-    segmented_control, setting_card, stat_card_row, toggle_card_row,
+    SegmentChoice, SettingsVisualStyle, card_control_row, section_label, segmented_control,
+    setting_card, stat_card_row, toggle_card_row,
 };
 
-const GLOBAL_HOTKEY_COMMANDS: [(CommandId, bool); 3] = [
+const GLOBAL_HOTKEY_COMMANDS: [(CommandId, bool); 4] = [
     (CommandId::TogglePanel, false),
     (CommandId::StartScreenshot, true),
+    (CommandId::StartRecording, true),
     (CommandId::PinClipboard, true),
 ];
 
@@ -62,14 +64,6 @@ fn format_held_modifiers_label(mods: gpui::Modifiers) -> String {
         parts.push(if mac { "⌘" } else { "Win" });
     }
     if mac { parts.join("") } else { parts.join("+") }
-}
-
-fn is_valid_endpoint_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed.starts_with("https://") || trimmed.starts_with("http://")
 }
 
 impl SettingsWindowView {
@@ -1203,84 +1197,18 @@ impl SettingsWindowView {
             .into_any_element()
     }
 
-    pub(super) fn save_translation_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ep = self.endpoint_input.read(cx).text().trim().to_string();
-        let mdl = self.model_input.read(cx).text().trim().to_string();
-        let key = self.api_key_input.read(cx).text().trim().to_string();
-        let locale = self.config.read(cx).locale;
-
-        if !is_valid_endpoint_url(&ep) {
-            self.set_status_banner(
-                t(locale, TextKey::SettingTranslationInvalidUrl).to_string(),
-                BannerTone::Error,
-                cx,
-            );
-            return;
-        }
-
-        let res = self.config.update(cx, |cfg, cx| {
-            if !key.is_empty() {
-                cfg.service
-                    .save_translation_api_key(&key)
-                    .map_err(|e| cfg.localize_app_error(&e))?;
-            }
-            cfg.update_setting(
-                |s| {
-                    s.translation.endpoint_url = ep;
-                    s.translation.model = mdl;
-                },
-                false,
-                cx,
-            );
-            Ok::<(), String>(())
-        });
-
-        match res {
-            Ok(()) => {
-                if !key.is_empty() {
-                    self.api_key_input
-                        .update(cx, |inp, cx| inp.clear(window, cx));
-                }
-                self.set_status_banner(
-                    t(locale, TextKey::ToastSaved).to_string(),
-                    BannerTone::Success,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.set_status_banner(err, BannerTone::Error, cx);
-            }
-        }
-    }
-
     pub(super) fn run_translation_connection_test(&mut self, cx: &mut Context<Self>) {
         if self.testing_translation {
             return;
         }
-        let ep = self.endpoint_input.read(cx).text().trim().to_string();
-        let mdl = self.model_input.read(cx).text().trim().to_string();
-        let api_key_raw = self.api_key_input.read(cx).text().trim().to_string();
-        let (svc, loc, mut draft) = {
+        let (svc, loc, provider) = {
             let cfg = self.config.read(cx);
             (
                 cfg.service.clone(),
                 cfg.locale,
-                cfg.settings.translation.clone(),
+                cfg.settings.translation.provider,
             )
         };
-
-        if !is_valid_endpoint_url(&ep) {
-            self.set_status_banner(
-                t(loc, TextKey::SettingTranslationInvalidUrl).to_string(),
-                BannerTone::Error,
-                cx,
-            );
-            return;
-        }
-
-        draft.endpoint_url = ep;
-        draft.model = mdl;
-        let api_key_override = (!api_key_raw.is_empty()).then_some(api_key_raw);
 
         self.testing_translation = true;
         self.status_banner = None;
@@ -1290,9 +1218,7 @@ impl SettingsWindowView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    svc.test_translation_connection_draft(&draft, api_key_override.as_deref(), loc)
-                })
+                .spawn(async move { svc.test_translation_connection(provider, loc) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.testing_translation = false;
@@ -1329,25 +1255,42 @@ impl SettingsWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = style.theme;
-        let (ts, has_key) = {
-            let cfg = self.config.read(cx);
-            (
-                cfg.settings.translation.clone(),
-                cfg.service.has_translation_api_key(),
-            )
-        };
-        let ep_draft = self.endpoint_input.read(cx).text().trim().to_string();
-        let mdl_draft = self.model_input.read(cx).text().trim().to_string();
-        let key_draft = self.api_key_input.read(cx).text().trim().to_string();
-        let url_valid = is_valid_endpoint_url(&ep_draft);
-        let is_dirty =
-            ep_draft != ts.endpoint_url || mdl_draft != ts.model || !key_draft.is_empty();
-        let api_key_masked = self.api_key_input.read(cx).is_masked();
+        let ts = self.config.read(cx).settings.translation.clone();
 
         let cfg = self.config.clone();
         let cfg_en = cfg.clone();
         let cfg_off = cfg.clone();
         let cfg_sens = cfg.clone();
+
+        let provider_row = card_control_row(
+            theme,
+            t(locale, TextKey::SettingTranslationProvider),
+            segmented_control(
+                "seg-tr-provider",
+                style,
+                TranslationProvider::ALL
+                    .into_iter()
+                    .map(|prov| {
+                        let cfg_c = cfg.clone();
+                        SegmentChoice {
+                            id: format!("tr-prov-{prov:?}"),
+                            label: localized_provider_name(prov, locale).to_string(),
+                            active: ts.provider == prov,
+                            on_select: Rc::new(move |cx| {
+                                cfg_c.update(cx, |cfg, cx| {
+                                    cfg.update_setting(
+                                        |s| s.translation.provider = prov,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        }
+                    })
+                    .collect(),
+                cx,
+            ),
+        );
 
         let target_row = card_control_row(
             theme,
@@ -1430,75 +1373,28 @@ impl SettingsWindowView {
             ),
         );
 
-        let api_input_for_eye = self.api_key_input.clone();
-        let eye_btn = div()
-            .id("btn-toggle-apikey-mask")
-            .flex_shrink_0()
-            .cursor_pointer()
-            .size(px(30.0))
-            .rounded(px(RADIUS_CHIP))
-            .bg(theme.chip_bg)
+        let notice_row = div()
             .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(theme.row_hover_bg))
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                api_input_for_eye.update(cx, |inp, cx| {
-                    let next = !inp.is_masked();
-                    inp.set_masked(next, cx);
-                });
-            })
-            .child(icon(
-                if api_key_masked {
-                    Icon::Eye
-                } else {
-                    Icon::EyeOff
-                },
-                14.0,
-                theme.text_secondary,
-            ));
-
-        let view_clear_key = cx.entity();
-        let api_trailing = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(eye_btn)
-            .when(has_key, |el| {
-                el.child(subtle_button(
-                    "btn-clear-api-key",
-                    t(locale, TextKey::SettingTranslationClearKey),
-                    true,
-                    Some(Icon::Trash),
-                    Some(theme.danger.opacity(0.28)),
-                    theme,
-                    move |_, cx| {
-                        view_clear_key.update(cx, |this, cx| {
-                            let res = this.config.update(cx, |cfg, cx| {
-                                cfg.service
-                                    .clear_translation_api_key()
-                                    .map(|_| cx.notify())
-                                    .map_err(|e| cfg.localize_app_error(&e))
-                            });
-                            match res {
-                                Ok(()) => this.set_status_banner(
-                                    t(locale, TextKey::SettingTranslationClearKeyDone).to_string(),
-                                    BannerTone::Success,
-                                    cx,
-                                ),
-                                Err(err) => this.set_status_banner(err, BannerTone::Error, cx),
-                            }
-                        });
-                    },
-                ))
-            })
+            .items_start()
+            .gap(px(8.0))
+            .text_size(px(11.5))
+            .line_height(px(17.0))
+            .text_color(theme.text_secondary)
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .child(icon(Icon::Globe, 13.0, theme.accent)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(t(locale, TextKey::SettingTranslationFreeNotice)),
+            )
             .into_any_element();
 
-        let view_save = cx.entity();
         let view_test = cx.entity();
-        let can_test =
-            !self.testing_translation && !ts.offline_only && url_valid && !ep_draft.is_empty();
+        let can_test = !self.testing_translation && !ts.offline_only && ts.enabled;
 
         div()
             .w_full()
@@ -1580,35 +1476,7 @@ impl SettingsWindowView {
                     .opacity(if ts.offline_only { 0.58 } else { 1.0 })
                     .child(setting_card(
                         style,
-                        vec![
-                            target_row,
-                            timeout_row,
-                            form_field_row(
-                                theme,
-                                t(locale, TextKey::SettingTranslationEndpoint),
-                                self.endpoint_input.clone(),
-                                None,
-                                None,
-                                (!url_valid)
-                                    .then(|| t(locale, TextKey::SettingTranslationInvalidUrl)),
-                            ),
-                            form_field_row(
-                                theme,
-                                t(locale, TextKey::SettingTranslationModel),
-                                self.model_input.clone(),
-                                None,
-                                None,
-                                None,
-                            ),
-                            form_field_row(
-                                theme,
-                                t(locale, TextKey::SettingTranslationApiKey),
-                                self.api_key_input.clone(),
-                                Some(api_trailing),
-                                has_key.then(|| t(locale, TextKey::SettingTranslationApiKeySaved)),
-                                None,
-                            ),
-                        ],
+                        vec![provider_row, target_row, timeout_row, notice_row],
                     )),
             )
             .child(
@@ -1618,19 +1486,6 @@ impl SettingsWindowView {
                     .items_center()
                     .gap(px(8.0))
                     .child(solid_button(
-                        "btn-save-translation",
-                        t(locale, TextKey::SettingSave),
-                        SolidButtonTone::Primary,
-                        url_valid,
-                        Some(Icon::Check),
-                        theme,
-                        move |window, cx| {
-                            view_save.update(cx, |this, cx| {
-                                this.save_translation_form(window, cx);
-                            });
-                        },
-                    ))
-                    .child(subtle_button(
                         "btn-test-translation",
                         t(
                             locale,
@@ -1640,17 +1495,16 @@ impl SettingsWindowView {
                                 TextKey::SettingTranslationTestBtn
                             },
                         ),
+                        SolidButtonTone::Primary,
                         can_test,
                         Some(Icon::Languages),
-                        Some(theme.divider),
                         theme,
                         move |_, cx| {
                             view_test.update(cx, |this, cx| {
                                 this.run_translation_connection_test(cx);
                             });
                         },
-                    ))
-                    .when(is_dirty, |el| el.child(unsaved_badge(theme, locale))),
+                    )),
             )
             .into_any_element()
     }

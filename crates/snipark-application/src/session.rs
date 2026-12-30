@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
-use snipark_domain::EntryId;
+use snipark_domain::{EntryId, TranslationProvider};
 use snipark_translation::{TranslationError, TranslationResponse};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -10,19 +10,22 @@ pub enum TranslationViewState {
     #[default]
     Idle,
     NeedsConsent {
-        endpoint: String,
+        provider: TranslationProvider,
     },
     NeedsSensitiveConfirm,
     Loading {
         request_id: String,
+        provider: TranslationProvider,
         target_lang_code: String,
     },
     Translated {
         text: String,
+        provider: TranslationProvider,
         target_lang_code: String,
     },
     Error {
         message: String,
+        provider: TranslationProvider,
         retryable: bool,
     },
 }
@@ -37,9 +40,10 @@ pub struct TranslationSession {
     active_entry_id: Option<EntryId>,
     active_content_version: u64,
     active_request_id: Option<String>,
+    active_provider: TranslationProvider,
     state: TranslationViewState,
-    /// Ephemeral per-session cache keyed by `(entry_id, content_version, target_lang_code)`.
-    cache: HashMap<(EntryId, u64, String), String>,
+    /// Ephemeral per-session cache keyed by `(entry_id, content_version, provider, target_lang_code)`.
+    cache: HashMap<(EntryId, u64, TranslationProvider, String), String>,
 }
 
 impl TranslationSession {
@@ -90,12 +94,14 @@ impl TranslationSession {
         &self,
         entry_id: &EntryId,
         content_version: u64,
+        provider: TranslationProvider,
         target_lang_code: &str,
     ) -> Option<&str> {
         self.cache
             .get(&(
                 entry_id.clone(),
                 content_version,
+                provider,
                 target_lang_code.to_string(),
             ))
             .map(String::as_str)
@@ -110,13 +116,16 @@ impl TranslationSession {
         entry_id: EntryId,
         content_version: u64,
         request_id: String,
+        provider: TranslationProvider,
         target_lang_code: String,
     ) {
         self.active_entry_id = Some(entry_id);
         self.active_content_version = content_version;
         self.active_request_id = Some(request_id.clone());
+        self.active_provider = provider;
         self.state = TranslationViewState::Loading {
             request_id,
+            provider,
             target_lang_code,
         };
     }
@@ -146,12 +155,14 @@ impl TranslationSession {
                     (
                         entry_id.clone(),
                         content_version,
+                        resp.provider,
                         resp.target_lang_code.clone(),
                     ),
                     resp.translated_text.clone(),
                 );
                 self.state = TranslationViewState::Translated {
                     text: resp.translated_text,
+                    provider: resp.provider,
                     target_lang_code: resp.target_lang_code,
                 };
             }
@@ -165,6 +176,7 @@ impl TranslationSession {
                 );
                 self.state = TranslationViewState::Error {
                     message: err.to_string(),
+                    provider: self.active_provider,
                     retryable,
                 };
             }
@@ -184,7 +196,13 @@ mod tests {
         let e1 = EntryId("entry-1".into());
         let e2 = EntryId("entry-2".into());
 
-        session.begin_loading(e1.clone(), 1, "req-1".into(), "zh-CN".into());
+        session.begin_loading(
+            e1.clone(),
+            1,
+            "req-1".into(),
+            TranslationProvider::Bilibili,
+            "zh-CN".into(),
+        );
         // User switches selection to e2 before req-1 arrives
         session.on_selection_changed(Some(e2.clone()), 1);
 
@@ -195,6 +213,7 @@ mod tests {
             "req-1",
             Ok(TranslationResponse {
                 request_id: "req-1".into(),
+                provider: TranslationProvider::Bilibili,
                 translated_text: "旧译文".into(),
                 target_lang_code: "zh-CN".into(),
             }),

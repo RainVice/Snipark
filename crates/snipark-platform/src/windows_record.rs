@@ -10,13 +10,30 @@ use std::time::{Duration, Instant};
 use image::RgbaImage;
 use image::imageops::{FilterType, resize};
 use snipark_capture::{
-    ClickRipple, Mp4RecordingSession, PermissionState, PixelBuffer, RecordingControl,
+    ClickRipple, Mp4RecordingSession, PermissionState, PixelBuffer, PixelRect, RecordingControl,
     RecordingPhase, RecordingSessionConfig, RecordingStopReason, RecordingSummary,
     ScreenRecordingPort, composite_ripples_and_cursor, compute_output_dimensions,
     estimate_mp4_bitrate_bps,
 };
 use snipark_domain::RecordingFormat;
-use windows::Win32::Foundation::POINT;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
@@ -38,9 +55,14 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 
 use crate::win_common::GdiDibCapture;
 
@@ -191,6 +213,402 @@ fn part_path_for(output_path: &Path) -> PathBuf {
     }
 }
 
+/// Computes monitor-local `(crop_x, crop_y, width, height)` if `region` fits completely inside
+/// `monitor_rect`. Returns `None` when the region spans multiple monitors or is empty so the
+/// caller falls back cleanly to multi-monitor GDI virtual-screen capture.
+fn compute_single_monitor_crop(
+    region: PixelRect,
+    monitor_rect: (i32, i32, i32, i32),
+) -> Option<(u32, u32, u32, u32)> {
+    if region.width == 0 || region.height == 0 {
+        return None;
+    }
+    let reg_right = region.x.checked_add(i32::try_from(region.width).ok()?)?;
+    let reg_bottom = region.y.checked_add(i32::try_from(region.height).ok()?)?;
+    let (mon_l, mon_t, mon_r, mon_b) = monitor_rect;
+    if region.x < mon_l || region.y < mon_t || reg_right > mon_r || reg_bottom > mon_b {
+        return None;
+    }
+    let crop_x = u32::try_from(region.x - mon_l).ok()?;
+    let crop_y = u32::try_from(region.y - mon_t).ok()?;
+    Some((crop_x, crop_y, region.width, region.height))
+}
+
+/// Hardware-accelerated Windows Graphics Capture (WGC) + Direct3D 11 region capturer.
+/// Uses GPU-side `CopySubresourceRegion` into a region-sized `D3D11_USAGE_STAGING` texture so
+/// CPU readback transfers ONLY the selected recording area (zero full-monitor CPU copy) and
+/// reuses the last captured frame automatically while the desktop is static.
+struct WgcRegionCapturer {
+    _device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    staging_tex: ID3D11Texture2D,
+    pool_size: SizeInt32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    native_cursor_active: bool,
+    last_frame_bgra: Vec<u8>,
+}
+
+impl WgcRegionCapturer {
+    fn open(region: PixelRect, record_cursor: bool) -> Result<Self, String> {
+        let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        if !supported {
+            return Err("Windows.Graphics.Capture is not supported on this OS".into());
+        }
+
+        let reg_w_i32 = i32::try_from(region.width).map_err(|_| "invalid region width")?;
+        let reg_h_i32 = i32::try_from(region.height).map_err(|_| "invalid region height")?;
+        let query_rc = RECT {
+            left: region.x,
+            top: region.y,
+            right: region.x.saturating_add(reg_w_i32),
+            bottom: region.y.saturating_add(reg_h_i32),
+        };
+
+        // SAFETY: Read-only Win32 monitor lookup for physical recording bounds.
+        let (hmonitor, mon_rect) = unsafe {
+            let hmon = MonitorFromRect(&query_rc, MONITOR_DEFAULTTONULL);
+            if hmon.is_invalid() {
+                return Err("recording region does not intersect any display".into());
+            }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return Err("GetMonitorInfoW failed".into());
+            }
+            (
+                hmon,
+                (
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ),
+            )
+        };
+
+        let Some((crop_x, crop_y, crop_w, crop_h)) = compute_single_monitor_crop(region, mon_rect)
+        else {
+            return Err("recording region spans multiple monitors; falling back to GDI".into());
+        };
+
+        // SAFETY: Creates hardware D3D11 device + WinRT interop device + WGC monitor capture
+        // session strictly on the dedicated MTA/WinRT recording worker thread.
+        unsafe {
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut context_opt: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+            let device = device_opt.ok_or_else(|| "D3D11CreateDevice returned null device")?;
+            let context = context_opt.ok_or_else(|| "D3D11CreateDevice returned null context")?;
+
+            let dxgi_device: IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("cast IDXGIDevice failed: {e}"))?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?;
+            let winrt_device: IDirect3DDevice = inspectable
+                .cast()
+                .map_err(|e| format!("cast IDirect3DDevice failed: {e}"))?;
+
+            let interop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmonitor)
+                .map_err(|e| format!("CreateForMonitor failed: {e}"))?;
+            let item_size = item
+                .Size()
+                .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
+            if item_size.Width <= 0 || item_size.Height <= 0 {
+                return Err("GraphicsCaptureItem returned empty dimensions".into());
+            }
+
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                item_size,
+            )
+            .map_err(|e| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"))?;
+            let session = frame_pool
+                .CreateCaptureSession(&item)
+                .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+
+            // Suppress Windows yellow capture border when supported (Win10 2104+ / Win11).
+            let _ = session.SetIsBorderRequired(false);
+
+            // Configure native OS cursor capture (Win10 2004+ / Win11). If the user explicitly
+            // hid the cursor but the OS lacks `SetIsCursorCaptureEnabled`, fall back to GDI so
+            // cursor hiding still behaves accurately.
+            let native_cursor_active = session.SetIsCursorCaptureEnabled(record_cursor).is_ok();
+            if !record_cursor && !native_cursor_active {
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return Err("OS does not support hiding cursor in WGC; falling back to GDI".into());
+            }
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: crop_w,
+                Height: crop_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+                .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+            let staging_tex =
+                staging_opt.ok_or_else(|| "CreateTexture2D returned null staging texture")?;
+
+            session
+                .StartCapture()
+                .map_err(|e| format!("GraphicsCaptureSession::StartCapture failed: {e}"))?;
+
+            Ok(Self {
+                _device: device,
+                context,
+                winrt_device,
+                _item: item,
+                frame_pool,
+                session,
+                staging_tex,
+                pool_size: item_size,
+                crop_x,
+                crop_y,
+                crop_w,
+                crop_h,
+                native_cursor_active,
+                last_frame_bgra: Vec::new(),
+            })
+        }
+    }
+
+    /// Reads the latest DWM frame via GPU region copy (`CopySubresourceRegion`), or reuses the
+    /// previous frame when the desktop has not changed. Returns `Ok(None)` only before the very
+    /// first WGC frame arrives so the caller can briefly fall back to GDI on tick 0.
+    fn capture_region_bgra(&mut self) -> Result<Option<&[u8]>, String> {
+        let mut latest_frame = None;
+        loop {
+            match self.frame_pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    if let Some(prev) = latest_frame.replace(frame) {
+                        let _ = prev.Close();
+                    }
+                }
+                Err(err) if err.code().0 == 0 => break,
+                Err(err) => return Err(format!("TryGetNextFrame failed: {err}")),
+            }
+        }
+
+        let Some(frame) = latest_frame else {
+            return if self.last_frame_bgra.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(&self.last_frame_bgra))
+            };
+        };
+
+        let copy_res: Result<(), String> = (|| {
+            if let Ok(content_size) = frame.ContentSize()
+                && content_size.Width > 0
+                && content_size.Height > 0
+                && (content_size.Width != self.pool_size.Width
+                    || content_size.Height != self.pool_size.Height)
+            {
+                let _ = self.frame_pool.Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    content_size,
+                );
+                self.pool_size = content_size;
+            }
+
+            let surface = frame
+                .Surface()
+                .map_err(|e| format!("Direct3D11CaptureFrame::Surface failed: {e}"))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface
+                .cast()
+                .map_err(|e| format!("cast IDirect3DDxgiInterfaceAccess failed: {e}"))?;
+
+            // SAFETY: Copies ONLY the cropped recording rectangle on GPU into our region-sized
+            // CPU-readable staging texture, maps it, copies row-by-row honoring `RowPitch`, and
+            // immediately unmaps before releasing the WGC frame.
+            unsafe {
+                let src_tex: ID3D11Texture2D = access
+                    .GetInterface()
+                    .map_err(|e| format!("GetInterface ID3D11Texture2D failed: {e}"))?;
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                src_tex.GetDesc(&mut src_desc);
+                if self.crop_x >= src_desc.Width || self.crop_y >= src_desc.Height {
+                    return Err("WGC capture surface smaller than crop origin".into());
+                }
+                let copy_w = self.crop_w.min(src_desc.Width - self.crop_x);
+                let copy_h = self.crop_h.min(src_desc.Height - self.crop_y);
+                if copy_w == 0 || copy_h == 0 {
+                    return Err("WGC crop region became empty".into());
+                }
+
+                let crop_box = D3D11_BOX {
+                    left: self.crop_x,
+                    top: self.crop_y,
+                    front: 0,
+                    right: self.crop_x + copy_w,
+                    bottom: self.crop_y + copy_h,
+                    back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    &self.staging_tex,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &src_tex,
+                    0,
+                    Some(&crop_box),
+                );
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&self.staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("ID3D11DeviceContext::Map failed: {e}"))?;
+                if mapped.pData.is_null() {
+                    self.context.Unmap(&self.staging_tex, 0);
+                    return Err("D3D11 Map returned null data pointer".into());
+                }
+
+                let dst_stride = (self.crop_w as usize) * 4;
+                let total_bytes = dst_stride * (self.crop_h as usize);
+                if self.last_frame_bgra.len() != total_bytes {
+                    self.last_frame_bgra.resize(total_bytes, 0);
+                }
+                let copy_row_bytes = (copy_w as usize) * 4;
+                let src_pitch = mapped.RowPitch as usize;
+                let src_base = mapped.pData.cast::<u8>();
+                for y in 0..(copy_h as usize) {
+                    let src_row =
+                        std::slice::from_raw_parts(src_base.add(y * src_pitch), copy_row_bytes);
+                    let dst_off = y * dst_stride;
+                    self.last_frame_bgra[dst_off..dst_off + copy_row_bytes]
+                        .copy_from_slice(src_row);
+                }
+
+                self.context.Unmap(&self.staging_tex, 0);
+            }
+            Ok(())
+        })();
+
+        let _ = frame.Close();
+        copy_res?;
+        Ok(Some(&self.last_frame_bgra))
+    }
+}
+
+impl Drop for WgcRegionCapturer {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+struct FramePostProcess<'a> {
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    region_origin: (i32, i32),
+    cursor_phys: Option<(i32, i32)>,
+    draw_cursor: bool,
+    ripples: &'a [ClickRipple],
+    elapsed_ms: u64,
+}
+
+fn prepare_mp4_frame_bgra(bgra_src: &[u8], spec: FramePostProcess<'_>) -> Vec<u8> {
+    if !spec.draw_cursor
+        && spec.ripples.is_empty()
+        && spec.src_w == spec.out_w
+        && spec.src_h == spec.out_h
+    {
+        return bgra_src.to_vec();
+    }
+
+    let mut rgba = vec![0u8; bgra_src.len()];
+    for (dst, src) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(bgra_src.as_chunks::<4>().0.iter())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+
+    if let Ok(mut buf) = PixelBuffer::new(spec.src_w, spec.src_h, rgba) {
+        composite_ripples_and_cursor(
+            &mut buf,
+            spec.region_origin,
+            spec.cursor_phys,
+            spec.draw_cursor,
+            spec.ripples,
+            spec.elapsed_ms,
+        );
+        let scaled = if buf.width != spec.out_w || buf.height != spec.out_h {
+            if let Some(src_img) = RgbaImage::from_raw(buf.width, buf.height, buf.rgba) {
+                resize(&src_img, spec.out_w, spec.out_h, FilterType::Triangle).into_raw()
+            } else {
+                Vec::new()
+            }
+        } else {
+            buf.rgba
+        };
+        let mut out_bgra = vec![0u8; scaled.len()];
+        for (dst, src) in out_bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(scaled.as_chunks::<4>().0.iter())
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        out_bgra
+    } else {
+        bgra_src.to_vec()
+    }
+}
+
 struct WasapiCapture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -301,17 +719,21 @@ impl Drop for WasapiCapture {
 struct ComMfGuard {
     mf_started: bool,
     com_started: bool,
+    ro_started: bool,
 }
 
 impl Drop for ComMfGuard {
     fn drop(&mut self) {
-        // SAFETY: Paired with successful MFStartup / CoInitializeEx on this worker thread.
+        // SAFETY: Paired with successful MFStartup / CoInitializeEx / RoInitialize on this worker thread.
         unsafe {
             if self.mf_started {
                 let _ = MFShutdown();
             }
             if self.com_started {
                 CoUninitialize();
+            }
+            if self.ro_started {
+                RoUninitialize();
             }
         }
     }
@@ -328,12 +750,19 @@ fn run_windows_mp4_session(
     let part_path = part_path_for(&config.output_path);
     let _ = fs::remove_file(&part_path);
 
-    // SAFETY: Initializes MTA COM and Media Foundation strictly for this dedicated worker thread.
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    // SAFETY: Initializes WinRT MTA (which also initializes COM MTA for WASAPI/MF) strictly on
+    // this dedicated worker thread, falling back to CoInitializeEx if WinRT init is unavailable.
+    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+    let com_ok = if ro_ok {
+        false
+    } else {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() }
+    };
     let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() };
     let _guard = ComMfGuard {
         mf_started: mf_ok,
         com_started: com_ok,
+        ro_started: ro_ok,
     };
     if !mf_ok {
         let err = "MFStartup failed".to_string();
@@ -377,6 +806,18 @@ fn run_windows_mp4_session(
                 }
             }
         }
+    };
+
+    let mut wgc_cap = if ro_ok {
+        match WgcRegionCapturer::open(config.region, config.record_cursor) {
+            Ok(cap) => Some(cap),
+            Err(err) => {
+                eprintln!("snipark: WGC+D3D11 init skipped ({err}); using GDI capture fallback");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let mic_cap = if config.record_mic && audio_stream.is_some() {
@@ -494,69 +935,62 @@ fn run_windows_mp4_session(
         prev_lbtn = lbtn;
         ripples.retain(|r| elapsed_ms.saturating_sub(r.start_ms) <= 450);
 
-        if let Some(cap) = GdiDibCapture::capture(
-            config.region.x,
-            config.region.y,
-            config.region.width as i32,
-            config.region.height as i32,
-        ) && let Some(bgra_src) = cap.pixels()
-        {
-            let frame_bgra = if config.record_cursor
-                || !ripples.is_empty()
-                || cap.width as u32 != out_w
-                || cap.height as u32 != out_h
-            {
-                let mut rgba = vec![0u8; bgra_src.len()];
-                for (dst, src) in rgba
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(bgra_src.as_chunks::<4>().0.iter())
-                {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
+        let mut prepared_frame: Option<Vec<u8>> = None;
+        if let Some(wgc) = wgc_cap.as_mut() {
+            let draw_cursor = config.record_cursor && !wgc.native_cursor_active;
+            match wgc.capture_region_bgra() {
+                Ok(Some(bgra_src)) => {
+                    prepared_frame = Some(prepare_mp4_frame_bgra(
+                        bgra_src,
+                        FramePostProcess {
+                            src_w: config.region.width,
+                            src_h: config.region.height,
+                            out_w,
+                            out_h,
+                            region_origin: (config.region.x, config.region.y),
+                            cursor_phys,
+                            draw_cursor,
+                            ripples: &ripples,
+                            elapsed_ms,
+                        },
+                    ));
                 }
-                if let Ok(mut buf) = PixelBuffer::new(cap.width as u32, cap.height as u32, rgba) {
-                    composite_ripples_and_cursor(
-                        &mut buf,
-                        (config.region.x, config.region.y),
-                        cursor_phys,
-                        config.record_cursor,
-                        &ripples,
-                        elapsed_ms,
-                    );
-                    let scaled = if buf.width != out_w || buf.height != out_h {
-                        if let Some(src_img) = RgbaImage::from_raw(buf.width, buf.height, buf.rgba)
-                        {
-                            resize(&src_img, out_w, out_h, FilterType::Triangle).into_raw()
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        buf.rgba
-                    };
-                    let mut out_bgra = vec![0u8; scaled.len()];
-                    for (dst, src) in out_bgra
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(scaled.as_chunks::<4>().0.iter())
-                    {
-                        dst[0] = src[2];
-                        dst[1] = src[1];
-                        dst[2] = src[0];
-                        dst[3] = 255;
-                    }
-                    out_bgra
-                } else {
-                    bgra_src.to_vec()
+                Ok(None) => {
+                    // First WGC frame not yet posted by DWM; use GDI for this tick.
                 }
-            } else {
-                bgra_src.to_vec()
-            };
+                Err(err) => {
+                    eprintln!("snipark: WGC frame read failed ({err}); falling back to GDI");
+                    wgc_cap = None;
+                }
+            }
+        }
 
+        if prepared_frame.is_none()
+            && let Some(cap) = GdiDibCapture::capture(
+                config.region.x,
+                config.region.y,
+                config.region.width as i32,
+                config.region.height as i32,
+            )
+            && let Some(bgra_src) = cap.pixels()
+        {
+            prepared_frame = Some(prepare_mp4_frame_bgra(
+                bgra_src,
+                FramePostProcess {
+                    src_w: cap.width as u32,
+                    src_h: cap.height as u32,
+                    out_w,
+                    out_h,
+                    region_origin: (config.region.x, config.region.y),
+                    cursor_phys,
+                    draw_cursor: config.record_cursor,
+                    ripples: &ripples,
+                    elapsed_ms,
+                },
+            ));
+        }
+
+        if let Some(frame_bgra) = prepared_frame {
             let sample_time_hns = (active_elapsed.as_nanos() / 100) as i64;
             if write_bgra_video_sample(
                 &writer,
@@ -617,6 +1051,7 @@ fn run_windows_mp4_session(
         }
     }
 
+    drop(wgc_cap);
     drop(mic_cap);
     drop(sys_cap);
 
@@ -891,7 +1326,8 @@ fn query_cursor_phys() -> Option<(i32, i32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::part_path_for;
+    use super::{compute_single_monitor_crop, part_path_for};
+    use snipark_capture::PixelRect;
     use std::path::Path;
 
     #[test]
@@ -908,6 +1344,30 @@ mod tests {
             part.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".part.mp4"))
+        );
+    }
+
+    #[test]
+    fn single_monitor_crop_computes_local_offsets_and_rejects_cross_monitor() {
+        // Primary monitor [0, 0, 1920, 1080]
+        assert_eq!(
+            compute_single_monitor_crop(PixelRect::new(100, 200, 640, 360), (0, 0, 1920, 1080)),
+            Some((100, 200, 640, 360))
+        );
+        // Secondary left monitor [-1920, 0, 0, 1080]
+        assert_eq!(
+            compute_single_monitor_crop(PixelRect::new(-1800, 120, 800, 600), (-1920, 0, 0, 1080)),
+            Some((120, 120, 800, 600))
+        );
+        // Spans right edge onto another monitor -> must return None to use GDI fallback
+        assert_eq!(
+            compute_single_monitor_crop(PixelRect::new(1800, 100, 300, 200), (0, 0, 1920, 1080)),
+            None
+        );
+        // Empty region -> None
+        assert_eq!(
+            compute_single_monitor_crop(PixelRect::new(100, 100, 0, 200), (0, 0, 1920, 1080)),
+            None
         );
     }
 }

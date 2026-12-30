@@ -9,14 +9,14 @@ use uuid::Uuid;
 use snipark_domain::{
     AppSettings, Category, ClipboardSnapshot, ContentKind, Entry, EntryId, FileRef, IngestOutcome,
     KeybindingProfile, Representation, RepresentationPayload, ResolvedLocale, RetentionLimits,
-    SourceApp, SourceConfidence, SourceMethod, TranslationSettings, build_summary,
+    SourceApp, SourceConfidence, SourceMethod, TranslationProvider, build_summary,
     classify_representations, compute_payload_hash, current_platform_tag,
 };
 use snipark_storage::{
     ClearRange, EntryQuery, LocalUsageStats, NewCapturedEntry, SecretStore, SourceFacet, Storage,
-    StorageStats, secrets::TRANSLATION_API_KEY_ACCOUNT,
+    StorageStats,
 };
-use snipark_translation::{OpenAiCompatibleTranslator, TranslationRequest, TranslationResponse};
+use snipark_translation::{FreeMachineTranslator, TranslationRequest, TranslationResponse};
 
 use crate::error::AppError;
 use crate::ports::{
@@ -82,7 +82,7 @@ pub struct ClipboardService {
     storage: Mutex<Storage>,
     secrets: Arc<dyn SecretStore>,
     platform: Arc<dyn PlatformClipboardBridge>,
-    translator: OpenAiCompatibleTranslator,
+    translator: FreeMachineTranslator,
     settings_cache: Mutex<AppSettings>,
     self_writes: Mutex<VecDeque<SelfWriteRecord>>,
     last_deleted: Mutex<Option<Entry>>,
@@ -100,7 +100,7 @@ impl ClipboardService {
             storage: Mutex::new(storage),
             secrets,
             platform,
-            translator: OpenAiCompatibleTranslator::new(),
+            translator: FreeMachineTranslator::new(),
             settings_cache: Mutex::new(settings),
             self_writes: Mutex::new(VecDeque::with_capacity(MAX_ECHO_RECORDS)),
             last_deleted: Mutex::new(None),
@@ -112,15 +112,6 @@ impl ClipboardService {
         self.storage.lock().map_err(|_| AppError::LockPoisoned)
     }
 
-    fn translation_api_key(&self) -> Option<String> {
-        self.secrets
-            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
     pub fn platform(&self) -> &Arc<dyn PlatformClipboardBridge> {
         &self.platform
     }
@@ -129,7 +120,7 @@ impl ClipboardService {
         self.secrets.clone()
     }
 
-    pub fn translator(&self) -> OpenAiCompatibleTranslator {
+    pub fn translator(&self) -> FreeMachineTranslator {
         self.translator.clone()
     }
 
@@ -833,63 +824,23 @@ impl ClipboardService {
         Ok(self.storage()?.save_keybindings(profile)?)
     }
 
-    // ---- Secrets & Translation ----
-
-    pub fn save_translation_api_key(&self, api_key: &str) -> Result<(), AppError> {
-        if api_key.trim().is_empty() {
-            self.clear_translation_api_key()
-        } else {
-            self.secrets
-                .set_secret(TRANSLATION_API_KEY_ACCOUNT, api_key.trim())?;
-            Ok(())
-        }
-    }
-
-    pub fn clear_translation_api_key(&self) -> Result<(), AppError> {
-        self.secrets.delete_secret(TRANSLATION_API_KEY_ACCOUNT)?;
-        Ok(())
-    }
-
-    pub fn has_translation_api_key(&self) -> bool {
-        self.translation_api_key().is_some()
-    }
+    // ---- Translation (Free Keyless Providers) ----
 
     pub fn translate_text(&self, req: TranslationRequest) -> Result<TranslationResponse, AppError> {
         let settings = self.settings().translation;
-        let api_key = self.translation_api_key();
-        let resp = self
-            .translator
-            .translate(&settings, api_key.as_deref(), &req)?;
-        Ok(resp)
-    }
-
-    /// Tests connectivity against live unsaved `draft` translation settings, falling back to the
-    /// stored OS secret when `api_key_override` is `None` or blank.
-    pub fn test_translation_connection_draft(
-        &self,
-        draft: &TranslationSettings,
-        api_key_override: Option<&str>,
-        ui_locale: ResolvedLocale,
-    ) -> Result<TranslationResponse, AppError> {
-        let trimmed_override = api_key_override.map(str::trim).filter(|k| !k.is_empty());
-        let stored = if trimmed_override.is_none() {
-            self.translation_api_key()
-        } else {
-            None
-        };
-        let effective_key = trimmed_override.or(stored.as_deref());
-        let resp = self
-            .translator
-            .test_connection(draft, effective_key, ui_locale)?;
+        let resp = self.translator.translate(&settings, &req)?;
         Ok(resp)
     }
 
     pub fn test_translation_connection(
         &self,
+        provider: TranslationProvider,
         ui_locale: ResolvedLocale,
     ) -> Result<TranslationResponse, AppError> {
-        let settings = self.settings().translation;
-        self.test_translation_connection_draft(&settings, None, ui_locale)
+        let mut settings = self.settings().translation;
+        settings.provider = provider;
+        let resp = self.translator.test_connection(&settings, ui_locale)?;
+        Ok(resp)
     }
 
     // ---- Storage Maintenance & Content-Free Diagnostics ----
@@ -1261,7 +1212,11 @@ mod tests {
     #[test]
     fn diagnostic_report_never_contains_clipboard_content_or_secrets() {
         let (_dir, svc) = make_service();
-        svc.save_translation_api_key("sk-super-secret-token-999")
+        svc.secret_store()
+            .set_secret(
+                snipark_storage::secrets::SYNC_RECOVERY_KEY_ACCOUNT,
+                "sync-super-secret-token-999",
+            )
             .unwrap();
         let secret_text = "CONFIDENTIAL_CLIPBOARD_PAYLOAD_XYZ";
         svc.ingest(ClipboardSnapshot {
@@ -1279,7 +1234,7 @@ mod tests {
         let report = svc.export_diagnostic_report().unwrap();
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains(secret_text));
-        assert!(!json.contains("sk-super-secret-token-999"));
+        assert!(!json.contains("sync-super-secret-token-999"));
         assert_eq!(report.entry_count, 1);
     }
 
@@ -1490,41 +1445,16 @@ mod tests {
     }
 
     #[test]
-    fn clear_api_key_and_draft_connection_gates_work() {
+    fn translation_offline_gate_works_for_keyless_providers() {
         let (_dir, svc) = make_service();
-        assert!(!svc.has_translation_api_key());
+        let mut settings = svc.settings();
+        settings.translation.offline_only = true;
+        svc.update_settings(settings, false).unwrap();
 
-        svc.save_translation_api_key("  sk-demo-key  ").unwrap();
-        assert!(svc.has_translation_api_key());
-
-        svc.clear_translation_api_key().unwrap();
-        assert!(!svc.has_translation_api_key());
-
-        let offline_draft = TranslationSettings {
-            offline_only: true,
-            endpoint_url: "https://api.example.com/v1".into(),
-            ..Default::default()
-        };
         assert!(matches!(
-            svc.test_translation_connection_draft(
-                &offline_draft,
-                Some("sk-draft"),
-                ResolvedLocale::ZhCn
-            ),
+            svc.test_translation_connection(TranslationProvider::Bilibili, ResolvedLocale::ZhCn),
             Err(AppError::Translation(
                 snipark_translation::TranslationError::OfflineModeBlocked
-            ))
-        ));
-
-        let empty_draft = TranslationSettings {
-            offline_only: false,
-            endpoint_url: String::new(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            svc.test_translation_connection_draft(&empty_draft, None, ResolvedLocale::EnUs),
-            Err(AppError::Translation(
-                snipark_translation::TranslationError::NotConfigured
             ))
         ));
     }

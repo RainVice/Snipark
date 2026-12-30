@@ -109,7 +109,6 @@ impl SniparkAppController {
         // Shared decoupled translator reused by Capture/Pin OCR without ever touching the clipboard.
         let shared_translator = Arc::new(SharedTranslator::new(
             service.translator(),
-            service.secret_store(),
             initial_translation_cfg,
         ));
 
@@ -135,6 +134,8 @@ impl SniparkAppController {
             let svc_ocr = service.clone();
             let cfg_consent = config_store.clone();
             let tr_consent = shared_translator.clone();
+            let cfg_switch = config_store.clone();
+            let tr_switch = shared_translator.clone();
             let cfg_settings = config_store.clone();
             let ws_toast = workspace.clone();
             let ws_excl = workspace.clone();
@@ -219,6 +220,16 @@ impl SniparkAppController {
                         ts
                     });
                     tr_consent.sync_settings(next_ts);
+                }),
+                on_switch_translation_provider: Rc::new(move |provider, cx| {
+                    let next_ts = cfg_switch.update(cx, |cfg, cx| {
+                        let mut next = cfg.settings.clone();
+                        next.translation.provider = provider;
+                        let ts = next.translation.clone();
+                        cfg.apply_settings(next, false, cx);
+                        ts
+                    });
+                    tr_switch.sync_settings(next_ts);
                 }),
                 on_open_settings: Rc::new(move |cx| {
                     let tab = cfg_settings
@@ -791,6 +802,11 @@ impl SniparkAppController {
                                         &ws_poll, &cap_poll, None, cx,
                                     );
                                 }
+                                GlobalHotkeyAction::StartRecording => {
+                                    launch_recording_after_closing_panel(
+                                        &ws_poll, &cap_poll, None, cx,
+                                    );
+                                }
                                 GlobalHotkeyAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
                                         c.pin_from_os_clipboard(cx);
@@ -813,6 +829,11 @@ impl SniparkAppController {
                                 }
                                 TrayAction::StartScreenshot => {
                                     launch_screenshot_after_closing_panel(
+                                        &ws_poll, &cap_poll, None, cx,
+                                    );
+                                }
+                                TrayAction::StartRecording => {
+                                    launch_recording_after_closing_panel(
                                         &ws_poll, &cap_poll, None, cx,
                                     );
                                 }
@@ -980,6 +1001,33 @@ fn launch_screenshot_after_closing_panel(
         .detach();
     } else {
         capture.update(cx, |c, cx| c.start_screenshot(cx));
+    }
+}
+
+fn launch_recording_after_closing_panel(
+    workspace: &Entity<WorkspaceModel>,
+    capture: &Entity<CaptureCoordinator>,
+    current_window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let was_open = workspace.update(cx, |ws, cx| {
+        let open = ws.panel_window.is_some() || ws.preview_window.is_some();
+        if open || current_window.is_some() {
+            close_panel_and_preview_from(ws, current_window, false, cx);
+        }
+        open
+    });
+    if was_open {
+        let cap_weak = capture.downgrade();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(45))
+                .await;
+            let _ = cap_weak.update(cx, |c, cx| c.start_recording(cx));
+        })
+        .detach();
+    } else {
+        capture.update(cx, |c, cx| c.start_recording(cx));
     }
 }
 

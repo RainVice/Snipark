@@ -1,11 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::Mutex;
 
 use gpui::{AnyElement, App, Hsla, MouseButton, SharedString, div, prelude::*, px};
-use snipark_domain::{ResolvedLocale, TranslationSettings};
+use snipark_domain::{ResolvedLocale, TranslationProvider, TranslationSettings};
 use snipark_i18n::{TextKey, t, t_args};
-use snipark_storage::{SecretStore, secrets::TRANSLATION_API_KEY_ACCOUNT};
 use snipark_translation::{
-    OpenAiCompatibleTranslator, TranslationError, TranslationRequest, TranslationResponse,
+    FreeMachineTranslator, TranslationError, TranslationRequest, TranslationResponse,
 };
 
 use crate::shared::icons::{Icon, icon};
@@ -16,11 +16,11 @@ use crate::shared::theme::ThemeTokens;
 pub enum TranslationPreflight {
     Ready,
     OfflineBlocked(String),
-    NotConfigured(String),
-    NeedsConsent { endpoint: String },
+    Disabled(String),
+    NeedsConsent { provider: TranslationProvider },
 }
 
-/// Evaluates offline/configuration/consent gates in a single place so Clipboard and Capture
+/// Evaluates offline/enabled/consent gates in a single place so Clipboard and Capture
 /// enforce identical privacy & external-transmission guarantees (`doc/10-translation.md`).
 pub fn check_translation_preflight(
     settings: &TranslationSettings,
@@ -31,14 +31,14 @@ pub fn check_translation_preflight(
             t(locale, TextKey::PreviewTranslateOfflineBlocked).to_string(),
         );
     }
-    if !settings.enabled || settings.endpoint_url.trim().is_empty() {
-        return TranslationPreflight::NotConfigured(
+    if !settings.enabled {
+        return TranslationPreflight::Disabled(
             t(locale, TextKey::PreviewTranslateNotConfigured).to_string(),
         );
     }
     if !settings.consent_accepted {
         return TranslationPreflight::NeedsConsent {
-            endpoint: settings.endpoint_url.clone(),
+            provider: settings.provider,
         };
     }
     TranslationPreflight::Ready
@@ -56,23 +56,92 @@ pub fn localized_lang_name(code: &str, locale: ResolvedLocale) -> String {
     }
 }
 
-/// UI state for lightweight inline translation panels (e.g. Screenshot Overlay & Pin Window OCR).
+/// Localized display label for each built-in free keyless translation provider.
+pub fn localized_provider_name(
+    provider: TranslationProvider,
+    locale: ResolvedLocale,
+) -> &'static str {
+    match provider {
+        TranslationProvider::Bilibili => t(locale, TextKey::TranslationProviderBilibili),
+        TranslationProvider::Bing => t(locale, TextKey::TranslationProviderBing),
+        TranslationProvider::Google => t(locale, TextKey::TranslationProviderGoogle),
+        TranslationProvider::MyMemory => t(locale, TextKey::TranslationProviderMyMemory),
+    }
+}
+
+/// Compact pill bar allowing users to switch free keyless translation providers in-place
+/// (shared between Clipboard Preview Bubble and OCR Result Window inline translation card).
+pub fn render_provider_switcher_bar(
+    active: TranslationProvider,
+    locale: ResolvedLocale,
+    theme: ThemeTokens,
+    id_prefix: &'static str,
+    on_select: SwitchProviderHandler,
+) -> AnyElement {
+    let mut row = div().flex().flex_wrap().items_center().gap(px(4.0));
+    for provider in TranslationProvider::ALL {
+        let is_active = provider == active;
+        let cb = Rc::clone(&on_select);
+        let label = localized_provider_name(provider, locale);
+        let pill = div()
+            .id(SharedString::from(format!("{id_prefix}-prov-{provider:?}")))
+            .cursor_pointer()
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded_full()
+            .text_size(px(10.0))
+            .font_weight(if is_active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .bg(if is_active {
+                theme.accent_solid
+            } else {
+                theme.chip_bg
+            })
+            .text_color(if is_active {
+                theme.text_on_accent
+            } else {
+                theme.text_secondary
+            })
+            .hover(move |s| {
+                if is_active {
+                    s.opacity(0.92)
+                } else {
+                    s.bg(theme.row_hover_bg).text_color(theme.text_primary)
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cb(provider, cx);
+            })
+            .child(label);
+        row = row.child(pill);
+    }
+    row.into_any_element()
+}
+
+/// UI state for lightweight inline translation panels (OCR Result Window).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum InlineTranslationState {
     #[default]
     Idle,
     Loading {
+        provider: TranslationProvider,
         target_lang_code: String,
     },
     NeedsConsent {
-        endpoint: String,
+        provider: TranslationProvider,
     },
     Translated {
         text: String,
+        provider: TranslationProvider,
         target_lang_code: String,
     },
     Error {
         message: String,
+        provider: TranslationProvider,
         needs_config: bool,
         retryable: bool,
     },
@@ -89,39 +158,31 @@ pub fn format_translation_error(
             false,
             false,
         ),
-        TranslationError::NotConfigured => (
+        TranslationError::Disabled => (
             t(locale, TextKey::PreviewTranslateNotConfigured).to_string(),
             true,
             false,
         ),
-        TranslationError::AuthFailed
-        | TranslationError::InvalidEndpoint(_)
-        | TranslationError::InsecureEndpoint => (err.to_string(), true, false),
         TranslationError::Timeout
         | TranslationError::Network(_)
         | TranslationError::RateLimited
-        | TranslationError::ProviderError { .. } => (err.to_string(), false, true),
+        | TranslationError::ProviderError { .. }
+        | TranslationError::EmptyResponse => (err.to_string(), false, true),
         other => (other.to_string(), false, false),
     }
 }
 
-/// Decoupled, reusable translation executor shared by Capture/Pin OCR and host coordinators.
+/// Decoupled, reusable free keyless translation executor shared by Capture/OCR and host coordinators.
 /// Never touches clipboard history, OS clipboard, or `WorkspaceModel`.
 pub struct SharedTranslator {
-    translator: OpenAiCompatibleTranslator,
-    secrets: Arc<dyn SecretStore>,
+    translator: FreeMachineTranslator,
     settings: Mutex<TranslationSettings>,
 }
 
 impl SharedTranslator {
-    pub fn new(
-        translator: OpenAiCompatibleTranslator,
-        secrets: Arc<dyn SecretStore>,
-        initial_settings: TranslationSettings,
-    ) -> Self {
+    pub fn new(translator: FreeMachineTranslator, initial_settings: TranslationSettings) -> Self {
         Self {
             translator,
-            secrets,
             settings: Mutex::new(initial_settings),
         }
     }
@@ -150,24 +211,27 @@ impl SharedTranslator {
             TranslationPreflight::OfflineBlocked(message) => (
                 InlineTranslationState::Error {
                     message,
+                    provider: s.provider,
                     needs_config: false,
                     retryable: false,
                 },
                 false,
             ),
-            TranslationPreflight::NotConfigured(message) => (
+            TranslationPreflight::Disabled(message) => (
                 InlineTranslationState::Error {
                     message,
+                    provider: s.provider,
                     needs_config: true,
                     retryable: false,
                 },
                 false,
             ),
-            TranslationPreflight::NeedsConsent { endpoint } => {
-                (InlineTranslationState::NeedsConsent { endpoint }, false)
+            TranslationPreflight::NeedsConsent { provider } => {
+                (InlineTranslationState::NeedsConsent { provider }, false)
             }
             TranslationPreflight::Ready => (
                 InlineTranslationState::Loading {
+                    provider: s.provider,
                     target_lang_code: s.target_language.code(locale).to_string(),
                 },
                 true,
@@ -183,29 +247,25 @@ impl SharedTranslator {
     ) -> Result<TranslationResponse, TranslationError> {
         let settings = self.settings();
         let req = TranslationRequest::new(text, &settings, locale, false, true);
-        let api_key = self
-            .secrets
-            .get_secret(TRANSLATION_API_KEY_ACCOUNT)
-            .ok()
-            .flatten();
-        self.translator
-            .translate(&settings, api_key.as_deref(), &req)
+        self.translator.translate(&settings, &req)
     }
 }
 
 pub type CopyTextHandler = Box<dyn Fn(String, &mut App)>;
 pub type ActionHandler = Box<dyn Fn(&mut App)>;
+pub type SwitchProviderHandler = Rc<dyn Fn(TranslationProvider, &mut App) + 'static>;
 
-/// Callback bundle for the shared inline translation card (`Overlay` & `Pin` OCR panels).
+/// Callback bundle for the shared inline translation card (`OCR Result Window`).
 pub struct InlineTranslationActions {
     pub on_copy: CopyTextHandler,
     pub on_retry: ActionHandler,
     pub on_accept_consent: ActionHandler,
     pub on_open_settings: ActionHandler,
+    pub on_switch_provider: SwitchProviderHandler,
 }
 
 /// Renders an inline translation card directly inside an OCR drawer without touching the clipboard.
-/// Guarantees WCAG AA contrast and interactive hover states across both Light and Dark surfaces.
+/// Guarantees WCAG AA contrast, interactive hover states, and in-place provider switching.
 pub fn render_inline_translation_card(
     state: &InlineTranslationState,
     locale: ResolvedLocale,
@@ -230,9 +290,14 @@ pub fn render_inline_translation_card(
     let secondary_btn_bg: Hsla = theme.chip_bg;
     let secondary_btn_hover: Hsla = theme.row_hover_bg;
 
+    let on_switch = actions.on_switch_provider;
+
     let body = match state {
         InlineTranslationState::Idle => return None,
-        InlineTranslationState::Loading { target_lang_code } => {
+        InlineTranslationState::Loading {
+            provider,
+            target_lang_code,
+        } => {
             let label = if target_lang_code.is_empty() {
                 t(locale, TextKey::CaptureTranslating).to_string()
             } else {
@@ -241,19 +306,33 @@ pub fn render_inline_translation_card(
             };
             div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap(px(6.0))
-                .text_size(px(11.5))
-                .text_color(text_muted)
-                .child(icon(Icon::Sparkles, 12.5, theme.accent))
-                .child(label)
+                .child(render_provider_switcher_bar(
+                    *provider, locale, theme, id_prefix, on_switch,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.5))
+                        .text_color(text_muted)
+                        .child(icon(Icon::Languages, 12.5, theme.accent))
+                        .child(label),
+                )
         }
-        InlineTranslationState::NeedsConsent { endpoint } => {
+        InlineTranslationState::NeedsConsent { provider } => {
             let on_accept = actions.on_accept_consent;
+            let prov_name = localized_provider_name(*provider, locale);
+            let domain = provider.display_domain();
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                .child(render_provider_switcher_bar(
+                    *provider, locale, theme, id_prefix, on_switch,
+                ))
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -269,7 +348,7 @@ pub fn render_inline_translation_card(
                         .child(t_args(
                             locale,
                             TextKey::PreviewTranslateConsentBody,
-                            &[("endpoint", endpoint)],
+                            &[("provider", prov_name), ("domain", domain)],
                         )),
                 )
                 .child(
@@ -295,6 +374,7 @@ pub fn render_inline_translation_card(
         }
         InlineTranslationState::Error {
             message,
+            provider,
             needs_config,
             retryable,
         } => {
@@ -347,6 +427,9 @@ pub fn render_inline_translation_card(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                .child(render_provider_switcher_bar(
+                    *provider, locale, theme, id_prefix, on_switch,
+                ))
                 .child(
                     div()
                         .flex()
@@ -374,6 +457,7 @@ pub fn render_inline_translation_card(
         }
         InlineTranslationState::Translated {
             text,
+            provider,
             target_lang_code,
         } => {
             let on_copy = actions.on_copy;
@@ -403,7 +487,7 @@ pub fn render_inline_translation_card(
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.success)
-                                .child(icon(Icon::Sparkles, 11.5, theme.success))
+                                .child(icon(Icon::Languages, 11.5, theme.success))
                                 .child(div().truncate().child(header_label)),
                         )
                         .child(
@@ -426,6 +510,9 @@ pub fn render_inline_translation_card(
                                 .child(t(locale, TextKey::CaptureCopyTranslation)),
                         ),
                 )
+                .child(render_provider_switcher_bar(
+                    *provider, locale, theme, id_prefix, on_switch,
+                ))
                 .child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-trans-scroll")))
@@ -459,10 +546,9 @@ pub fn render_inline_translation_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snipark_storage::MemorySecretStore;
 
     #[test]
-    fn preflight_gates_enforce_offline_config_and_consent() {
+    fn preflight_gates_enforce_offline_enabled_and_consent() {
         let mut cfg = TranslationSettings {
             offline_only: true,
             ..Default::default()
@@ -476,16 +562,17 @@ mod tests {
         cfg.enabled = false;
         assert!(matches!(
             check_translation_preflight(&cfg, ResolvedLocale::EnUs),
-            TranslationPreflight::NotConfigured(_)
+            TranslationPreflight::Disabled(_)
         ));
 
         cfg.enabled = true;
-        cfg.endpoint_url = "https://api.example.com/v1".into();
         cfg.consent_accepted = false;
-        assert!(matches!(
+        assert_eq!(
             check_translation_preflight(&cfg, ResolvedLocale::EnUs),
-            TranslationPreflight::NeedsConsent { .. }
-        ));
+            TranslationPreflight::NeedsConsent {
+                provider: TranslationProvider::Bilibili,
+            }
+        );
 
         cfg.consent_accepted = true;
         assert_eq!(
@@ -497,17 +584,19 @@ mod tests {
     #[test]
     fn shared_translator_syncs_settings_without_touching_clipboard() {
         let tr = SharedTranslator::new(
-            OpenAiCompatibleTranslator::new(),
-            Arc::new(MemorySecretStore::default()),
-            TranslationSettings::default(),
+            FreeMachineTranslator::new(),
+            TranslationSettings {
+                enabled: false,
+                ..Default::default()
+            },
         );
         assert!(matches!(
             tr.preflight(ResolvedLocale::ZhCn),
-            TranslationPreflight::NotConfigured(_)
+            TranslationPreflight::Disabled(_)
         ));
         let next = TranslationSettings {
             enabled: true,
-            endpoint_url: "https://api.example.com/v1".into(),
+            provider: TranslationProvider::Google,
             consent_accepted: true,
             ..Default::default()
         };
@@ -538,8 +627,7 @@ mod tests {
     #[test]
     fn initial_inline_state_resolves_synchronously_for_non_reentrant_ui_update() {
         let tr = SharedTranslator::new(
-            OpenAiCompatibleTranslator::new(),
-            Arc::new(MemorySecretStore::default()),
+            FreeMachineTranslator::new(),
             TranslationSettings {
                 offline_only: true,
                 ..Default::default()
@@ -558,17 +646,22 @@ mod tests {
 
         tr.sync_settings(TranslationSettings {
             enabled: true,
-            endpoint_url: "https://api.example.com/v1".into(),
+            provider: TranslationProvider::Bing,
             consent_accepted: false,
             ..Default::default()
         });
         let (st, should_spawn) = tr.initial_inline_state(ResolvedLocale::EnUs);
         assert!(!should_spawn);
-        assert!(matches!(st, InlineTranslationState::NeedsConsent { .. }));
+        assert_eq!(
+            st,
+            InlineTranslationState::NeedsConsent {
+                provider: TranslationProvider::Bing,
+            }
+        );
 
         tr.sync_settings(TranslationSettings {
             enabled: true,
-            endpoint_url: "https://api.example.com/v1".into(),
+            provider: TranslationProvider::Bing,
             consent_accepted: true,
             ..Default::default()
         });
@@ -577,6 +670,7 @@ mod tests {
         assert_eq!(
             st,
             InlineTranslationState::Loading {
+                provider: TranslationProvider::Bing,
                 target_lang_code: "en-US".to_string(),
             }
         );

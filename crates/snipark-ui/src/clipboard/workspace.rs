@@ -18,8 +18,8 @@ use snipark_domain::{
     AppSettings, BindingScope, Category, CategoryFilter, CommandId, ContentKind, DomainError,
     Entry, EntryId, GlassEngine, KeybindingProfile, Modifiers, PlacementSide, Point,
     PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory, TextTransform,
-    TransformError, apply_text_transform, current_platform_tag, is_function_key, parse_color,
-    parse_structured_json, preview_unix_timestamp_hint,
+    TransformError, TranslationProvider, apply_text_transform, current_platform_tag,
+    is_function_key, parse_color, parse_structured_json, preview_unix_timestamp_hint,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
@@ -957,6 +957,8 @@ impl WorkspaceModel {
             return;
         };
 
+        let provider = self.settings.translation.provider;
+
         // Resolve source text: Text/Code/Link use plain text; Image entries with M7 attached OCR
         // text translate their recognized text directly (`G07`); plain images without OCR and
         // File entries explain why translation is unavailable.
@@ -971,6 +973,7 @@ impl WorkspaceModel {
                 None => {
                     self.translation.set_state(TranslationViewState::Error {
                         message: t(self.locale, TextKey::PreviewTranslateUnsupportedImage).into(),
+                        provider,
                         retryable: false,
                     });
                     cx.notify();
@@ -981,6 +984,7 @@ impl WorkspaceModel {
             ContentKind::File => {
                 self.translation.set_state(TranslationViewState::Error {
                     message: t(self.locale, TextKey::PreviewTranslateUnsupportedFile).into(),
+                    provider,
                     retryable: false,
                 });
                 cx.notify();
@@ -993,18 +997,19 @@ impl WorkspaceModel {
         let ts = &self.settings.translation;
         match check_translation_preflight(ts, self.locale) {
             crate::shared::translation::TranslationPreflight::OfflineBlocked(message)
-            | crate::shared::translation::TranslationPreflight::NotConfigured(message) => {
+            | crate::shared::translation::TranslationPreflight::Disabled(message) => {
                 self.translation.set_state(TranslationViewState::Error {
                     message,
+                    provider,
                     retryable: false,
                 });
                 cx.notify();
                 schedule_preview_bubble_sync(cx.entity(), cx);
                 return;
             }
-            crate::shared::translation::TranslationPreflight::NeedsConsent { endpoint } => {
+            crate::shared::translation::TranslationPreflight::NeedsConsent { provider } => {
                 self.translation
-                    .set_state(TranslationViewState::NeedsConsent { endpoint });
+                    .set_state(TranslationViewState::NeedsConsent { provider });
                 cx.notify();
                 schedule_preview_bubble_sync(cx.entity(), cx);
                 return;
@@ -1023,11 +1028,12 @@ impl WorkspaceModel {
         let target_code = ts.target_language.code(self.locale).to_string();
         if let Some(cached) =
             self.translation
-                .lookup_cached(&entry.id, entry.content_version, &target_code)
+                .lookup_cached(&entry.id, entry.content_version, provider, &target_code)
         {
             self.translation
                 .set_state(TranslationViewState::Translated {
                     text: cached.to_string(),
+                    provider,
                     target_lang_code: target_code,
                 });
             cx.notify();
@@ -1051,6 +1057,7 @@ impl WorkspaceModel {
             entry_id.clone(),
             content_version,
             req_id.clone(),
+            provider,
             target_code,
         );
         cx.notify();
@@ -1088,6 +1095,37 @@ impl WorkspaceModel {
         next.translation.consent_accepted = true;
         self.apply_settings(next, false, cx);
         self.trigger_translation(false, cx);
+    }
+
+    /// Switches the active free keyless machine translation provider directly from the
+    /// Clipboard Preview Bubble, persists it to settings, and immediately re-runs translation.
+    pub fn switch_translation_provider(
+        &mut self,
+        provider: TranslationProvider,
+        cx: &mut Context<Self>,
+    ) {
+        let already_active = self.settings.translation.provider == provider;
+        if already_active
+            && matches!(
+                self.translation.state(),
+                TranslationViewState::Translated { .. } | TranslationViewState::Loading { .. }
+            )
+        {
+            return;
+        }
+        let was_past_sensitive = matches!(
+            self.translation.state(),
+            TranslationViewState::Translated { .. }
+                | TranslationViewState::Loading { .. }
+                | TranslationViewState::Error { .. }
+        );
+        if !already_active {
+            let mut next = self.settings.clone();
+            next.translation.provider = provider;
+            self.apply_settings(next, false, cx);
+        }
+        self.translation.return_to_original();
+        self.trigger_translation(was_past_sensitive, cx);
     }
 
     /// Unified panel-scope command dispatcher shared by BOTH `MainPanelView` and `PreviewBubbleView`.
@@ -1152,6 +1190,7 @@ impl WorkspaceModel {
             | CommandId::EditEntry
             | CommandId::TogglePanel
             | CommandId::StartScreenshot
+            | CommandId::StartRecording
             | CommandId::PinClipboard
             | CommandId::OpenCategory { .. } => false,
         }

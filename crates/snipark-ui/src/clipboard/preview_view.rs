@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -30,7 +31,9 @@ use crate::shared::rich_text::{highlight_code_text, parse_rich_entry};
 use crate::shared::theme::{
     RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
 };
-use crate::shared::translation::localized_lang_name;
+use crate::shared::translation::{
+    localized_lang_name, localized_provider_name, render_provider_switcher_bar,
+};
 use crate::shared::ui_kit::{
     SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
 };
@@ -492,16 +495,33 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             .into_any_element();
     }
 
+    let ws_switch = workspace.clone();
+    let on_switch_provider: crate::shared::translation::SwitchProviderHandler =
+        Rc::new(move |provider, cx| {
+            ws_switch.update(cx, |ws, cx| {
+                ws.switch_translation_provider(provider, cx);
+            });
+        });
+
     match translation_state {
-        TranslationViewState::NeedsConsent { endpoint } => {
+        TranslationViewState::NeedsConsent { provider } => {
             let ws_ok = workspace.clone();
             let ws_cancel = workspace.clone();
+            let prov_name = localized_provider_name(provider, locale);
+            let domain = provider.display_domain();
             div()
                 .flex_1()
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
                 .p(px(14.0))
+                .child(render_provider_switcher_bar(
+                    provider,
+                    locale,
+                    theme,
+                    "preview-consent",
+                    on_switch_provider,
+                ))
                 .child(
                     div()
                         .flex()
@@ -527,7 +547,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                         .child(t_args(
                             locale,
                             TextKey::PreviewTranslateConsentBody,
-                            &[("endpoint", &endpoint)],
+                            &[("provider", prov_name), ("domain", domain)],
                         )),
                 )
                 .child(
@@ -630,7 +650,9 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .into_any_element()
         }
         TranslationViewState::Loading {
-            target_lang_code, ..
+            provider,
+            target_lang_code,
+            ..
         } => {
             let ws_cancel = workspace.clone();
             let lang_label = localized_lang_name(&target_lang_code, locale);
@@ -638,41 +660,56 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
                 .gap(px(10.0))
                 .p(px(14.0))
+                .child(render_provider_switcher_bar(
+                    provider,
+                    locale,
+                    theme,
+                    "preview-loading",
+                    on_switch_provider,
+                ))
                 .child(
                     div()
+                        .flex_1()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .gap(px(7.0))
-                        .text_size(px(12.5))
-                        .text_color(theme.text_secondary)
-                        .child(icon(Icon::Sparkles, 14.0, theme.accent))
-                        .child(t_args(
-                            locale,
-                            TextKey::PreviewTranslating,
-                            &[("lang", &lang_label)],
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .text_size(px(12.5))
+                                .text_color(theme.text_secondary)
+                                .child(icon(Icon::Sparkles, 14.0, theme.accent))
+                                .child(t_args(
+                                    locale,
+                                    TextKey::PreviewTranslating,
+                                    &[("lang", &lang_label)],
+                                )),
+                        )
+                        .child(subtle_button(
+                            "translate-cancel-btn",
+                            t(locale, TextKey::PreviewCancel),
+                            true,
+                            None,
+                            None,
+                            theme,
+                            move |_, cx| {
+                                ws_cancel.update(cx, |ws, cx| {
+                                    ws.return_translation_to_original(cx);
+                                });
+                            },
                         )),
                 )
-                .child(subtle_button(
-                    "translate-cancel-btn",
-                    t(locale, TextKey::PreviewCancel),
-                    true,
-                    None,
-                    None,
-                    theme,
-                    move |_, cx| {
-                        ws_cancel.update(cx, |ws, cx| {
-                            ws.return_translation_to_original(cx);
-                        });
-                    },
-                ))
                 .into_any_element()
         }
         TranslationViewState::Translated {
             text,
+            provider,
             target_lang_code,
         } => {
             let ws_orig = workspace.clone();
@@ -825,10 +862,23 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                 ),
                         ),
                 )
+                .child(div().flex_shrink_0().px(px(12.0)).pb(px(6.0)).child(
+                    render_provider_switcher_bar(
+                        provider,
+                        locale,
+                        theme,
+                        "preview-tr",
+                        on_switch_provider,
+                    ),
+                ))
                 .child(scroll_box)
                 .into_any_element()
         }
-        TranslationViewState::Error { message, retryable } => {
+        TranslationViewState::Error {
+            message,
+            provider,
+            retryable,
+        } => {
             let ws_open = workspace.clone();
             let ws_retry = workspace.clone();
             let ws_orig = workspace.clone();
@@ -840,6 +890,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .flex_col()
                 .gap(px(10.0))
                 .p(px(14.0))
+                .child(render_provider_switcher_bar(
+                    provider,
+                    locale,
+                    theme,
+                    "preview-err",
+                    on_switch_provider,
+                ))
                 .child(
                     div()
                         .flex()

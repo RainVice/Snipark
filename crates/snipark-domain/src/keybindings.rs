@@ -27,6 +27,7 @@ pub enum CommandId {
     TogglePanel,
     StartScreenshot,
     PinClipboard,
+    StartRecording,
     PasteSelected,
     PastePlainText,
     PasteKeepOpen,
@@ -300,7 +301,7 @@ impl KeybindingProfile {
                 scope: BindingScope::Global,
                 chords: vec![KeyChord::new(Modifiers::ctrl(), "Backquote")],
             },
-            // M7: Ctrl+1 / Ctrl+2 on Windows, Ctrl+Shift+1 / Ctrl+Shift+2 on macOS
+            // M7: Ctrl+1 / Ctrl+2 / Ctrl+3 on Windows, Ctrl+Shift+1 / 2 / 3 on macOS
             KeyBindingEntry {
                 command: CommandId::StartScreenshot,
                 scope: BindingScope::Global,
@@ -310,6 +311,11 @@ impl KeybindingProfile {
                 command: CommandId::PinClipboard,
                 scope: BindingScope::Global,
                 chords: vec![KeyChord::new(capture_mods, "2")],
+            },
+            KeyBindingEntry {
+                command: CommandId::StartRecording,
+                scope: BindingScope::Global,
+                chords: vec![KeyChord::new(capture_mods, "3")],
             },
             KeyBindingEntry {
                 command: CommandId::PasteSelected,

@@ -16,7 +16,7 @@
 
 ### 默认键位和冲突处理
 
-双平台全局呼出为 `Ctrl + \``（反引号），Mac 用 Control；全局截图在 Windows 默认 `Ctrl + 1`、**macOS 默认 `Ctrl + Shift + 1`（`⌃⇧1`，彻底规避 macOS 系统 Mission Control `⌃1` 桌面切换冲突）**；全局贴剪贴板在 Windows 默认 `Ctrl + 2`、**macOS 默认 `Ctrl + Shift + 2`（`⌃⇧2`，规避 `⌃2` 冲突）**；面板内删除记录在 Windows 默认 `Delete`、**macOS 默认 `Backspace`（`⌫`）**。再次按下全局呼出关闭/切换。按实际键盘布局录制并展示，Windows 后端将 `Shift+数字/标点` 折算为符号时自动还原 `Shift` 与基础键名；全局热键强制要求修饰键或功能键（Windows `F1`–`F24`，macOS `F1`–`F20`）且拦截 macOS 系统保留热键（`⌘Q/H/M/W/Tab/Space`、`⌃Space`、`⌃1–⌃9` 等）。启动时采用尽力而为逐项注册（单个冲突不破坏其余全局热键）并将失败信息持久化展示于设置页热键顶部警告横幅；修改/清除/单条重置/全部重置按「校验 → 系统注册（仅全局变更时触碰 OS 槽位）→ 落盘」原子执行。设置页采用捕获阶段 `.capture_key_down` + `.on_modifiers_changed` 实时显示当前按住的修饰键（`SettingHotkeysPressHeld`），录制期间暂停已注册全局热键，失焦、切页、`Esc` 或完成后即时恢复。
+双平台全局呼出为 `Ctrl + \``（反引号），Mac 用 Control；全局截图在 Windows 默认 `Ctrl + 1`、**macOS 默认 `Ctrl + Shift + 1`（`⌃⇧1`，彻底规避 macOS 系统 Mission Control `⌃1` 桌面切换冲突）**；全局贴剪贴板在 Windows 默认 `Ctrl + 2`、**macOS 默认 `Ctrl + Shift + 2`（`⌃⇧2`，规避 `⌃2` 冲突）**；全局录屏在 Windows 默认 `Ctrl + 3`、**macOS 默认 `Ctrl + Shift + 3`（`⌃⇧3`，规避 `⌃3` 冲突；框选松手即进入录屏准备，录制中再按即刻停止保存，准备/倒计时中再按即刻取消）**；面板内删除记录在 Windows 默认 `Delete`、**macOS 默认 `Backspace`（`⌫`）**。再次按下全局呼出关闭/切换。按实际键盘布局录制并展示，Windows 后端将 `Shift+数字/标点` 折算为符号时自动还原 `Shift` 与基础键名；全局热键强制要求修饰键或功能键（Windows `F1`–`F24`，macOS `F1`–`F20`）且拦截 macOS 系统保留热键（`⌘Q/H/M/W/Tab/Space`、`⌃Space`、`⌃1–⌃9` 等）。启动时采用尽力而为逐项注册（单个冲突不破坏其余全局热键）并将失败信息持久化展示于设置页热键顶部警告横幅；修改/清除/单条重置/全部重置按「校验 → 系统注册（仅全局变更时触碰 OS 槽位）→ 落盘」原子执行。设置页采用捕获阶段 `.capture_key_down` + `.on_modifiers_changed` 实时显示当前按住的修饰键（`SettingHotkeysPressHeld`），录制期间暂停已注册全局热键，失焦、切页、`Esc` 或完成后即时恢复。
 
 | 操作 | 默认键位 |
 | ----- | ----- |

@@ -3,7 +3,6 @@ use std::sync::Mutex;
 
 use crate::error::StorageError;
 
-pub const TRANSLATION_API_KEY_ACCOUNT: &str = "translation_api_key";
 pub const SYNC_DEVICE_IDENTITY_ACCOUNT: &str = "sync_device_identity";
 pub const SYNC_RECOVERY_KEY_ACCOUNT: &str = "sync_recovery_key";
 const SERVICE_NAME: &str = "Snipark";

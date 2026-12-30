@@ -359,6 +359,7 @@ impl AppConfigStore {
         match cmd {
             CommandId::TogglePanel => t(locale, TextKey::TrayOpenPanel).to_string(),
             CommandId::StartScreenshot => t(locale, TextKey::CmdStartScreenshot).to_string(),
+            CommandId::StartRecording => t(locale, TextKey::CmdStartRecording).to_string(),
             CommandId::PinClipboard => t(locale, TextKey::CmdPinClipboard).to_string(),
             CommandId::PasteSelected => t(locale, TextKey::CmdPaste).to_string(),
             CommandId::PastePlainText => t(locale, TextKey::CmdPastePlain).to_string(),
@@ -680,6 +681,11 @@ mod tests {
         assert!(
             !store
                 .localize_command_name(&CommandId::StartScreenshot)
+                .is_empty()
+        );
+        assert!(
+            !store
+                .localize_command_name(&CommandId::StartRecording)
                 .is_empty()
         );
         assert!(

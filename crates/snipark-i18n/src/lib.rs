@@ -290,13 +290,12 @@ pub enum TextKey {
     SettingTranslationEnable,
     SettingTranslationOfflineOnly,
     SettingTranslationOfflineNotice,
-    SettingTranslationEndpoint,
-    SettingTranslationInvalidUrl,
-    SettingTranslationModel,
-    SettingTranslationApiKey,
-    SettingTranslationApiKeySaved,
-    SettingTranslationClearKey,
-    SettingTranslationClearKeyDone,
+    SettingTranslationProvider,
+    SettingTranslationFreeNotice,
+    TranslationProviderBilibili,
+    TranslationProviderBing,
+    TranslationProviderGoogle,
+    TranslationProviderMyMemory,
     SettingTranslationTargetLang,
     SettingTranslationTargetFollowUi,
     SettingTranslationTimeout,
@@ -319,6 +318,7 @@ pub enum TextKey {
     // M7 Capture, Annotation, Pin, Scroll & OCR
     CmdStartScreenshot,
     CmdPinClipboard,
+    CmdStartRecording,
     CmdPinImage,
     CmdReannotateImage,
     CmdRunOcr,
@@ -326,6 +326,8 @@ pub enum TextKey {
     CmdTranslateOcrText,
     TrayStartScreenshot,
     TrayPinClipboard,
+    TrayStartRecording,
+    CaptureRecordingSelectHint,
     TrayRestoreClickThrough,
     TrayCloseAllPins,
     CaptureToolSelect,
@@ -906,13 +908,12 @@ impl TextKey {
         Self::SettingTranslationEnable,
         Self::SettingTranslationOfflineOnly,
         Self::SettingTranslationOfflineNotice,
-        Self::SettingTranslationEndpoint,
-        Self::SettingTranslationInvalidUrl,
-        Self::SettingTranslationModel,
-        Self::SettingTranslationApiKey,
-        Self::SettingTranslationApiKeySaved,
-        Self::SettingTranslationClearKey,
-        Self::SettingTranslationClearKeyDone,
+        Self::SettingTranslationProvider,
+        Self::SettingTranslationFreeNotice,
+        Self::TranslationProviderBilibili,
+        Self::TranslationProviderBing,
+        Self::TranslationProviderGoogle,
+        Self::TranslationProviderMyMemory,
         Self::SettingTranslationTargetLang,
         Self::SettingTranslationTargetFollowUi,
         Self::SettingTranslationTimeout,
@@ -931,6 +932,7 @@ impl TextKey {
         Self::SettingSave,
         Self::CmdStartScreenshot,
         Self::CmdPinClipboard,
+        Self::CmdStartRecording,
         Self::CmdPinImage,
         Self::CmdReannotateImage,
         Self::CmdRunOcr,
@@ -938,6 +940,8 @@ impl TextKey {
         Self::CmdTranslateOcrText,
         Self::TrayStartScreenshot,
         Self::TrayPinClipboard,
+        Self::TrayStartRecording,
+        Self::CaptureRecordingSelectHint,
         Self::TrayRestoreClickThrough,
         Self::TrayCloseAllPins,
         Self::CaptureToolSelect,
@@ -1364,16 +1368,16 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::PreviewTranslatedTab => "译文 · {lang}",
         TextKey::PreviewTranslating => "正在翻译至 {lang}…",
         TextKey::PreviewTranslateRetry => "重试翻译",
-        TextKey::PreviewTranslateNotConfigured => "尚未配置翻译服务。",
-        TextKey::PreviewTranslateOpenSettings => "前往配置",
+        TextKey::PreviewTranslateNotConfigured => "翻译功能已关闭，可在「设置 → 翻译」开启。",
+        TextKey::PreviewTranslateOpenSettings => "打开翻译设置",
         TextKey::PreviewTranslateOfflineBlocked => "当前已启用纯本地禁网模式，在线翻译已禁用。",
         TextKey::PreviewTranslateUnsupportedImage => {
-            "图片翻译需等待本地 OCR 能力接入，当前仅支持文本记录。"
+            "图片翻译需先识别文字（OCR），当前仅支持文本记录。"
         }
         TextKey::PreviewTranslateUnsupportedFile => "文件条目不上传云端翻译。",
         TextKey::PreviewTranslateConsentTitle => "首次翻译外发说明",
         TextKey::PreviewTranslateConsentBody => {
-            "仅向您配置的接口（{endpoint}）发送当前选中的纯文本，不附带来源、历史记录或文件。"
+            "仅向所选免费翻译服务（{provider} · {domain}）发送当前选中的纯文本，不附带来源、历史记录或文件。"
         }
         TextKey::PreviewTranslateConsentAccept => "确认并翻译",
         TextKey::PreviewTranslateSensitiveTitle => "敏感内容外发拦截",
@@ -1561,18 +1565,19 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingTranslationOfflineNotice => {
             "纯本地禁网模式已开启，所有在线翻译请求将被拦截"
         }
-        TextKey::SettingTranslationEndpoint => "OpenAI 兼容接口地址",
-        TextKey::SettingTranslationInvalidUrl => "请输入以 http:// 或 https:// 开头的有效接口地址",
-        TextKey::SettingTranslationModel => "模型名称",
-        TextKey::SettingTranslationApiKey => "API 密钥（存入系统凭据库）",
-        TextKey::SettingTranslationApiKeySaved => "密钥已安全存入系统凭据库",
-        TextKey::SettingTranslationClearKey => "清除密钥",
-        TextKey::SettingTranslationClearKeyDone => "已从系统凭据库清除 API 密钥",
+        TextKey::SettingTranslationProvider => "默认免费翻译提供商",
+        TextKey::SettingTranslationFreeNotice => {
+            "以下均为免费免密钥机翻通道，无需填写 API Key；也可在翻译面板内随时一键切换并重译。"
+        }
+        TextKey::TranslationProviderBilibili => "B 站翻译",
+        TextKey::TranslationProviderBing => "必应翻译",
+        TextKey::TranslationProviderGoogle => "Google 翻译",
+        TextKey::TranslationProviderMyMemory => "MyMemory",
         TextKey::SettingTranslationTargetLang => "目标语言",
         TextKey::SettingTranslationTargetFollowUi => "跟随界面语言",
         TextKey::SettingTranslationTimeout => "请求超时 (秒)",
         TextKey::SettingTranslationSensitiveConfirm => "敏感内容外发前强制二次确认",
-        TextKey::SettingTranslationTestBtn => "测试连接（合成文本）",
+        TextKey::SettingTranslationTestBtn => "测试当前提供商",
         TextKey::SettingTranslationTesting => "测试中…",
         TextKey::SettingTranslationTestOk => "连接成功：{reply}",
         TextKey::SettingTranslationTestFail => "连接失败：{error}",
@@ -1586,6 +1591,7 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingSave => "保存设置",
         TextKey::CmdStartScreenshot => "截图",
         TextKey::CmdPinClipboard => "贴剪贴板",
+        TextKey::CmdStartRecording => "屏幕录制 (MP4/GIF)",
         TextKey::CmdPinImage => "贴图到屏幕",
         TextKey::CmdReannotateImage => "重新标注图片",
         TextKey::CmdRunOcr => "识别文字 (OCR)",
@@ -1593,6 +1599,8 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::CmdTranslateOcrText => "翻译识别文字",
         TextKey::TrayStartScreenshot => "截图",
         TextKey::TrayPinClipboard => "贴剪贴板",
+        TextKey::TrayStartRecording => "录屏 (MP4/GIF)",
+        TextKey::CaptureRecordingSelectHint => "拖拽框选录屏区域，松开即进入录制控制 · Esc 取消",
         TextKey::TrayRestoreClickThrough => "恢复穿透贴图点击",
         TextKey::TrayCloseAllPins => "关闭全部贴图",
         TextKey::CaptureToolSelect => "选择",
@@ -2037,20 +2045,22 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::PreviewTranslatedTab => "Translated · {lang}",
         TextKey::PreviewTranslating => "Translating to {lang}…",
         TextKey::PreviewTranslateRetry => "Retry",
-        TextKey::PreviewTranslateNotConfigured => "Translation endpoint is not configured yet.",
-        TextKey::PreviewTranslateOpenSettings => "Open Settings",
+        TextKey::PreviewTranslateNotConfigured => {
+            "Translation is disabled. Enable it in Settings → Translation."
+        }
+        TextKey::PreviewTranslateOpenSettings => "Open Translation Settings",
         TextKey::PreviewTranslateOfflineBlocked => {
             "Strict offline mode is enabled; online translation is disabled."
         }
         TextKey::PreviewTranslateUnsupportedImage => {
-            "Image translation waits for local OCR support; only text entries are supported."
+            "Run local OCR on the image first; only text entries can be translated."
         }
         TextKey::PreviewTranslateUnsupportedFile => {
             "File entries are never uploaded for translation."
         }
         TextKey::PreviewTranslateConsentTitle => "Confirm External Translation",
         TextKey::PreviewTranslateConsentBody => {
-            "Only the selected plain text will be sent to your configured endpoint ({endpoint}). Source apps, history, and files are never sent."
+            "Only the selected plain text will be sent to the free translation service ({provider} · {domain}). Source apps, history, and files are never sent."
         }
         TextKey::PreviewTranslateConsentAccept => "Confirm & Translate",
         TextKey::PreviewTranslateSensitiveTitle => "Sensitive Content Blocked",
@@ -2250,20 +2260,19 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingTranslationOfflineNotice => {
             "Strict offline mode is on; all external translation requests are blocked"
         }
-        TextKey::SettingTranslationEndpoint => "OpenAI-Compatible Endpoint URL",
-        TextKey::SettingTranslationInvalidUrl => {
-            "Enter a valid URL starting with http:// or https://"
+        TextKey::SettingTranslationProvider => "Default Free Translation Provider",
+        TextKey::SettingTranslationFreeNotice => {
+            "All built-in providers are free and keyless (no API key needed). You can also switch providers directly inside the translation panel."
         }
-        TextKey::SettingTranslationModel => "Model Name",
-        TextKey::SettingTranslationApiKey => "API Key (Stored in OS Keychain/Credential Store)",
-        TextKey::SettingTranslationApiKeySaved => "API key saved securely in OS credential store",
-        TextKey::SettingTranslationClearKey => "Clear Key",
-        TextKey::SettingTranslationClearKeyDone => "API key removed from OS credential store",
+        TextKey::TranslationProviderBilibili => "Bilibili",
+        TextKey::TranslationProviderBing => "Bing",
+        TextKey::TranslationProviderGoogle => "Google",
+        TextKey::TranslationProviderMyMemory => "MyMemory",
         TextKey::SettingTranslationTargetLang => "Target Language",
         TextKey::SettingTranslationTargetFollowUi => "Follow Interface Language",
         TextKey::SettingTranslationTimeout => "Request Timeout (seconds)",
         TextKey::SettingTranslationSensitiveConfirm => "Require Confirmation for Sensitive Entries",
-        TextKey::SettingTranslationTestBtn => "Test Connection (Synthetic Text)",
+        TextKey::SettingTranslationTestBtn => "Test Current Provider",
         TextKey::SettingTranslationTesting => "Testing…",
         TextKey::SettingTranslationTestOk => "Connection succeeded: {reply}",
         TextKey::SettingTranslationTestFail => "Connection failed: {error}",
@@ -2277,6 +2286,7 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingSave => "Save Settings",
         TextKey::CmdStartScreenshot => "Take Screenshot",
         TextKey::CmdPinClipboard => "Pin Clipboard",
+        TextKey::CmdStartRecording => "Screen Recording (MP4/GIF)",
         TextKey::CmdPinImage => "Pin to Screen",
         TextKey::CmdReannotateImage => "Annotate Image",
         TextKey::CmdRunOcr => "Recognize Text (OCR)",
@@ -2284,6 +2294,10 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::CmdTranslateOcrText => "Translate Recognized Text",
         TextKey::TrayStartScreenshot => "Take Screenshot",
         TextKey::TrayPinClipboard => "Pin Clipboard",
+        TextKey::TrayStartRecording => "Record Screen (MP4/GIF)",
+        TextKey::CaptureRecordingSelectHint => {
+            "Drag to select a recording region, release to open controls · Esc to cancel"
+        }
         TextKey::TrayRestoreClickThrough => "Restore Click-Through Pins",
         TextKey::TrayCloseAllPins => "Close All Pins",
         TextKey::CaptureToolSelect => "Select",

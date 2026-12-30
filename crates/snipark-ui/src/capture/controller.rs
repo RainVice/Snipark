@@ -21,7 +21,7 @@ use snipark_capture::{
 };
 use snipark_domain::{
     CaptureSettings, EntryId, GlassSettings, RecordingFormat, RecordingSettings, Rect,
-    ResolvedLocale, ThemeMode,
+    ResolvedLocale, ThemeMode, TranslationProvider,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
@@ -61,6 +61,7 @@ pub type StoreImageCallback = Rc<dyn Fn(PixelBuffer, bool, &mut App)>;
 pub type CopyTextCallback = Rc<dyn Fn(String, &mut App)>;
 pub type AttachOcrCallback = Rc<dyn Fn(EntryId, u64, String, String, &mut App)>;
 pub type UnitActionCallback = Rc<dyn Fn(&mut App)>;
+pub type SwitchTranslationProviderCallback = Rc<dyn Fn(TranslationProvider, &mut App)>;
 pub type ToastCallback = Rc<dyn Fn(String, bool, &mut App)>;
 pub type ExcludeTokensProvider = Rc<dyn Fn(&App) -> Vec<usize>>;
 pub type CaptureUiActiveCallback = Rc<dyn Fn(bool, &mut App)>;
@@ -73,6 +74,7 @@ pub struct CaptureHostCallbacks {
     pub on_copy_text: CopyTextCallback,
     pub on_attach_ocr: AttachOcrCallback,
     pub on_accept_translation_consent: UnitActionCallback,
+    pub on_switch_translation_provider: SwitchTranslationProviderCallback,
     pub on_open_settings: UnitActionCallback,
     pub on_toast: ToastCallback,
     pub exclude_tokens_provider: ExcludeTokensProvider,
@@ -332,6 +334,42 @@ impl CaptureCoordinator {
     /// Starts a full multi-monitor screenshot session (`Ctrl+1` / `Ctrl+Shift+1` on macOS).
     /// Captures all displays FIRST, then opens one independent borderless fullscreen overlay per monitor (`D09`).
     pub fn start_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.start_overlay_capture(false, cx);
+    }
+
+    /// Starts or stops a screen recording session via the independent global recording hotkey
+    /// (`Ctrl+3` Windows / `Ctrl+Shift+3` macOS) or tray menu action:
+    /// - If currently recording or paused, immediately stops and finalizes the recording.
+    /// - If in recording prep/countdown HUD, cancels it cleanly.
+    /// - Otherwise captures all displays in `recording_mode: true` so selecting a region
+    ///   jumps directly into the recording frame & toolbar.
+    pub fn start_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(ctrl) = self.record_control.as_ref() {
+            match ctrl.phase() {
+                RecordingPhase::Recording | RecordingPhase::Paused => {
+                    self.stop_recording();
+                    return;
+                }
+                RecordingPhase::Finalizing => {
+                    return;
+                }
+                RecordingPhase::Preparing | RecordingPhase::Countdown => {
+                    self.cancel_recording(cx);
+                    return;
+                }
+                RecordingPhase::Finished | RecordingPhase::Failed => {
+                    self.close_recording_hud_windows(cx);
+                }
+            }
+        }
+        if self.record_toolbar.is_some() || self.record_frame.is_some() {
+            self.cancel_recording(cx);
+            return;
+        }
+        self.start_overlay_capture(true, cx);
+    }
+
+    fn start_overlay_capture(&mut self, recording_mode: bool, cx: &mut Context<Self>) {
         if self.is_scroll_running() {
             self.cancel_scroll_capture();
             self.close_scroll_windows(cx);
@@ -406,6 +444,7 @@ impl CaptureCoordinator {
                 initial_color: self.last_color,
                 initial_stroke: self.last_stroke_width,
                 editor_only: false,
+                recording_mode,
                 source_entry_ref: None,
             })
         });
@@ -760,6 +799,7 @@ impl CaptureCoordinator {
                 initial_color: self.last_color,
                 initial_stroke: self.last_stroke_width,
                 editor_only: true,
+                recording_mode: false,
                 source_entry_ref: source_ref,
             })
         });
@@ -1685,6 +1725,7 @@ impl CaptureCoordinator {
             return initial;
         }
 
+        let provider = self.translator.settings().provider;
         let translator = self.translator.clone();
         cx.spawn(async move |_this, cx| {
             let res = cx
@@ -1694,12 +1735,14 @@ impl CaptureCoordinator {
             let final_state = match res {
                 Ok(resp) => InlineTranslationState::Translated {
                     text: resp.translated_text,
+                    provider: resp.provider,
                     target_lang_code: resp.target_lang_code,
                 },
                 Err(err) => {
                     let (message, needs_config, retryable) = format_translation_error(&err, locale);
                     InlineTranslationState::Error {
                         message,
+                        provider,
                         needs_config,
                         retryable,
                     }
@@ -1714,6 +1757,14 @@ impl CaptureCoordinator {
 
     pub fn accept_translation_consent(&self, cx: &mut Context<Self>) {
         (self.callbacks.on_accept_translation_consent)(cx);
+    }
+
+    pub fn switch_translation_provider(
+        &self,
+        provider: TranslationProvider,
+        cx: &mut Context<Self>,
+    ) {
+        (self.callbacks.on_switch_translation_provider)(provider, cx);
     }
 
     pub fn open_settings_from_capture(&mut self, close_overlays: bool, cx: &mut Context<Self>) {

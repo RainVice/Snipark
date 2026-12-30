@@ -108,9 +108,6 @@ pub struct SettingsWindowView {
     pub(super) new_cat_color: String,
     pub(super) renaming_category_id: Option<String>,
     pub(super) blacklist_input: Entity<TextInput>,
-    pub(super) endpoint_input: Entity<TextInput>,
-    pub(super) model_input: Entity<TextInput>,
-    pub(super) api_key_input: Entity<TextInput>,
     pub(super) sync_device_name_input: Entity<TextInput>,
     pub(super) sync_pair_input: Entity<TextInput>,
     pub(super) sync_pair_code_input: Entity<TextInput>,
@@ -266,65 +263,6 @@ impl SettingsWindowView {
             input
         });
 
-        let endpoint_input = cx.new(|cx| {
-            let mut input = TextInput::new("https://api.openai.com/v1", false, settings.theme, cx);
-            input.set_text(settings.translation.endpoint_url.clone(), cx);
-            let vw_sub = view_weak.clone();
-            input.set_on_submit(move |_, window, cx| {
-                let _ = vw_sub.update(cx, |this, cx| this.save_translation_form(window, cx));
-            });
-            let vw_esc = view_weak.clone();
-            input.set_on_escape(move |window, cx| {
-                let _ = vw_esc.update(cx, |this, cx| {
-                    window.focus(&this.focus_handle, cx);
-                });
-            });
-            let vw_chg = view_weak.clone();
-            input.set_on_change(move |_, _, cx| {
-                let _ = vw_chg.update(cx, |_, cx| cx.notify());
-            });
-            input
-        });
-
-        let model_input = cx.new(|cx| {
-            let mut input = TextInput::new("gpt-4o-mini", false, settings.theme, cx);
-            input.set_text(settings.translation.model.clone(), cx);
-            let vw_sub = view_weak.clone();
-            input.set_on_submit(move |_, window, cx| {
-                let _ = vw_sub.update(cx, |this, cx| this.save_translation_form(window, cx));
-            });
-            let vw_esc = view_weak.clone();
-            input.set_on_escape(move |window, cx| {
-                let _ = vw_esc.update(cx, |this, cx| {
-                    window.focus(&this.focus_handle, cx);
-                });
-            });
-            let vw_chg = view_weak.clone();
-            input.set_on_change(move |_, _, cx| {
-                let _ = vw_chg.update(cx, |_, cx| cx.notify());
-            });
-            input
-        });
-
-        let api_key_input = cx.new(|cx| {
-            let mut input = TextInput::new("sk-...", true, settings.theme, cx);
-            let vw_sub = view_weak.clone();
-            input.set_on_submit(move |_, window, cx| {
-                let _ = vw_sub.update(cx, |this, cx| this.save_translation_form(window, cx));
-            });
-            let vw_esc = view_weak.clone();
-            input.set_on_escape(move |window, cx| {
-                let _ = vw_esc.update(cx, |this, cx| {
-                    window.focus(&this.focus_handle, cx);
-                });
-            });
-            let vw_chg = view_weak.clone();
-            input.set_on_change(move |_, _, cx| {
-                let _ = vw_chg.update(cx, |_, cx| cx.notify());
-            });
-            input
-        });
-
         let make_sync_input =
             |placeholder: &str, initial: String, masked: bool, cx: &mut Context<Self>| {
                 let ph = placeholder.to_string();
@@ -389,9 +327,6 @@ impl SettingsWindowView {
             &new_cat_input,
             &rename_cat_input,
             &blacklist_input,
-            &endpoint_input,
-            &model_input,
-            &api_key_input,
             &sync_device_name_input,
             &sync_pair_input,
             &sync_pair_code_input,
@@ -497,9 +432,6 @@ impl SettingsWindowView {
             new_cat_color: tabs_general::CATEGORY_COLOR_SWATCHES[0].to_string(),
             renaming_category_id: None,
             blacklist_input,
-            endpoint_input,
-            model_input,
-            api_key_input,
             sync_device_name_input,
             sync_pair_input,
             sync_pair_code_input,
@@ -899,12 +831,6 @@ impl SettingsWindowView {
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         self.blacklist_input
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.endpoint_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.model_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.api_key_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         for inp in [
             &self.sync_device_name_input,
             &self.sync_pair_input,
@@ -1266,9 +1192,6 @@ impl SettingsWindowView {
             &self.new_cat_input,
             &self.rename_cat_input,
             &self.blacklist_input,
-            &self.endpoint_input,
-            &self.model_input,
-            &self.api_key_input,
             &self.sync_device_name_input,
             &self.sync_pair_input,
             &self.sync_pair_code_input,
@@ -1292,9 +1215,6 @@ impl SettingsWindowView {
                 }
             }
             SettingsTab::Privacy => vec![&self.blacklist_input],
-            SettingsTab::Translation => {
-                vec![&self.endpoint_input, &self.model_input, &self.api_key_input]
-            }
             SettingsTab::Sync => vec![
                 &self.sync_device_name_input,
                 &self.sync_pair_input,
@@ -1401,7 +1321,10 @@ impl SettingsWindowView {
         let chord = keystroke_to_chord(ks);
         let scope = if matches!(
             cmd,
-            CommandId::TogglePanel | CommandId::StartScreenshot | CommandId::PinClipboard
+            CommandId::TogglePanel
+                | CommandId::StartScreenshot
+                | CommandId::StartRecording
+                | CommandId::PinClipboard
         ) {
             BindingScope::Global
         } else {

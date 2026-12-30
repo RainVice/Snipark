@@ -5829,6 +5829,7 @@ name = "snipark-translation"
 version = "0.1.13"
 dependencies = [
  "serde",
+ "serde_json",
  "snipark-domain",
  "thiserror",
  "ureq",

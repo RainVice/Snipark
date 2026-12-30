@@ -149,12 +149,37 @@ impl TranslationTargetLanguage {
     }
 }
 
+/// Built-in free, keyless machine translation providers (zero API key required).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationProvider {
+    #[default]
+    Bilibili,
+    Bing,
+    Google,
+    MyMemory,
+}
+
+impl TranslationProvider {
+    pub const ALL: [Self; 4] = [Self::Bilibili, Self::Bing, Self::Google, Self::MyMemory];
+
+    /// Hostname disclosed in the one-time external transmission consent prompt.
+    pub fn display_domain(self) -> &'static str {
+        match self {
+            Self::Bilibili => "index-translate.bilibili.com",
+            Self::Bing => "bing.com",
+            Self::Google => "translate.googleapis.com",
+            Self::MyMemory => "api.mymemory.translated.net",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TranslationSettings {
     pub enabled: bool,
     pub offline_only: bool,
-    pub endpoint_url: String,
-    pub model: String,
+    pub provider: TranslationProvider,
     pub target_language: TranslationTargetLanguage,
     pub timeout_secs: u64,
     pub consent_accepted: bool,
@@ -164,10 +189,9 @@ pub struct TranslationSettings {
 impl Default for TranslationSettings {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             offline_only: false,
-            endpoint_url: String::new(),
-            model: "gpt-4o-mini".to_string(),
+            provider: TranslationProvider::Bilibili,
             target_language: TranslationTargetLanguage::FollowUi,
             timeout_secs: 15,
             consent_accepted: false,

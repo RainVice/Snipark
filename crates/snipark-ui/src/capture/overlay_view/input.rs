@@ -913,11 +913,12 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.stop_refresh_hold(cx);
-        self.session.update(cx, |s, cx| {
+        let auto_enter_recording = self.session.update(cx, |s, cx| {
             match std::mem::replace(&mut s.drag, OverlayDrag::None) {
                 OverlayDrag::Selection => {
                     s.selection.end_drag();
                     cx.notify();
+                    s.recording_mode && s.selection.rect.is_some_and(|r| !r.is_empty())
                 }
                 OverlayDrag::Drawing { .. } => {
                     if let Some(item) = s.draft_item.take() {
@@ -925,13 +926,17 @@ impl CaptureOverlayView {
                             .add_item(item.color, item.stroke_width, item.kind);
                     }
                     cx.notify();
+                    false
                 }
                 OverlayDrag::MovingAnnotation { .. }
                 | OverlayDrag::ResizingAnnotation { .. }
                 | OverlayDrag::Erasing { .. }
-                | OverlayDrag::None => {}
+                | OverlayDrag::None => false,
             }
         });
+        if auto_enter_recording {
+            self.trigger_record_mode(cx);
+        }
     }
 
     pub(super) fn dismiss_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1026,11 +1031,13 @@ impl CaptureOverlayView {
                         false
                     }
                 });
-                if !committed_poly
-                    && let Some(exported) = self.session.read(cx).build_exported_image()
-                {
-                    let coord = self.coordinator.clone();
-                    coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
+                if !committed_poly {
+                    if self.session.read(cx).recording_mode {
+                        self.trigger_record_mode(cx);
+                    } else if let Some(exported) = self.session.read(cx).build_exported_image() {
+                        let coord = self.coordinator.clone();
+                        coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
+                    }
                 }
             }
             "c" if !ctrl_or_cmd && !self.session.read(cx).annot_mode => {

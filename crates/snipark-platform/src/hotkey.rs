@@ -18,6 +18,7 @@ pub enum GlobalHotkeyAction {
     TogglePanel,
     StartScreenshot,
     PinClipboard,
+    StartRecording,
     OpenCategory(String),
 }
 
@@ -294,6 +295,7 @@ fn command_to_global_action(command: &CommandId) -> Option<GlobalHotkeyAction> {
         CommandId::TogglePanel => Some(GlobalHotkeyAction::TogglePanel),
         CommandId::StartScreenshot => Some(GlobalHotkeyAction::StartScreenshot),
         CommandId::PinClipboard => Some(GlobalHotkeyAction::PinClipboard),
+        CommandId::StartRecording => Some(GlobalHotkeyAction::StartRecording),
         CommandId::OpenCategory { category_id } => {
             Some(GlobalHotkeyAction::OpenCategory(category_id.clone()))
         }

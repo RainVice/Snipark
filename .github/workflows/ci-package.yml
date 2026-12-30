@@ -34,8 +34,6 @@ jobs:
 
       - name: Check for unused workspace dependencies (cargo-machete)
         uses: bnjbvr/cargo-machete@v0.9.1
-        with:
-          args: crates
 
       - name: Verify UI 3-way zero coupling (clipboard / capture / settings)
         run: |

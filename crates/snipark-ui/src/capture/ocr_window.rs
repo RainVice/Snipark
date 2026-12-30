@@ -755,6 +755,7 @@ impl Render for OcrResultWindowView {
         let text_for_trans = ocr_text.clone().unwrap_or_default();
         let text_for_tr_retry = text_for_trans.clone();
         let text_for_tr_consent = text_for_trans.clone();
+        let text_for_tr_switch = text_for_trans.clone();
         let copied_flash = self.copied_flash;
 
         let mut text_card = div()
@@ -946,8 +947,10 @@ impl Render for OcrResultWindowView {
             );
         }
 
-        if has_text
-            && let Some(card) = render_inline_translation_card(
+        if has_text {
+            let coord_tr_switch = self.coordinator.clone();
+            let weak_tr_switch = cx.entity().downgrade();
+            if let Some(card) = render_inline_translation_card(
                 &self.translation_state,
                 locale,
                 shell_dark,
@@ -975,10 +978,17 @@ impl Render for OcrResultWindowView {
                             c.open_settings_from_capture(false, cx);
                         });
                     }),
+                    on_switch_provider: std::rc::Rc::new(move |provider, cx| {
+                        coord_tr_switch
+                            .update(cx, |c, cx| c.switch_translation_provider(provider, cx));
+                        let txt = text_for_tr_switch.clone();
+                        let _ =
+                            weak_tr_switch.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                    }),
                 },
-            )
-        {
-            text_card = text_card.child(div().flex_shrink_0().child(card));
+            ) {
+                text_card = text_card.child(div().flex_shrink_0().child(card));
+            }
         }
 
         // 4. Calm bottom keycap hints bar matching Snipark MainPanel conventions.

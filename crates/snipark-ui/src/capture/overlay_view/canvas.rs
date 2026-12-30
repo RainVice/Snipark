@@ -119,6 +119,7 @@ impl Render for CaptureOverlayView {
         let theme = ThemeTokens::resolve(theme_mode, window.appearance());
         let glass = s.glass.clamped();
         let locale = s.locale;
+        let recording_mode = s.recording_mode;
         let is_dragging = s.is_dragging();
         let annot_mode = s.annot_mode;
         let active_tool = s.active_tool;
@@ -1133,6 +1134,41 @@ impl Render for CaptureOverlayView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(0xF8FAFC))
                                     .child(st.message),
+                            ),
+                    ),
+            );
+        } else if recording_mode
+            && !self.editor_only
+            && sel_phys_opt.is_none()
+            && active_display_idx == disp_idx
+        {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(18.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(6.5))
+                            .rounded_full()
+                            .bg(rgba(0x0F172AE8))
+                            .border_1()
+                            .border_color(rgba(0xEF444466))
+                            .shadow(ThemeTokens::dark().popover_shadow())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgb(0xEF4444)))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xF8FAFC))
+                                    .child(t(locale, TextKey::CaptureRecordingSelectHint)),
                             ),
                     ),
             );
