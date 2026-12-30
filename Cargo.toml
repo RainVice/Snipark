@@ -17,6 +17,7 @@ members = [
 version = "0.1.13"
 edition = "2024"
 license = "MIT"
+publish = false
 
 [workspace.dependencies]
 snipark-domain = { path = "crates/snipark-domain" }
@@ -167,11 +168,6 @@ objc2-core-media = { version = "0.3", features = [
     "CMFormatDescription",
     "CMSampleBuffer",
     "CMTime",
-    "std",
-] }
-objc2-core-video = { version = "0.3", features = [
-    "CVImageBuffer",
-    "CVPixelBuffer",
     "std",
 ] }
 objc2-core-foundation = { version = "0.3", features = [

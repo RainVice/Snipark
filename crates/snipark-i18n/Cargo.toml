@@ -3,6 +3,7 @@ name = "snipark-i18n"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 snipark-domain.workspace = true
