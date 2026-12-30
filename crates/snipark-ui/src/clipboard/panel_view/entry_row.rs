@@ -1,5 +1,8 @@
-use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px};
-use snipark_domain::{ContentKind, Entry, ResolvedLocale, SourceConfidence, SourceFilter};
+use gpui::{AnyElement, Entity, MouseButton, div, prelude::*, px, rgba};
+use snipark_domain::{
+    ContentKind, Entry, ResolvedLocale, SourceConfidence, SourceFilter, detect_code_language,
+    parse_color,
+};
 use snipark_i18n::{TextKey, t};
 
 use super::{ActiveOverlay, MainPanelView};
@@ -75,15 +78,49 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
     let meta = format_entry_meta(entry, locale);
     let rel_time = format_relative_time(entry.last_copied_at, locale);
 
-    let leading_tile: AnyElement = if entry.kind == ContentKind::Text && app_key != "unknown" {
+    let detected_color = matches!(entry.kind, ContentKind::Text | ContentKind::Code)
+        .then(|| entry.plain_text().and_then(parse_color))
+        .flatten();
+    let detected_lang = (entry.kind == ContentKind::Code)
+        .then(|| entry.plain_text().and_then(detect_code_language))
+        .flatten();
+
+    let leading_tile: AnyElement = if let Some(col) = detected_color {
+        let border_c = if col.perceived_luma() > 0.72 {
+            rgba(0x00000033)
+        } else {
+            rgba(0xFFFFFF33)
+        };
         div()
+            .size(px(26.0))
+            .rounded(px(7.0))
+            .bg(rgba(col.to_rgba_u32()))
+            .border_1()
+            .border_color(border_c)
+            .into_any_element()
+    } else if entry.kind == ContentKind::Text && app_key != "unknown" {
+        div()
+            .size(px(26.0))
+            .rounded(px(7.0))
+            .bg(tile_bg)
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(px(11.5))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(tile_fg)
             .child(monogram.unwrap_or_else(|| "T".into()))
             .into_any_element()
     } else {
-        icon(content_kind_icon(entry.kind), 13.5, tile_fg).into_any_element()
+        div()
+            .size(px(26.0))
+            .rounded(px(7.0))
+            .bg(tile_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(content_kind_icon(entry.kind), 13.5, tile_fg))
+            .into_any_element()
     };
 
     let ws_click = workspace.clone();
@@ -170,18 +207,8 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
                     .bg(theme.accent),
             )
         })
-        // Solid anti-swallow app/type icon tile (never fades into colorful wallpaper)
-        .child(
-            div()
-                .flex_shrink_0()
-                .size(px(26.0))
-                .rounded(px(7.0))
-                .bg(tile_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(leading_tile),
-        )
+        // Solid anti-swallow app/type icon tile or live E05 color swatch
+        .child(div().flex_shrink_0().child(leading_tile))
         // Center two-line summary + metadata
         .child(
             div()
@@ -218,6 +245,20 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(app_name),
                         )
+                        .when_some(detected_lang, |el, lang| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.0))
+                                    .py(px(0.5))
+                                    .rounded(px(3.0))
+                                    .bg(theme.chip_bg)
+                                    .font_family("monospace")
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_secondary)
+                                    .child(lang.label()),
+                            )
+                        })
                         .when_some(remote_device_name, |el, dev_name| {
                             el.child(
                                 div()

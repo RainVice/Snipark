@@ -16,6 +16,7 @@ use snipark_application::TranslationViewState;
 use snipark_domain::{
     CategoryFilter, CommandId, ContentKind, Entry, EntryId, GlassEngine, GlassSettings,
     PlacementSide, Point, PreviewDisplayMode, Rect, ResolvedLocale, SourceFilter, SystemCategory,
+    query_has_filter_syntax,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{BackdropRgba, capture_own_window_region_rgba};
@@ -721,7 +722,9 @@ impl MainPanelView {
             ActiveOverlay::EditEntry(_) => {
                 self.edit_input.read(cx).is_focused_composing_ime(window)
             }
-            ActiveOverlay::None | ActiveOverlay::ContextMenu { .. } => {
+            ActiveOverlay::None
+            | ActiveOverlay::ContextMenu { .. }
+            | ActiveOverlay::TextTransformMenu { .. } => {
                 self.search_input.read(cx).is_focused_composing_ime(window)
             }
         }
@@ -925,6 +928,7 @@ impl MainPanelView {
             known_devices,
             start_shot_cb,
             start_shot_sc,
+            search_literal_mode,
         ) = {
             let ws = self.workspace.read(cx);
             let is_mac = snipark_platform::is_macos();
@@ -946,10 +950,13 @@ impl MainPanelView {
                 ws.known_devices.clone(),
                 ws.host_callbacks.on_start_screenshot.clone(),
                 shot_sc,
+                ws.search_literal_mode,
             )
         };
         let search_focused = self.search_input.focus_handle(cx).is_focused(window);
-        let search_non_empty = !self.search_input.read(cx).text().is_empty();
+        let search_text = self.search_input.read(cx).text().to_string();
+        let search_non_empty = !search_text.is_empty();
+        let show_literal_toggle = search_literal_mode || query_has_filter_syntax(&search_text);
         let is_solid = glass_settings.engine == GlassEngine::Solid;
         let reduce_motion = snipark_platform::prefers_reduced_motion();
         let btn_spring = spring_for_motion(
@@ -998,6 +1005,7 @@ impl MainPanelView {
         let source_active = !matches!(source_filter, SourceFilter::All) || device_filter.is_some();
         let ws_pin = self.workspace.clone();
         let ws_set = self.workspace.clone();
+        let ws_literal = self.workspace.clone();
         let pin_tip = if pinned_window {
             TextKey::CmdUnpinWindow
         } else {
@@ -1063,6 +1071,49 @@ impl MainPanelView {
                         },
                     ))
                     .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .when(show_literal_toggle, |el| {
+                        let tip_key = if search_literal_mode {
+                            TextKey::SearchLiteralModeTooltipOn
+                        } else {
+                            TextKey::SearchLiteralModeTooltipOff
+                        };
+                        el.child(
+                            div()
+                                .id("search-literal-toggle")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(if search_literal_mode {
+                                    theme.accent_solid
+                                } else {
+                                    theme.chip_bg
+                                })
+                                .hover(|s| {
+                                    if search_literal_mode {
+                                        s.opacity(0.90)
+                                    } else {
+                                        s.bg(theme.row_hover_bg)
+                                    }
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(if search_literal_mode {
+                                    theme.text_on_accent
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .tooltip(move |_, cx| simple_tooltip(t(locale, tip_key), theme, cx))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ws_literal.update(cx, |ws, cx| {
+                                        ws.toggle_search_literal_mode(cx);
+                                    });
+                                })
+                                .child(t(locale, TextKey::SearchLiteralModeBadge)),
+                        )
+                    })
                     .when(search_non_empty, |el| {
                         el.child(
                             div()
@@ -2207,6 +2258,9 @@ impl Render for MainPanelView {
             panel_open_anchor,
             panel_revealed_epoch,
             opening_panel,
+            json_preview_mode,
+            frequent_phrases,
+            show_frequent_bar,
         ) = {
             let ws = self.workspace.read(cx);
             let embedded = ws.settings.preview_mode == PreviewDisplayMode::Embedded
@@ -2233,6 +2287,9 @@ impl Render for MainPanelView {
                         "Ctrl+Z".into()
                     }
                 });
+            let show_freq = ws.settings.show_frequent_phrases
+                && ws.search_query.is_empty()
+                && !ws.frequent_phrases.is_empty();
             (
                 ws.settings.theme,
                 ws.locale,
@@ -2255,6 +2312,13 @@ impl Render for MainPanelView {
                 ws.panel_open_anchor,
                 ws.panel_revealed_epoch,
                 ws.opening_panel,
+                ws.json_preview_mode,
+                if show_freq {
+                    ws.frequent_phrases.clone()
+                } else {
+                    Vec::new()
+                },
+                show_freq,
             )
         };
 
@@ -2320,6 +2384,87 @@ impl Render for MainPanelView {
             ))
             .child(top_bar)
             .child(category_bar);
+
+        if show_frequent_bar {
+            let mut strip = div()
+                .id("frequent-phrases-strip")
+                .flex_shrink_0()
+                .w_full()
+                .px(px(12.0))
+                .pb(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_tertiary)
+                        .child(icon(Icon::Sparkles, 10.5, theme.accent))
+                        .child(t(locale, TextKey::FrequentPhrasesLabel)),
+                );
+            for (idx, phrase) in frequent_phrases.into_iter().enumerate() {
+                let ws_copy = self.workspace.clone();
+                let copy_text = phrase.text.clone();
+                let label: String = phrase
+                    .summary
+                    .chars()
+                    .take(18)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                let count_str = phrase.copy_count.to_string();
+                let tip = t_args(
+                    locale,
+                    TextKey::FrequentPhraseTooltip,
+                    &[("count", &count_str)],
+                );
+                strip = strip.child(
+                    div()
+                        .id(("freq-phrase-chip", idx))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .max_w(px(138.0))
+                        .px(px(7.0))
+                        .py(px(2.5))
+                        .rounded(px(RADIUS_CHIP))
+                        .bg(theme.chip_bg)
+                        .hover(|s| s.bg(theme.row_hover_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .tooltip(move |_, cx| simple_tooltip(tip.clone(), theme, cx))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let val = copy_text.clone();
+                            let toast = t(locale, TextKey::ToastCopiedOnly).to_string();
+                            ws_copy.update(cx, |ws, cx| ws.copy_direct_value(&val, toast, cx));
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .text_size(px(9.5))
+                                .text_color(theme.text_tertiary)
+                                .child(format!("×{count_str}")),
+                        ),
+                );
+            }
+            card = card.child(strip);
+        }
 
         if show_onboarding {
             card = card.child(
@@ -2481,6 +2626,7 @@ impl Render for MainPanelView {
                             scroll_handle: None,
                             cached_file_exists: None,
                             cached_image_exists: None,
+                            json_preview_mode,
                         })),
                 )
                 .into_any_element()

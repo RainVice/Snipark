@@ -58,6 +58,7 @@ pure-onnx-ocr = "0.3.2"
 resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 directories = "6.0"
 url = "2.5"
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 sys-locale = "0.3"
 keyring = "4.2"
 tempfile = "3.20"

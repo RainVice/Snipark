@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Local, NaiveTime, TimeZone, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -13,8 +13,8 @@ use snipark_domain::{
     classify_representations, compute_payload_hash, current_platform_tag,
 };
 use snipark_storage::{
-    ClearRange, EntryQuery, NewCapturedEntry, SecretStore, SourceFacet, Storage, StorageStats,
-    secrets::TRANSLATION_API_KEY_ACCOUNT,
+    ClearRange, EntryQuery, LocalUsageStats, NewCapturedEntry, SecretStore, SourceFacet, Storage,
+    StorageStats, secrets::TRANSLATION_API_KEY_ACCOUNT,
 };
 use snipark_translation::{OpenAiCompatibleTranslator, TranslationRequest, TranslationResponse};
 
@@ -896,6 +896,18 @@ impl ClipboardService {
 
     pub fn storage_stats(&self) -> Result<StorageStats, AppError> {
         Ok(self.storage()?.storage_stats()?)
+    }
+
+    pub fn local_usage_stats(&self, phrase_limit: usize) -> Result<LocalUsageStats, AppError> {
+        let today = Local::now().date_naive();
+        let today_start_utc = Local
+            .from_local_datetime(&today.and_time(NaiveTime::MIN))
+            .earliest()
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|| Utc::now() - chrono::Duration::hours(24));
+        Ok(self
+            .storage()?
+            .local_usage_stats(today_start_utc, phrase_limit)?)
     }
 
     pub fn vacuum_and_clean(&self) -> Result<u64, AppError> {

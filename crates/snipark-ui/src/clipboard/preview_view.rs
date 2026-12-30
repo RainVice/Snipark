@@ -8,13 +8,17 @@ use gpui::{
     sampled_easing,
 };
 use snipark_application::TranslationViewState;
-use snipark_domain::{ContentKind, Entry, EntryId, GlassEngine, PlacementSide, ResolvedLocale};
+use snipark_domain::{
+    CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, ParsedColor, PlacementSide,
+    ResolvedLocale, TextTransform, detect_code_language, format_json_folded, parse_color,
+    parse_structured_json, preview_unix_timestamp_hint, preview_url_decode_hint,
+};
 use snipark_i18n::{TextKey, t, t_args};
 
 use crate::clipboard::workspace::{
-    BubbleAnimPhase, WorkspaceModel, clear_bubble_state, close_panel_and_preview_from,
-    match_panel_shortcut, request_open_settings_at, schedule_dual_window_blur_check,
-    spawn_idle_memory_trim,
+    BubbleAnimPhase, JsonPreviewMode, WorkspaceModel, clear_bubble_state,
+    close_panel_and_preview_from, match_panel_shortcut, request_open_settings_at,
+    schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
@@ -22,7 +26,7 @@ use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP, motion_duration_ms, spring_for_motion,
 };
-use crate::shared::rich_text::parse_rich_entry;
+use crate::shared::rich_text::{highlight_code_text, parse_rich_entry};
 use crate::shared::theme::{
     RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
 };
@@ -262,6 +266,7 @@ impl Render for PreviewBubbleView {
             sync_epoch,
             close_anim_epoch,
             preview_side,
+            json_preview_mode,
         ) = {
             let ws = self.workspace.read(cx);
             (
@@ -280,6 +285,7 @@ impl Render for PreviewBubbleView {
                 ws.bubble_sync_epoch,
                 ws.bubble_close_anim_epoch,
                 ws.preview_side,
+                ws.json_preview_mode,
             )
         };
 
@@ -330,6 +336,7 @@ impl Render for PreviewBubbleView {
                 scroll_handle: Some(&self.scroll_handle),
                 cached_file_exists: Some(&self.cached_file_exists),
                 cached_image_exists: self.cached_image_exists,
+                json_preview_mode,
             }));
 
         let glass_shell = div()
@@ -432,6 +439,7 @@ pub struct PreviewBodyProps<'a> {
     pub scroll_handle: Option<&'a ScrollHandle>,
     pub cached_file_exists: Option<&'a [bool]>,
     pub cached_image_exists: Option<bool>,
+    pub json_preview_mode: JsonPreviewMode,
 }
 
 /// Pure content-only preview body shared between the floating Liquid Glass bubble and the
@@ -449,6 +457,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
         scroll_handle,
         cached_file_exists,
         cached_image_exists,
+        json_preview_mode,
     } = props;
 
     let Some(entry) = selected else {
@@ -921,6 +930,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 scroll_handle,
                 cached_file_exists,
                 cached_image_exists,
+                json_preview_mode,
             },
         ),
     }
@@ -1260,13 +1270,207 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
         ContentKind::Code => {
             let styled = parse_rich_entry(entry.html(), entry.rtf(), theme.is_dark, theme.accent);
             let raw = entry.plain_text().unwrap_or(&entry.summary);
+
+            if let Some(color) = parse_color(raw) {
+                return render_color_preview_card(color, raw, workspace, theme, locale);
+            }
+
+            if let Some(json_val) = parse_structured_json(raw) {
+                let json_mode = props.json_preview_mode;
+                let displayed = match json_mode {
+                    JsonPreviewMode::Pretty => {
+                        serde_json::to_string_pretty(&json_val).unwrap_or_else(|_| raw.to_string())
+                    }
+                    JsonPreviewMode::Folded => format_json_folded(&json_val, 1),
+                    JsonPreviewMode::Raw => raw.to_string(),
+                };
+                let total_chars = displayed.chars().count();
+                let truncated = total_chars > PREVIEW_CHAR_LIMIT;
+                let clipped: String = displayed.chars().take(PREVIEW_CHAR_LIMIT).collect();
+                let highlighted = highlight_code_text(&clipped, CodeLanguage::Json, theme.is_dark);
+
+                let mode_pill = |id: &'static str,
+                                 label: &'static str,
+                                 target: JsonPreviewMode,
+                                 ws_m: Entity<WorkspaceModel>| {
+                    let active = json_mode == target;
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px(px(6.5))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            theme.accent_solid
+                        } else {
+                            theme.chip_bg
+                        })
+                        .hover(|s| if active { s } else { s.bg(theme.row_hover_bg) })
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if active {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_secondary
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            ws_m.update(cx, |ws, cx| ws.set_json_preview_mode(target, cx));
+                        })
+                        .child(label)
+                };
+
+                let raw_pretty = raw.to_string();
+                let raw_min = raw.to_string();
+                let ws_pretty = workspace.clone();
+                let ws_min = workspace.clone();
+
+                let header = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(theme.divider)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(theme.accent_soft)
+                                    .font_family("monospace")
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child("JSON"),
+                            )
+                            .child(mode_pill(
+                                "json-mode-pretty",
+                                t(locale, TextKey::PreviewJsonPretty),
+                                JsonPreviewMode::Pretty,
+                                workspace.clone(),
+                            ))
+                            .child(mode_pill(
+                                "json-mode-fold",
+                                t(locale, TextKey::PreviewJsonFold),
+                                JsonPreviewMode::Folded,
+                                workspace.clone(),
+                            ))
+                            .child(mode_pill(
+                                "json-mode-raw",
+                                t(locale, TextKey::PreviewJsonRaw),
+                                JsonPreviewMode::Raw,
+                                workspace,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("json-copy-pretty")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chip_bg)
+                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_primary)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let r = raw_pretty.clone();
+                                        ws_pretty.update(cx, |ws, cx| {
+                                            ws.copy_transformed_text(
+                                                &r,
+                                                TextTransform::JsonPretty,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(t(locale, TextKey::PreviewCopyPretty)),
+                            )
+                            .child(
+                                div()
+                                    .id("json-copy-min")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chip_bg)
+                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_secondary)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let r = raw_min.clone();
+                                        ws_min.update(cx, |ws, cx| {
+                                            ws.copy_transformed_text(
+                                                &r,
+                                                TextTransform::JsonMinify,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(t(locale, TextKey::PreviewCopyMinified)),
+                            ),
+                    );
+
+                let mut box_el = div()
+                    .id("preview-json-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .font_family("monospace")
+                    .text_size(px(12.0))
+                    .line_height(px(19.0))
+                    .text_color(theme.text_primary)
+                    .child(highlighted)
+                    .when(truncated, |el| {
+                        el.child(render_truncation_pill(total_chars, theme, locale))
+                    });
+                if let Some(sh) = scroll_handle {
+                    box_el = box_el.track_scroll(sh);
+                }
+                return div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(box_el)
+                    .into_any_element();
+            }
+
+            let detected_lang = detect_code_language(raw);
             let total_chars = raw.chars().count();
             let truncated = total_chars > PREVIEW_CHAR_LIMIT;
             let content: AnyElement = if let Some(rich) = styled {
                 rich.into_styled_text().into_any_element()
             } else {
                 let clipped: String = raw.chars().take(PREVIEW_CHAR_LIMIT).collect();
-                div().child(clipped).into_any_element()
+                if let Some(lang) = detected_lang {
+                    highlight_code_text(&clipped, lang, theme.is_dark).into_any_element()
+                } else {
+                    div().child(clipped).into_any_element()
+                }
             };
             let mut box_el = div()
                 .id("preview-code-scroll")
@@ -1276,7 +1480,7 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                 .w_full()
                 .overflow_y_scroll()
                 .px(px(14.0))
-                .py(px(12.0))
+                .py(px(10.0))
                 .font_family("monospace")
                 .text_size(px(12.0))
                 .line_height(px(19.0))
@@ -1288,10 +1492,43 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
             if let Some(sh) = scroll_handle {
                 box_el = box_el.track_scroll(sh);
             }
-            box_el.into_any_element()
+            if let Some(lang) = detected_lang {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(theme.divider)
+                            .child(icon(Icon::Code, 11.5, theme.accent))
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_secondary)
+                                    .child(lang.label()),
+                            ),
+                    )
+                    .child(box_el)
+                    .into_any_element()
+            } else {
+                box_el.into_any_element()
+            }
         }
         ContentKind::Link => {
             let raw = entry.plain_text().unwrap_or(&entry.summary);
+            let url_decoded = preview_url_decode_hint(raw);
             let total_chars = raw.chars().count();
             let truncated = total_chars > PREVIEW_CHAR_LIMIT;
             let clipped: String = raw.chars().take(PREVIEW_CHAR_LIMIT).collect();
@@ -1315,11 +1552,74 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
             if let Some(sh) = scroll_handle {
                 box_el = box_el.track_scroll(sh);
             }
-            box_el.into_any_element()
+            if let Some(decoded) = url_decoded {
+                let ws_dec = workspace;
+                let dec_copy = decoded.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(theme.divider)
+                            .child(
+                                div()
+                                    .id("preview-link-decode-btn")
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .bg(theme.chip_bg)
+                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_primary)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let val = dec_copy.clone();
+                                        let action = t(locale, TextKey::TransformUrlDecode);
+                                        let msg = t_args(
+                                            locale,
+                                            TextKey::ToastTransformCopied,
+                                            &[("action", action)],
+                                        );
+                                        ws_dec.update(cx, |ws, cx| {
+                                            ws.copy_direct_value(&val, msg, cx);
+                                        });
+                                    })
+                                    .child(icon(Icon::Sparkles, 10.5, theme.accent))
+                                    .child(t(locale, TextKey::PreviewQuickUrlDecode)),
+                            ),
+                    )
+                    .child(box_el)
+                    .into_any_element()
+            } else {
+                box_el.into_any_element()
+            }
         }
         ContentKind::Text => {
             let styled = parse_rich_entry(entry.html(), entry.rtf(), theme.is_dark, theme.accent);
             let raw = entry.plain_text().unwrap_or(&entry.summary);
+
+            if let Some(color) = parse_color(raw) {
+                return render_color_preview_card(color, raw, workspace, theme, locale);
+            }
+
+            let ts_hint = preview_unix_timestamp_hint(raw);
+            let url_decoded = preview_url_decode_hint(raw);
             let total_chars = raw.chars().count();
             let truncated = total_chars > PREVIEW_CHAR_LIMIT;
             let content: AnyElement = if let Some(rich) = styled {
@@ -1347,9 +1647,240 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
             if let Some(sh) = scroll_handle {
                 box_el = box_el.track_scroll(sh);
             }
-            box_el.into_any_element()
+
+            if ts_hint.is_some() || url_decoded.is_some() {
+                let mut quick_bar = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(6.5))
+                    .border_b_1()
+                    .border_color(theme.divider);
+
+                if let Some(local_str) = ts_hint {
+                    let ws_ts = workspace.clone();
+                    let ts_copy = local_str.clone();
+                    quick_bar = quick_bar.child(
+                        div()
+                            .id("preview-quick-ts-btn")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(theme.accent_soft)
+                            .hover(|s| s.opacity(0.88))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let val = ts_copy.clone();
+                                let action = t(locale, TextKey::TransformTimestampToDate);
+                                let msg = t_args(
+                                    locale,
+                                    TextKey::ToastTransformCopied,
+                                    &[("action", action)],
+                                );
+                                ws_ts.update(cx, |ws, cx| ws.copy_direct_value(&val, msg, cx));
+                            })
+                            .child(icon(Icon::Clock, 10.5, theme.accent))
+                            .child(t_args(
+                                locale,
+                                TextKey::PreviewQuickTimestamp,
+                                &[("time", &local_str)],
+                            )),
+                    );
+                }
+                if let Some(decoded) = url_decoded {
+                    let ws_dec = workspace;
+                    let dec_copy = decoded;
+                    quick_bar = quick_bar.child(
+                        div()
+                            .id("preview-quick-url-btn")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(theme.chip_bg)
+                            .hover(|s| s.bg(theme.row_hover_bg))
+                            .text_size(px(10.5))
+                            .text_color(theme.text_primary)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let val = dec_copy.clone();
+                                let action = t(locale, TextKey::TransformUrlDecode);
+                                let msg = t_args(
+                                    locale,
+                                    TextKey::ToastTransformCopied,
+                                    &[("action", action)],
+                                );
+                                ws_dec.update(cx, |ws, cx| ws.copy_direct_value(&val, msg, cx));
+                            })
+                            .child(icon(Icon::Sparkles, 10.5, theme.accent))
+                            .child(t(locale, TextKey::PreviewQuickUrlDecode)),
+                    );
+                }
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(quick_bar)
+                    .child(box_el)
+                    .into_any_element()
+            } else {
+                box_el.into_any_element()
+            }
         }
     }
+}
+
+/// Renders the `E05` standalone color preview card with live swatch and one-click HEX/RGB/HSL
+/// copy pills (never mutating the original clipboard entry).
+fn render_color_preview_card(
+    color: ParsedColor,
+    raw: &str,
+    workspace: Entity<WorkspaceModel>,
+    theme: ThemeTokens,
+    locale: ResolvedLocale,
+) -> AnyElement {
+    let hex_str = color.to_hex();
+    let rgb_str = color.to_rgb_css();
+    let hsl_str = color.to_hsl_css();
+    let on_swatch_ink = if color.perceived_luma() > 0.56 {
+        rgba(0x090D16E8)
+    } else {
+        rgba(0xF8FAFCF5)
+    };
+    let swatch_border = if color.perceived_luma() > 0.72 {
+        rgba(0x00000026)
+    } else {
+        rgba(0xFFFFFF2A)
+    };
+
+    let format_row =
+        |id: &'static str, tag: &'static str, value: String, ws_c: Entity<WorkspaceModel>| {
+            let copy_val = value.clone();
+            div()
+                .id(id)
+                .cursor_pointer()
+                .w_full()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(RADIUS_CHIP))
+                .bg(theme.input_bg)
+                .hover(|s| s.bg(theme.row_hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    let val = copy_val.clone();
+                    let msg = t_args(locale, TextKey::PreviewColorCopied, &[("value", &val)]);
+                    ws_c.update(cx, |ws, cx| ws.copy_direct_value(&val, msg, cx));
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(30.0))
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text_tertiary)
+                                .child(tag),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(theme.text_primary)
+                                .child(value),
+                        ),
+                )
+                .child(icon(Icon::Copy, 11.0, theme.text_secondary))
+        };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .p(px(11.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(56.0))
+                .rounded(px(RADIUS_IMAGE_INNER))
+                .bg(rgba(color.to_rgba_u32()))
+                .border_1()
+                .border_color(swatch_border)
+                .px(px(11.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(on_swatch_ink)
+                        .opacity(0.84)
+                        .child(t(locale, TextKey::PreviewColorTitle)),
+                )
+                .child(
+                    div().flex().items_center().justify_between().child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(on_swatch_ink)
+                            .child(raw.trim().to_string()),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(format_row(
+                    "color-copy-hex",
+                    "HEX",
+                    hex_str,
+                    workspace.clone(),
+                ))
+                .child(format_row(
+                    "color-copy-rgb",
+                    "RGB",
+                    rgb_str,
+                    workspace.clone(),
+                ))
+                .child(format_row("color-copy-hsl", "HSL", hsl_str, workspace)),
+        )
+        .into_any_element()
 }
 
 fn render_missing_image_fallback(theme: ThemeTokens, locale: ResolvedLocale) -> AnyElement {

@@ -5,7 +5,10 @@ pub mod secrets;
 pub mod sync_store;
 
 pub use attachments::AttachmentStore;
-pub use db::{ClearRange, EntryQuery, NewCapturedEntry, SourceFacet, Storage, StorageStats};
+pub use db::{
+    ClearRange, EntryQuery, FrequentPhrase, LocalUsageStats, NewCapturedEntry, SourceFacet,
+    Storage, StorageStats,
+};
 pub use error::StorageError;
 pub use secrets::{
     MemorySecretStore, OsKeyringSecretStore, SYNC_DEVICE_IDENTITY_ACCOUNT,

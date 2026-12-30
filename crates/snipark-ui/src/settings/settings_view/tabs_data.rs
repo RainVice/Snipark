@@ -1663,8 +1663,153 @@ impl SettingsWindowView {
     ) -> AnyElement {
         let theme = style.theme;
         let stats = &self.cached_storage_stats;
+        let usage = &self.cached_usage_stats;
+        let (show_freq, show_stats) = {
+            let s = &self.config.read(cx).settings;
+            (s.show_frequent_phrases, s.show_local_stats)
+        };
+        let cfg_freq = self.config.clone();
+        let view_stats_toggle = cx.entity();
         let view_clean = cx.entity();
         let view_diag = cx.entity();
+
+        let mut usage_rows: Vec<AnyElement> = vec![
+            stat_card_row(
+                theme,
+                t(locale, TextKey::SettingStatsTotalCopies),
+                usage.total_copies.to_string(),
+            ),
+            stat_card_row(
+                theme,
+                t(locale, TextKey::SettingStatsTodayCopies),
+                usage.copies_today.to_string(),
+            ),
+        ];
+
+        if !usage.top_sources.is_empty() {
+            let max_src = usage
+                .top_sources
+                .iter()
+                .map(|s| s.entry_count)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut src_col = div().w_full().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::SettingStatsTopSources)),
+            );
+            for src in &usage.top_sources {
+                let ratio = (src.entry_count as f32 / max_src as f32).clamp(0.08, 1.0);
+                let cnt_lbl = t_args(
+                    locale,
+                    TextKey::SettingStatsCountSuffix,
+                    &[("count", &src.entry_count.to_string())],
+                );
+                src_col = src_col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child(src.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("monospace")
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_tertiary)
+                                        .child(cnt_lbl),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.5))
+                                .rounded_full()
+                                .bg(theme.chip_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        ),
+                );
+            }
+            usage_rows.push(src_col.into_any_element());
+        }
+
+        if !usage.frequent_phrases.is_empty() {
+            let mut phr_col = div().w_full().flex().flex_col().gap(px(5.0)).child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme.text_secondary)
+                    .child(t(locale, TextKey::SettingStatsTopPhrases)),
+            );
+            for phrase in &usage.frequent_phrases {
+                let cnt_lbl = t_args(
+                    locale,
+                    TextKey::SettingStatsCountSuffix,
+                    &[("count", &phrase.copy_count.to_string())],
+                );
+                phr_col = phr_col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(8.0))
+                        .py(px(4.5))
+                        .rounded(px(RADIUS_CHIP))
+                        .bg(theme.input_bg)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(phrase.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family("monospace")
+                                .text_size(px(11.0))
+                                .text_color(theme.accent)
+                                .child(cnt_lbl),
+                        ),
+                );
+            }
+            usage_rows.push(phr_col.into_any_element());
+        } else {
+            usage_rows.push(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(t(locale, TextKey::SettingStatsEmpty))
+                    .into_any_element(),
+            );
+        }
 
         div()
             .w_full()
@@ -1697,6 +1842,60 @@ impl SettingsWindowView {
                     ),
                 ],
             ))
+            .child(section_label(
+                theme,
+                t(locale, TextKey::SettingStatsSectionTitle),
+            ))
+            .child(setting_card(
+                style,
+                vec![
+                    toggle_card_row(
+                        "toggle-show-frequent-phrases",
+                        t(locale, TextKey::SettingShowFrequentPhrases),
+                        Some(t(locale, TextKey::SettingShowFrequentPhrasesDesc)),
+                        show_freq,
+                        style,
+                        move |cx| {
+                            cfg_freq.update(cx, |cfg, cx| {
+                                cfg.update_setting(
+                                    |s| s.show_frequent_phrases = !s.show_frequent_phrases,
+                                    true,
+                                    cx,
+                                );
+                            });
+                        },
+                        cx,
+                    ),
+                    toggle_card_row(
+                        "toggle-show-local-stats",
+                        t(locale, TextKey::SettingShowLocalStats),
+                        Some(t(locale, TextKey::SettingShowLocalStatsDesc)),
+                        show_stats,
+                        style,
+                        move |cx| {
+                            view_stats_toggle.update(cx, |this, cx| {
+                                this.config.update(cx, |cfg, cx| {
+                                    cfg.update_setting(
+                                        |s| s.show_local_stats = !s.show_local_stats,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                                this.refresh_storage_stats(cx);
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    ),
+                ],
+            ))
+            .when(show_stats, |el| {
+                el.child(section_label(
+                    theme,
+                    t(locale, TextKey::SettingStatsCardTitle),
+                ))
+                .child(setting_card(style, usage_rows))
+            })
             .child(
                 div()
                     .flex()

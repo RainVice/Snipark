@@ -603,6 +603,51 @@ pub enum TextKey {
     FatalStartupTitle,
     FatalDbOpenFailed,
     FatalServiceInitFailed,
+    PreviewColorTitle,
+    PreviewColorCopied,
+    PreviewJsonPretty,
+    PreviewJsonFold,
+    PreviewJsonRaw,
+    PreviewCopyPretty,
+    PreviewCopyMinified,
+    PreviewQuickTimestamp,
+    PreviewQuickUrlDecode,
+    SearchLiteralModeBadge,
+    SearchLiteralModeTooltipOn,
+    SearchLiteralModeTooltipOff,
+    CmdTextTransforms,
+    TransformTrimWhitespace,
+    TransformStripNewlines,
+    TransformDedupeLines,
+    TransformUpperCase,
+    TransformLowerCase,
+    TransformTitleCase,
+    TransformJsonPretty,
+    TransformJsonMinify,
+    TransformUrlEncode,
+    TransformUrlDecode,
+    TransformTimestampToDate,
+    TransformDateToTimestamp,
+    ToastTransformCopied,
+    ErrTransformEmpty,
+    ErrTransformInvalidJson,
+    ErrTransformInvalidUrl,
+    ErrTransformInvalidTimestamp,
+    ErrTransformInvalidDate,
+    FrequentPhrasesLabel,
+    FrequentPhraseTooltip,
+    SettingStatsSectionTitle,
+    SettingShowFrequentPhrases,
+    SettingShowFrequentPhrasesDesc,
+    SettingShowLocalStats,
+    SettingShowLocalStatsDesc,
+    SettingStatsCardTitle,
+    SettingStatsTotalCopies,
+    SettingStatsTodayCopies,
+    SettingStatsTopSources,
+    SettingStatsTopPhrases,
+    SettingStatsEmpty,
+    SettingStatsCountSuffix,
 }
 
 impl TextKey {
@@ -1151,6 +1196,51 @@ impl TextKey {
         Self::FatalStartupTitle,
         Self::FatalDbOpenFailed,
         Self::FatalServiceInitFailed,
+        Self::PreviewColorTitle,
+        Self::PreviewColorCopied,
+        Self::PreviewJsonPretty,
+        Self::PreviewJsonFold,
+        Self::PreviewJsonRaw,
+        Self::PreviewCopyPretty,
+        Self::PreviewCopyMinified,
+        Self::PreviewQuickTimestamp,
+        Self::PreviewQuickUrlDecode,
+        Self::SearchLiteralModeBadge,
+        Self::SearchLiteralModeTooltipOn,
+        Self::SearchLiteralModeTooltipOff,
+        Self::CmdTextTransforms,
+        Self::TransformTrimWhitespace,
+        Self::TransformStripNewlines,
+        Self::TransformDedupeLines,
+        Self::TransformUpperCase,
+        Self::TransformLowerCase,
+        Self::TransformTitleCase,
+        Self::TransformJsonPretty,
+        Self::TransformJsonMinify,
+        Self::TransformUrlEncode,
+        Self::TransformUrlDecode,
+        Self::TransformTimestampToDate,
+        Self::TransformDateToTimestamp,
+        Self::ToastTransformCopied,
+        Self::ErrTransformEmpty,
+        Self::ErrTransformInvalidJson,
+        Self::ErrTransformInvalidUrl,
+        Self::ErrTransformInvalidTimestamp,
+        Self::ErrTransformInvalidDate,
+        Self::FrequentPhrasesLabel,
+        Self::FrequentPhraseTooltip,
+        Self::SettingStatsSectionTitle,
+        Self::SettingShowFrequentPhrases,
+        Self::SettingShowFrequentPhrasesDesc,
+        Self::SettingShowLocalStats,
+        Self::SettingShowLocalStatsDesc,
+        Self::SettingStatsCardTitle,
+        Self::SettingStatsTotalCopies,
+        Self::SettingStatsTodayCopies,
+        Self::SettingStatsTopSources,
+        Self::SettingStatsTopPhrases,
+        Self::SettingStatsEmpty,
+        Self::SettingStatsCountSuffix,
     ];
 }
 
@@ -1760,6 +1850,57 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::FatalServiceInitFailed => {
             "无法初始化 Snipark 服务（未修改或删除任何现有数据）。\n\n目录：{path}\n原因：{error}"
         }
+        TextKey::PreviewColorTitle => "颜色预览",
+        TextKey::PreviewColorCopied => "已复制色值：{value}",
+        TextKey::PreviewJsonPretty => "格式化",
+        TextKey::PreviewJsonFold => "折叠",
+        TextKey::PreviewJsonRaw => "原文",
+        TextKey::PreviewCopyPretty => "复制格式化",
+        TextKey::PreviewCopyMinified => "复制压缩",
+        TextKey::PreviewQuickTimestamp => "本地时间：{time}",
+        TextKey::PreviewQuickUrlDecode => "解码 URL",
+        TextKey::SearchLiteralModeBadge => "字面",
+        TextKey::SearchLiteralModeTooltipOn => "当前为字面搜索模式（点击恢复拼音与高级筛选）",
+        TextKey::SearchLiteralModeTooltipOff => "切换为字面搜索（按原样匹配，不解析筛选语法）",
+        TextKey::CmdTextTransforms => "文本处理",
+        TextKey::TransformTrimWhitespace => "去除首尾空白",
+        TextKey::TransformStripNewlines => "合并换行",
+        TextKey::TransformDedupeLines => "去除重复行",
+        TextKey::TransformUpperCase => "转为大写",
+        TextKey::TransformLowerCase => "转为小写",
+        TextKey::TransformTitleCase => "单词首字母大写",
+        TextKey::TransformJsonPretty => "JSON 格式化",
+        TextKey::TransformJsonMinify => "JSON 压缩",
+        TextKey::TransformUrlEncode => "URL 编码",
+        TextKey::TransformUrlDecode => "URL 解码",
+        TextKey::TransformTimestampToDate => "时间戳 → 本地日期",
+        TextKey::TransformDateToTimestamp => "日期 → Unix 时间戳",
+        TextKey::ToastTransformCopied => "已处理并复制：{action}",
+        TextKey::ErrTransformEmpty => "原文为空，无法处理（已保留原文）",
+        TextKey::ErrTransformInvalidJson => "不是合法 JSON，已保留原文：{detail}",
+        TextKey::ErrTransformInvalidUrl => "不是合法的 URL 编码，已保留原文",
+        TextKey::ErrTransformInvalidTimestamp => "不是合法的 Unix 时间戳，已保留原文",
+        TextKey::ErrTransformInvalidDate => {
+            "无法解析日期时间（支持 YYYY-MM-DD / ISO-8601），已保留原文"
+        }
+        TextKey::FrequentPhrasesLabel => "常用",
+        TextKey::FrequentPhraseTooltip => "已复制 {count} 次 · 点击立即复制",
+        TextKey::SettingStatsSectionTitle => "常用短语与本地统计",
+        TextKey::SettingShowFrequentPhrases => "主面板显示常用短语栏",
+        TextKey::SettingShowFrequentPhrasesDesc => {
+            "按本地重复复制次数展示高频非敏感短语，点击即可快速复制。"
+        }
+        TextKey::SettingShowLocalStats => "启用本地使用统计",
+        TextKey::SettingShowLocalStatsDesc => {
+            "完全基于本机已有历史事件计算复制次数与来源排行，零遥测、零联网。"
+        }
+        TextKey::SettingStatsCardTitle => "本地使用统计（零遥测）",
+        TextKey::SettingStatsTotalCopies => "累计复制次数",
+        TextKey::SettingStatsTodayCopies => "今日复制次数",
+        TextKey::SettingStatsTopSources => "高频来源应用",
+        TextKey::SettingStatsTopPhrases => "高频常用短语",
+        TextKey::SettingStatsEmpty => "暂无足够本地记录（同一非敏感内容复制 2 次及以上将自动归纳）",
+        TextKey::SettingStatsCountSuffix => "{count} 次",
     }
 }
 
@@ -2397,6 +2538,65 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::FatalServiceInitFailed => {
             "Unable to initialize Snipark services (existing data was not modified or deleted).\n\nFolder: {path}\nReason: {error}"
         }
+        TextKey::PreviewColorTitle => "Color Preview",
+        TextKey::PreviewColorCopied => "Copied color: {value}",
+        TextKey::PreviewJsonPretty => "Pretty",
+        TextKey::PreviewJsonFold => "Fold",
+        TextKey::PreviewJsonRaw => "Raw",
+        TextKey::PreviewCopyPretty => "Copy Pretty",
+        TextKey::PreviewCopyMinified => "Copy Minified",
+        TextKey::PreviewQuickTimestamp => "Local time: {time}",
+        TextKey::PreviewQuickUrlDecode => "Decode URL",
+        TextKey::SearchLiteralModeBadge => "Literal",
+        TextKey::SearchLiteralModeTooltipOn => {
+            "Literal search ON (click to re-enable pinyin & filter syntax)"
+        }
+        TextKey::SearchLiteralModeTooltipOff => {
+            "Switch to literal search (match exact text, ignore filter syntax)"
+        }
+        TextKey::CmdTextTransforms => "Text Transforms",
+        TextKey::TransformTrimWhitespace => "Trim Whitespace",
+        TextKey::TransformStripNewlines => "Strip Newlines",
+        TextKey::TransformDedupeLines => "Dedupe Lines",
+        TextKey::TransformUpperCase => "UPPERCASE",
+        TextKey::TransformLowerCase => "lowercase",
+        TextKey::TransformTitleCase => "Title Case",
+        TextKey::TransformJsonPretty => "JSON Pretty",
+        TextKey::TransformJsonMinify => "JSON Minify",
+        TextKey::TransformUrlEncode => "URL Encode",
+        TextKey::TransformUrlDecode => "URL Decode",
+        TextKey::TransformTimestampToDate => "Timestamp → Local Date",
+        TextKey::TransformDateToTimestamp => "Date → Unix Timestamp",
+        TextKey::ToastTransformCopied => "Transformed & copied: {action}",
+        TextKey::ErrTransformEmpty => "Text is empty; original preserved.",
+        TextKey::ErrTransformInvalidJson => "Invalid JSON; original preserved: {detail}",
+        TextKey::ErrTransformInvalidUrl => "Invalid URL percent-encoding; original preserved.",
+        TextKey::ErrTransformInvalidTimestamp => {
+            "Invalid Unix timestamp (10/13 digits); original preserved."
+        }
+        TextKey::ErrTransformInvalidDate => {
+            "Could not parse date/time (YYYY-MM-DD / ISO-8601); original preserved."
+        }
+        TextKey::FrequentPhrasesLabel => "Frequent",
+        TextKey::FrequentPhraseTooltip => "Copied {count} times · Click to copy",
+        TextKey::SettingStatsSectionTitle => "Frequent Phrases & Local Statistics",
+        TextKey::SettingShowFrequentPhrases => "Show Frequent Phrases Bar in Panel",
+        TextKey::SettingShowFrequentPhrasesDesc => {
+            "Display frequently repeated non-sensitive snippets above the list for one-click copy."
+        }
+        TextKey::SettingShowLocalStats => "Enable Local Usage Statistics",
+        TextKey::SettingShowLocalStatsDesc => {
+            "Computed strictly from local history events with zero telemetry or network requests."
+        }
+        TextKey::SettingStatsCardTitle => "Local Usage Statistics (Zero Telemetry)",
+        TextKey::SettingStatsTotalCopies => "Total Copy Events",
+        TextKey::SettingStatsTodayCopies => "Copies Today",
+        TextKey::SettingStatsTopSources => "Top Source Apps",
+        TextKey::SettingStatsTopPhrases => "Frequent Phrases",
+        TextKey::SettingStatsEmpty => {
+            "Not enough local history yet (non-sensitive items copied 2+ times appear here)."
+        }
+        TextKey::SettingStatsCountSuffix => "{count}×",
     }
 }
 

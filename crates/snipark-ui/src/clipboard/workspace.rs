@@ -17,8 +17,9 @@ use snipark_application::{
 use snipark_domain::{
     AppSettings, BindingScope, Category, CategoryFilter, CommandId, ContentKind, DomainError,
     Entry, EntryId, GlassEngine, KeybindingProfile, Modifiers, PlacementSide, Point,
-    PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory,
-    current_platform_tag, is_function_key,
+    PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory, TextTransform,
+    TransformError, apply_text_transform, current_platform_tag, is_function_key, parse_color,
+    parse_structured_json, preview_unix_timestamp_hint,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
@@ -28,7 +29,7 @@ use snipark_platform::{
     native_window_token, position_floating_window, prefers_reduced_motion,
     prepare_cloaked_floating_window, reveal_floating_window, uses_custom_glass_backdrop,
 };
-use snipark_storage::{EntryQuery, SourceFacet, StorageError};
+use snipark_storage::{EntryQuery, FrequentPhrase, SourceFacet, StorageError};
 
 use crate::clipboard::panel_view::MainPanelView;
 use crate::clipboard::preview_view::PreviewBubbleView;
@@ -83,6 +84,31 @@ pub enum BubbleAnimPhase {
     Opening,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsonPreviewMode {
+    #[default]
+    Pretty,
+    Folded,
+    Raw,
+}
+
+pub fn text_transform_label_key(tf: TextTransform) -> TextKey {
+    match tf {
+        TextTransform::TrimWhitespace => TextKey::TransformTrimWhitespace,
+        TextTransform::StripNewlines => TextKey::TransformStripNewlines,
+        TextTransform::DedupeLines => TextKey::TransformDedupeLines,
+        TextTransform::UpperCase => TextKey::TransformUpperCase,
+        TextTransform::LowerCase => TextKey::TransformLowerCase,
+        TextTransform::TitleCase => TextKey::TransformTitleCase,
+        TextTransform::JsonPretty => TextKey::TransformJsonPretty,
+        TextTransform::JsonMinify => TextKey::TransformJsonMinify,
+        TextTransform::UrlEncode => TextKey::TransformUrlEncode,
+        TextTransform::UrlDecode => TextKey::TransformUrlDecode,
+        TextTransform::TimestampToDate => TextKey::TransformTimestampToDate,
+        TextTransform::DateToTimestamp => TextKey::TransformDateToTimestamp,
+    }
+}
+
 /// Shared reactive state observed by MainPanelView and PreviewBubbleView.
 pub struct WorkspaceModel {
     pub service: Arc<ClipboardService>,
@@ -96,14 +122,17 @@ pub struct WorkspaceModel {
     pub device_filter: Option<String>,
     pub local_device_id: Option<String>,
     pub search_query: String,
+    pub search_literal_mode: bool,
     pub entries: Vec<Entry>,
     pub custom_categories: Vec<Category>,
     pub source_facets: Vec<SourceFacet>,
     pub known_devices: Vec<(String, String)>,
+    pub frequent_phrases: Vec<FrequentPhrase>,
 
     pub selected_entry_id: Option<EntryId>,
     pub selected_index: usize,
     pub large_preview: bool,
+    pub json_preview_mode: JsonPreviewMode,
     pub force_load_large_image_id: Option<EntryId>,
 
     pub target_context: Option<TargetWindowContext>,
@@ -178,13 +207,16 @@ impl WorkspaceModel {
             device_filter: None,
             local_device_id: None,
             search_query: String::new(),
+            search_literal_mode: false,
             entries: Vec::new(),
             custom_categories: Vec::new(),
             source_facets: Vec::new(),
             known_devices: Vec::new(),
+            frequent_phrases: Vec::new(),
             selected_entry_id: None,
             selected_index: 0,
             large_preview: false,
+            json_preview_mode: JsonPreviewMode::Pretty,
             force_load_large_image_id: None,
             target_context: None,
             translation: TranslationSession::new_open(),
@@ -444,6 +476,7 @@ impl WorkspaceModel {
             source: self.source_filter.clone(),
             device_id: self.device_filter.clone(),
             search_query: self.search_query.clone(),
+            literal_search: self.search_literal_mode,
             limit: 500,
             offset: 0,
         };
@@ -490,6 +523,14 @@ impl WorkspaceModel {
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default();
+        self.frequent_phrases = if self.settings.show_frequent_phrases {
+            self.service
+                .local_usage_stats(8)
+                .map(|s| s.frequent_phrases)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     }
 
     pub fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -571,6 +612,78 @@ impl WorkspaceModel {
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
+    pub fn toggle_search_literal_mode(&mut self, cx: &mut Context<Self>) {
+        self.search_literal_mode = !self.search_literal_mode;
+        self.panel_scroll_top = 0.0;
+        self.reload_entries(false);
+        cx.notify();
+        schedule_preview_bubble_sync(cx.entity(), cx);
+    }
+
+    pub fn set_json_preview_mode(&mut self, mode: JsonPreviewMode, cx: &mut Context<Self>) {
+        if self.json_preview_mode == mode {
+            return;
+        }
+        self.json_preview_mode = mode;
+        cx.notify();
+    }
+
+    /// Copies a derived value (converted color, formatted JSON, frequent phrase, quick timestamp)
+    /// directly to the OS clipboard without mutating the original history entry.
+    pub fn copy_direct_value(&mut self, text: &str, toast_msg: String, cx: &mut Context<Self>) {
+        match self.service.copy_or_paste_text(text, false, None) {
+            Ok(PasteResult::WriteFailed(_)) | Err(_) => {
+                self.show_toast(t(self.locale, TextKey::ToastWriteFailed), true, false, cx);
+            }
+            Ok(_) => {
+                self.show_toast(toast_msg, false, false, cx);
+            }
+        }
+    }
+
+    /// Executes an explicit `E03` text transform on `raw`.
+    /// On invalid input, preserves the original entry untouched and displays a localized error.
+    pub fn copy_transformed_text(
+        &mut self,
+        raw: &str,
+        transform: TextTransform,
+        cx: &mut Context<Self>,
+    ) {
+        match apply_text_transform(raw, transform) {
+            Ok(transformed) => {
+                let action = t(self.locale, text_transform_label_key(transform));
+                let msg = t_args(
+                    self.locale,
+                    TextKey::ToastTransformCopied,
+                    &[("action", action)],
+                );
+                self.copy_direct_value(&transformed, msg, cx);
+            }
+            Err(err) => {
+                let msg = match err {
+                    TransformError::EmptyInput => {
+                        t(self.locale, TextKey::ErrTransformEmpty).to_string()
+                    }
+                    TransformError::InvalidJson(detail) => t_args(
+                        self.locale,
+                        TextKey::ErrTransformInvalidJson,
+                        &[("detail", &detail)],
+                    ),
+                    TransformError::InvalidUrlEncoding => {
+                        t(self.locale, TextKey::ErrTransformInvalidUrl).to_string()
+                    }
+                    TransformError::InvalidTimestamp => {
+                        t(self.locale, TextKey::ErrTransformInvalidTimestamp).to_string()
+                    }
+                    TransformError::InvalidDate => {
+                        t(self.locale, TextKey::ErrTransformInvalidDate).to_string()
+                    }
+                };
+                self.show_toast(msg, true, false, cx);
+            }
+        }
+    }
+
     pub fn set_source_filter(&mut self, filter: SourceFilter, cx: &mut Context<Self>) {
         self.source_filter = filter;
         self.panel_scroll_top = 0.0;
@@ -592,6 +705,7 @@ impl WorkspaceModel {
         self.source_filter = SourceFilter::All;
         self.device_filter = None;
         self.search_query.clear();
+        self.search_literal_mode = false;
         self.panel_scroll_top = 0.0;
         self.reload_data(false);
         cx.notify();
@@ -1638,6 +1752,9 @@ pub fn should_show_floating_bubble(
                 || e.char_count > INLINE_SHORT_TEXT_THRESHOLD_CHARS
                 || e.html().is_some()
                 || e.rtf().is_some()
+                || e.plain_text().is_some_and(|raw| {
+                    parse_color(raw).is_some() || preview_unix_timestamp_hint(raw).is_some()
+                })
         }
     }
 }
@@ -1745,16 +1862,27 @@ pub fn compute_adaptive_bubble_size(
                 }
             }
             ContentKind::Code => {
+                let is_json = entry.plain_text().and_then(parse_structured_json).is_some();
+                let header_h = if is_json { 38.0 } else { 30.0 };
                 let est_lines = entry
                     .plain_text()
-                    .map(|t| estimate_weighted_lines(t, text_cols + 4.0))
+                    .map(|t| {
+                        if is_json
+                            && let Some(val) = parse_structured_json(t)
+                            && let Ok(pretty) = serde_json::to_string_pretty(&val)
+                        {
+                            estimate_weighted_lines(&pretty, text_cols + 4.0)
+                        } else {
+                            estimate_weighted_lines(t, text_cols + 4.0)
+                        }
+                    })
                     .unwrap_or(entry.line_count)
                     .max(entry.line_count)
                     .max(2);
-                let max_h = if large_preview { 440.0 } else { 312.0 };
+                let max_h = if large_preview { 440.0 } else { 324.0 };
                 Size {
-                    width: default_w.max(324.0),
-                    height: (28.0 + est_lines as f32 * 19.0).clamp(62.0, max_h),
+                    width: default_w.max(336.0),
+                    height: (header_h + 24.0 + est_lines as f32 * 19.0).clamp(96.0, max_h),
                 }
             }
             ContentKind::Link => {
@@ -1766,6 +1894,16 @@ pub fn compute_adaptive_bubble_size(
                 }
             }
             ContentKind::Text => {
+                if entry.plain_text().and_then(parse_color).is_some() {
+                    return Size {
+                        width: default_w.clamp(276.0, 340.0),
+                        height: 184.0,
+                    };
+                }
+                let quick_extra = entry
+                    .plain_text()
+                    .and_then(preview_unix_timestamp_hint)
+                    .map_or(0.0, |_| 36.0);
                 let est_lines = entry
                     .plain_text()
                     .map(|t| estimate_weighted_lines(t, text_cols))
@@ -1774,7 +1912,8 @@ pub fn compute_adaptive_bubble_size(
                     .max(1);
                 Size {
                     width: default_w,
-                    height: (28.0 + est_lines as f32 * 21.0).clamp(56.0, text_max_h),
+                    height: (28.0 + quick_extra + est_lines as f32 * 21.0)
+                        .clamp(56.0 + quick_extra, text_max_h),
                 }
             }
         },
@@ -2638,5 +2777,34 @@ mod tests {
             (AppSettings::default().row_height - crate::shared::theme::DEFAULT_ROW_HEIGHT).abs()
                 < 0.01
         );
+    }
+
+    #[test]
+    fn color_and_timestamp_entries_open_bubble_with_compact_size() {
+        let color = make_entry(ContentKind::Text, "#2563EB");
+        assert!(should_show_floating_bubble(
+            PreviewDisplayMode::FloatingBubble,
+            PlacementSide::Right,
+            Some(&color),
+            &TranslationViewState::Idle,
+            false
+        ));
+        let color_size = compute_adaptive_bubble_size(
+            &color,
+            &TranslationViewState::Idle,
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert!(color_size.height >= 160.0 && color_size.height <= 200.0);
+
+        let ts = make_entry(ContentKind::Text, "1700000000");
+        assert!(should_show_floating_bubble(
+            PreviewDisplayMode::FloatingBubble,
+            PlacementSide::Right,
+            Some(&ts),
+            &TranslationViewState::Idle,
+            false
+        ));
     }
 }

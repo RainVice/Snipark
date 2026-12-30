@@ -10,6 +10,7 @@ use snipark_domain::{
     AppSettings, Category, CategoryFilter, ContentKind, DomainError, Entry, EntryId, FileRef,
     ImageAttachment, KeybindingProfile, Occurrence, Representation, RepresentationPayload,
     RetentionLimits, SourceApp, SourceConfidence, SourceFilter, SourceMethod, SystemCategory,
+    matches_text_term, parse_search_query,
 };
 
 use crate::attachments::AttachmentStore;
@@ -51,6 +52,7 @@ pub struct EntryQuery {
     pub source: SourceFilter,
     pub device_id: Option<String>,
     pub search_query: String,
+    pub literal_search: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -76,6 +78,22 @@ pub struct StorageStats {
     pub attachments_bytes: u64,
     pub entry_count: u64,
     pub attachment_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrequentPhrase {
+    pub entry_id: EntryId,
+    pub summary: String,
+    pub text: String,
+    pub copy_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalUsageStats {
+    pub total_copies: u64,
+    pub copies_today: u64,
+    pub top_sources: Vec<SourceFacet>,
+    pub frequent_phrases: Vec<FrequentPhrase>,
 }
 
 pub struct Storage {
@@ -385,8 +403,17 @@ impl Storage {
     }
 
     pub fn query_entries(&self, query: &EntryQuery) -> Result<Vec<Entry>, StorageError> {
+        let parsed = parse_search_query(&query.search_query, query.literal_search);
+        let needs_post_filter = !query.literal_search
+            && (!parsed.terms.is_empty()
+                || !parsed.app_filters.is_empty()
+                || !parsed.type_filters.is_empty()
+                || !parsed.date_filters.is_empty()
+                || !parsed.device_filters.is_empty()
+                || !parsed.tag_filters.is_empty());
+
         let mut sql = format!(
-            "SELECT {ENTRY_SELECT_COLS}
+            "SELECT {ENTRY_SELECT_COLS}, COALESCE(si.searchable_text, '')
              FROM entries e
              LEFT JOIN search_index si ON si.entry_id = e.id
              WHERE 1=1"
@@ -468,33 +495,73 @@ impl Storage {
             (SourceFilter::Apps(_), None) => {}
         }
 
-        // Whitespace-separated multi-term intersection supporting 1-char & 2-char CJK + symbols
-        // + English case-insensitive substring matching (04-architecture.md).
-        for term in query.search_query.split_whitespace() {
-            let lowered = term.to_lowercase();
-            sql.push_str(" AND (INSTR(LOWER(COALESCE(si.searchable_text, '')), ?) > 0 OR INSTR(LOWER(e.summary), ?) > 0)");
-            args.push(rusqlite::types::Value::Text(lowered.clone()));
-            args.push(rusqlite::types::Value::Text(lowered));
+        // Literal-mode fast path stays pure SQL substring intersection.
+        if query.literal_search {
+            for term in &parsed.terms {
+                let lowered = term.to_lowercase();
+                sql.push_str(" AND (INSTR(LOWER(COALESCE(si.searchable_text, '')), ?) > 0 OR INSTR(LOWER(e.summary), ?) > 0)");
+                args.push(rusqlite::types::Value::Text(lowered.clone()));
+                args.push(rusqlite::types::Value::Text(lowered));
+            }
         }
 
         sql.push_str(" ORDER BY e.pinned DESC, e.last_copied_at DESC, e.id DESC");
-        let limit = if query.limit == 0 { 500 } else { query.limit };
-        sql.push_str(" LIMIT ? OFFSET ?");
-        args.push(rusqlite::types::Value::Integer(limit as i64));
-        args.push(rusqlite::types::Value::Integer(query.offset as i64));
+        let requested_limit = if query.limit == 0 { 500 } else { query.limit };
+        if !needs_post_filter {
+            sql.push_str(" LIMIT ? OFFSET ?");
+            args.push(rusqlite::types::Value::Integer(requested_limit as i64));
+            args.push(rusqlite::types::Value::Integer(query.offset as i64));
+        } else {
+            // Bounded candidate scan for pinyin/fuzzy + structured filters.
+            let scan_limit = (requested_limit + query.offset).max(2000) as i64;
+            sql.push_str(" LIMIT ?");
+            args.push(rusqlite::types::Value::Integer(scan_limit));
+        }
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
         let mut entries = Vec::new();
+        let mut searchable_texts = Vec::new();
         while let Some(row) = rows.next()? {
             entries.push(parse_entry_shell(read_raw_entry_row(row)?)?);
+            searchable_texts.push(row.get::<_, String>(14)?);
         }
         drop(rows);
         drop(stmt);
 
         self.hydrate_entries(&mut entries)?;
 
-        Ok(entries)
+        if !needs_post_filter {
+            return Ok(entries);
+        }
+
+        let cat_name_by_id: std::collections::HashMap<String, String> =
+            if parsed.tag_filters.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.list_custom_categories()?
+                    .into_iter()
+                    .map(|c| (c.id, c.name))
+                    .collect()
+            };
+
+        let mut matched = Vec::with_capacity(requested_limit.min(entries.len()));
+        let mut skipped = 0usize;
+        for (entry, search_text) in entries.into_iter().zip(searchable_texts) {
+            if !entry_matches_parsed_query(&entry, &search_text, &parsed, &cat_name_by_id) {
+                continue;
+            }
+            if skipped < query.offset {
+                skipped += 1;
+                continue;
+            }
+            matched.push(entry);
+            if matched.len() >= requested_limit {
+                break;
+            }
+        }
+
+        Ok(matched)
     }
 
     fn hydrate_entries(&self, entries: &mut [Entry]) -> Result<(), StorageError> {
@@ -1411,6 +1478,92 @@ impl Storage {
         })
     }
 
+    /// Computes local-only copy counts, top sources, and frequent phrases (`E06`) strictly from
+    /// existing local SQLite tables with zero telemetry and excluding `is_sensitive = 1` entries.
+    pub fn local_usage_stats(
+        &self,
+        local_today_start_utc: DateTime<Utc>,
+        phrase_limit: usize,
+    ) -> Result<LocalUsageStats, StorageError> {
+        let total_copies: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM occurrences", [], |row| row.get(0))?;
+
+        let mut copies_today: u64 = 0;
+        {
+            let mut stmt = self.conn.prepare("SELECT captured_at FROM occurrences")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let ts_str: String = row.get(0)?;
+                if let Ok(ts) = parse_rfc3339_utc(&ts_str, "occurrences.captured_at")
+                    && ts >= local_today_start_utc
+                {
+                    copies_today += 1;
+                }
+            }
+        }
+
+        let mut top_sources = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.app_key, a.display_name, a.icon_key, COUNT(o.id) AS cnt
+                 FROM occurrences o
+                 JOIN applications a ON a.app_key = o.app_key
+                 GROUP BY a.app_key
+                 ORDER BY cnt DESC, a.last_seen_at DESC
+                 LIMIT 5",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cnt: i64 = row.get(3)?;
+                top_sources.push(SourceFacet {
+                    app_key: row.get(0)?,
+                    display_name: row.get(1)?,
+                    icon_key: row.get(2)?,
+                    entry_count: cnt.max(0) as u64,
+                });
+            }
+        }
+
+        let mut frequent_phrases = Vec::new();
+        if phrase_limit > 0 {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id, e.summary, r.text_body, COUNT(o.id) AS cnt
+                 FROM entries e
+                 JOIN occurrences o ON o.entry_id = e.id
+                 JOIN representations r ON r.entry_id = e.id AND r.kind = 'plain_text'
+                 WHERE e.is_sensitive = 0
+                   AND e.kind IN ('text', 'code', 'link')
+                   AND r.text_body IS NOT NULL
+                   AND LENGTH(TRIM(r.text_body)) > 0
+                 GROUP BY e.id
+                 HAVING cnt >= 2
+                 ORDER BY cnt DESC, e.last_copied_at DESC
+                 LIMIT ?1",
+            )?;
+            let mut rows = stmt.query(params![phrase_limit as i64])?;
+            while let Some(row) = rows.next()? {
+                let id_str: String = row.get(0)?;
+                let summary: String = row.get(1)?;
+                let text: String = row.get(2)?;
+                let cnt: i64 = row.get(3)?;
+                frequent_phrases.push(FrequentPhrase {
+                    entry_id: EntryId(id_str),
+                    summary,
+                    text,
+                    copy_count: cnt.max(0) as u64,
+                });
+            }
+        }
+
+        Ok(LocalUsageStats {
+            total_copies: total_copies.max(0) as u64,
+            copies_today,
+            top_sources,
+            frequent_phrases,
+        })
+    }
+
     pub fn clean_orphan_attachments(&self) -> Result<u64, StorageError> {
         let mut stmt = self.conn.prepare("SELECT rel_path FROM attachments")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -1432,6 +1585,83 @@ impl Storage {
         self.conn.execute_batch("VACUUM;")?;
         Ok(cleaned)
     }
+}
+
+fn entry_matches_parsed_query(
+    entry: &Entry,
+    searchable_text: &str,
+    parsed: &snipark_domain::ParsedSearchQuery,
+    cat_name_by_id: &std::collections::HashMap<String, String>,
+) -> bool {
+    // 1. Type filters (AND across filters)
+    if !parsed.type_filters.is_empty() {
+        let plain = entry.plain_text();
+        if !parsed
+            .type_filters
+            .iter()
+            .all(|tf| tf.matches_entry(entry.kind, plain))
+        {
+            return false;
+        }
+    }
+
+    // 2. Local date filters (AND across filters, compared against entry.last_copied_at)
+    for range in &parsed.date_filters {
+        if !(entry.last_copied_at >= range.start_utc && entry.last_copied_at < range.end_utc) {
+            return false;
+        }
+    }
+
+    // 3. App filters (must match at least one occurrence's app name or key)
+    for app_needle in &parsed.app_filters {
+        let hit = entry.occurrences.iter().any(|o| {
+            o.app.as_ref().is_some_and(|a| {
+                matches_text_term(&a.display_name, app_needle, false)
+                    || matches_text_term(&a.app_key, app_needle, false)
+            })
+        });
+        if !hit {
+            return false;
+        }
+    }
+
+    // 4. Device filters (must match at least one occurrence's origin device name or id)
+    for dev_needle in &parsed.device_filters {
+        let hit = entry.occurrences.iter().any(|o| {
+            o.origin_device_name
+                .as_deref()
+                .is_some_and(|n| matches_text_term(n, dev_needle, false))
+                || o.origin_device_id
+                    .as_deref()
+                    .is_some_and(|id| matches_text_term(id, dev_needle, false))
+        });
+        if !hit {
+            return false;
+        }
+    }
+
+    // 5. Custom category `#tag` filters
+    for tag_needle in &parsed.tag_filters {
+        let hit = entry.category_ids.iter().any(|cid| {
+            cat_name_by_id
+                .get(cid)
+                .is_some_and(|name| matches_text_term(name, tag_needle, false))
+        });
+        if !hit {
+            return false;
+        }
+    }
+
+    // 6. Free search terms (intersection: all terms must match searchable_text or summary)
+    for term in &parsed.terms {
+        let hit = matches_text_term(searchable_text, term, parsed.literal_mode)
+            || matches_text_term(&entry.summary, term, parsed.literal_mode);
+        if !hit {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn init_schema(conn: &Connection) -> Result<(), StorageError> {
@@ -2226,5 +2456,188 @@ mod tests {
         assert_eq!(entries[2].occurrences.len(), 1);
         assert!(entries[2].category_ids.is_empty());
         assert_eq!(entries[2].ocr_text, None);
+    }
+
+    #[test]
+    fn e04_structured_pinyin_fuzzy_and_literal_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let now = Utc::now();
+
+        let app_code = SourceApp {
+            app_key: "com.vscode".into(),
+            display_name: "VS Code".into(),
+            icon_key: None,
+        };
+        let app_wechat = SourceApp {
+            app_key: "com.tencent.wechat".into(),
+            display_name: "微信".into(),
+            icon_key: None,
+        };
+
+        let store_text = |st: &mut Storage,
+                          kind: ContentKind,
+                          text: &str,
+                          app: &SourceApp,
+                          at: DateTime<Utc>| {
+            let reps = vec![Representation::plain_text(text)];
+            let hash = compute_payload_hash(kind, &reps);
+            st.store_captured_entry(NewCapturedEntry {
+                kind,
+                payload_hash: &hash,
+                summary: text,
+                char_count: text.chars().count(),
+                line_count: 1,
+                byte_size: text.len() as u64,
+                is_sensitive: false,
+                captured_at: at,
+                representations: reps,
+                source_app: Some(app),
+                source_method: SourceMethod::ForegroundWindow,
+                source_confidence: SourceConfidence::Exact,
+                deduplicate: true,
+            })
+            .unwrap()
+            .0
+        };
+
+        let id_cn = store_text(
+            &mut storage,
+            ContentKind::Text,
+            "剪贴板同步测试",
+            &app_wechat,
+            now,
+        );
+        let id_color = store_text(&mut storage, ContentKind::Text, "#2563EB", &app_code, now);
+        let id_old = store_text(
+            &mut storage,
+            ContentKind::Code,
+            "fn main() {}",
+            &app_code,
+            now - Duration::days(10),
+        );
+
+        let cat = storage
+            .create_custom_category("工作资料", "#2563EB", "tag")
+            .unwrap();
+        storage.add_entry_to_category(&id_cn, &cat.id).unwrap();
+
+        // Pinyin full + initials + tag + app filter in Chinese/pinyin
+        let hit = storage
+            .query_entries(&EntryQuery {
+                search_query: "app:wx #gzzl jtb".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].id, id_cn);
+
+        // `type:color` finds standalone HEX/RGB/HSL color entries
+        let colors = storage
+            .query_entries(&EntryQuery {
+                search_query: "type:color".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(colors.len(), 1);
+        assert_eq!(colors[0].id, id_color);
+
+        // Local `date:today` excludes 10-day-old entry
+        let today = storage
+            .query_entries(&EntryQuery {
+                search_query: "date:today".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(today.len(), 2);
+        assert!(today.iter().all(|e| e.id != id_old));
+
+        // Literal mode disables filter syntax and pinyin expansion
+        let literal_jtb = storage
+            .query_entries(&EntryQuery {
+                search_query: "jtb".into(),
+                literal_search: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(literal_jtb.is_empty());
+
+        let literal_hex = storage
+            .query_entries(&EntryQuery {
+                search_query: "#2563EB".into(),
+                literal_search: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(literal_hex.len(), 1);
+        assert_eq!(literal_hex[0].id, id_color);
+    }
+
+    #[test]
+    fn e06_local_usage_stats_counts_occurrences_and_excludes_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let app = SourceApp {
+            app_key: "com.notes".into(),
+            display_name: "Notes".into(),
+            icon_key: None,
+        };
+
+        for idx in 0..3 {
+            let reps = vec![Representation::plain_text("frequent greeting")];
+            let hash = compute_payload_hash(ContentKind::Text, &reps);
+            storage
+                .store_captured_entry(NewCapturedEntry {
+                    kind: ContentKind::Text,
+                    payload_hash: &hash,
+                    summary: "frequent greeting",
+                    char_count: 17,
+                    line_count: 1,
+                    byte_size: 17,
+                    is_sensitive: false,
+                    captured_at: now + Duration::seconds(idx),
+                    representations: reps,
+                    source_app: Some(&app),
+                    source_method: SourceMethod::ForegroundWindow,
+                    source_confidence: SourceConfidence::Exact,
+                    deduplicate: true,
+                })
+                .unwrap();
+        }
+
+        // Sensitive item copied 3 times must NEVER surface in frequent_phrases
+        for idx in 0..3 {
+            let reps = vec![Representation::plain_text("super-secret-token")];
+            let hash = compute_payload_hash(ContentKind::Text, &reps);
+            storage
+                .store_captured_entry(NewCapturedEntry {
+                    kind: ContentKind::Text,
+                    payload_hash: &hash,
+                    summary: "super-secret-token",
+                    char_count: 18,
+                    line_count: 1,
+                    byte_size: 18,
+                    is_sensitive: true,
+                    captured_at: now + Duration::seconds(10 + idx),
+                    representations: reps,
+                    source_app: Some(&app),
+                    source_method: SourceMethod::ForegroundWindow,
+                    source_confidence: SourceConfidence::Exact,
+                    deduplicate: true,
+                })
+                .unwrap();
+        }
+
+        let stats = storage
+            .local_usage_stats(now - Duration::hours(1), 6)
+            .unwrap();
+        assert_eq!(stats.total_copies, 6);
+        assert_eq!(stats.copies_today, 6);
+        assert_eq!(stats.top_sources.len(), 1);
+        assert_eq!(stats.top_sources[0].entry_count, 6);
+        assert_eq!(stats.frequent_phrases.len(), 1);
+        assert_eq!(stats.frequent_phrases[0].text, "frequent greeting");
+        assert_eq!(stats.frequent_phrases[0].copy_count, 3);
     }
 }

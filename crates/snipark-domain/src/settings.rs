@@ -595,6 +595,10 @@ pub struct AppSettings {
     pub pinned_window: bool,
     pub last_window_pos: Option<(f32, f32)>,
     pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub show_frequent_phrases: bool,
+    #[serde(default = "default_true")]
+    pub show_local_stats: bool,
     pub retention: RetentionLimits,
     pub privacy: PrivacySettings,
     pub translation: TranslationSettings,
@@ -621,6 +625,8 @@ impl Default for AppSettings {
             pinned_window: false,
             last_window_pos: None,
             onboarding_completed: false,
+            show_frequent_phrases: true,
+            show_local_stats: true,
             retention: RetentionLimits::default(),
             privacy: PrivacySettings::default(),
             translation: TranslationSettings::default(),

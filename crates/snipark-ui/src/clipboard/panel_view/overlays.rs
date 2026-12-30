@@ -7,12 +7,13 @@ use gpui::{
 };
 use snipark_domain::{
     CommandId, ContentKind, Entry, EntryId, GlassSettings, KeybindingProfile, ResolvedLocale,
-    SourceFilter,
+    SourceFilter, TextTransform,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_storage::SourceFacet;
 
 use super::MainPanelView;
+use crate::clipboard::workspace::text_transform_label_key;
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     OVERLAY_SHADOW_PAD, SPRING_POPOVER_ENTER, motion_duration_ms, spring_for_motion,
@@ -31,6 +32,10 @@ pub(super) enum ActiveOverlay {
         entry_id: EntryId,
         anchor: (f32, f32),
     },
+    TextTransformMenu {
+        entry_id: EntryId,
+        anchor: (f32, f32),
+    },
     CategoryAssign(EntryId),
     EditEntry(EntryId),
 }
@@ -39,6 +44,7 @@ pub(super) enum ActiveOverlay {
 pub(super) enum OverlayKindTag {
     SourceDropdown,
     ContextMenu,
+    TextTransformMenu,
     CategoryAssign,
     EditEntry,
 }
@@ -54,6 +60,7 @@ pub(super) enum ContextAction {
     PastePlain,
     Copy,
     EditAsNew,
+    OpenTextTransforms,
     Translate,
     PinImage,
     ReannotateImage,
@@ -213,6 +220,15 @@ pub(super) fn build_context_items(
             danger: false,
             divider_before: true,
             action: ContextAction::EditAsNew,
+        });
+        items.push(ContextItem {
+            id: "ctx-text-transforms",
+            icon: Icon::Sparkles,
+            label: t(locale, TextKey::CmdTextTransforms).into(),
+            shortcut: Some("▸".into()),
+            danger: false,
+            divider_before: false,
+            action: ContextAction::OpenTextTransforms,
         });
         items.push(ContextItem {
             id: "ctx-translate",
@@ -552,6 +568,55 @@ impl MainPanelView {
                         }
                         cx.stop_propagation();
                     }
+                    "right" => {
+                        if let Some(item) = items.get(self.overlay_selected_idx)
+                            && matches!(item.action, ContextAction::OpenTextTransforms)
+                        {
+                            self.execute_context_action(&entry, item.action.clone(), window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ActiveOverlay::TextTransformMenu { entry_id, anchor } => {
+                let total = TextTransform::ALL.len();
+                match ks.key.as_str() {
+                    "down" => {
+                        self.overlay_selected_idx = (self.overlay_selected_idx + 1) % total;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        self.overlay_selected_idx = (self.overlay_selected_idx + total - 1) % total;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "left" => {
+                        self.set_overlay(
+                            ActiveOverlay::ContextMenu { entry_id, anchor },
+                            Some(window),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        if let Some(&tf) = TextTransform::ALL.get(self.overlay_selected_idx) {
+                            let raw_opt = self
+                                .workspace
+                                .read(cx)
+                                .entries
+                                .iter()
+                                .find(|e| e.id == entry_id)
+                                .and_then(|e| e.plain_text().map(str::to_string));
+                            self.close_overlay_and_refocus(window, cx);
+                            if let Some(raw) = raw_opt {
+                                self.workspace
+                                    .update(cx, |ws, cx| ws.copy_transformed_text(&raw, tf, cx));
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
                     _ => {}
                 }
             }
@@ -671,6 +736,20 @@ impl MainPanelView {
             }
             ContextAction::EditAsNew => {
                 self.open_edit_overlay(entry, window, cx);
+            }
+            ContextAction::OpenTextTransforms => {
+                let anchor = match self.overlay {
+                    ActiveOverlay::ContextMenu { anchor, .. } => anchor,
+                    _ => (120.0, 120.0),
+                };
+                self.set_overlay(
+                    ActiveOverlay::TextTransformMenu {
+                        entry_id: entry.id.clone(),
+                        anchor,
+                    },
+                    Some(window),
+                    cx,
+                );
             }
             ContextAction::Translate => {
                 self.close_overlay_and_refocus(window, cx);
@@ -875,6 +954,16 @@ impl MainPanelView {
             }
             ActiveOverlay::ContextMenu { entry_id, anchor } => {
                 Some(self.render_context_menu(entry_id, anchor, glass_settings, theme, locale, cx))
+            }
+            ActiveOverlay::TextTransformMenu { entry_id, anchor } => {
+                Some(self.render_text_transform_menu(
+                    entry_id,
+                    anchor,
+                    glass_settings,
+                    theme,
+                    locale,
+                    cx,
+                ))
             }
             ActiveOverlay::CategoryAssign(entry_id) => {
                 Some(self.render_category_assign(entry_id, glass_settings, theme, locale, cx))
@@ -1259,6 +1348,158 @@ impl MainPanelView {
 
         let view_weak = cx.entity().downgrade();
         render_overlay_dismiss_scrim("ctx-menu-dismiss", move |window, cx| {
+            let _ = view_weak.update(cx, |this, cx| this.close_overlay_and_refocus(window, cx));
+        })
+        .child(
+            div()
+                .absolute()
+                .top(px(menu_y))
+                .left(px(menu_x))
+                .child(glass_popover_surface(glass_img, theme, list)),
+        )
+        .into_any_element()
+    }
+
+    fn render_text_transform_menu(
+        &mut self,
+        entry_id: EntryId,
+        anchor: (f32, f32),
+        glass_settings: GlassSettings,
+        theme: ThemeTokens,
+        locale: ResolvedLocale,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (raw_opt, panel_w, panel_h) = {
+            let ws = self.workspace.read(cx);
+            let raw = ws
+                .entries
+                .iter()
+                .find(|e| e.id == entry_id)
+                .and_then(|e| e.plain_text().map(str::to_string));
+            (
+                raw,
+                ws.panel_bounds.size.width.max(360.0),
+                ws.panel_bounds.size.height.max(260.0),
+            )
+        };
+        let Some(raw) = raw_opt else {
+            return div().into_any_element();
+        };
+
+        let kb_idx = self
+            .overlay_selected_idx
+            .min(TextTransform::ALL.len().saturating_sub(1));
+        let menu_w = 236.0f32.min((panel_w - 16.0).max(196.0));
+        let est_h = 34.0 + (TextTransform::ALL.len() as f32) * 29.0 + 18.0;
+        let (menu_x, menu_y, max_h) =
+            clamp_context_menu_rect(anchor, menu_w, est_h, panel_w, panel_h);
+        let glass_img = self.ensure_overlay_glass(
+            OverlayKindTag::TextTransformMenu,
+            (menu_x, menu_y, menu_w, est_h.min(max_h)),
+            glass_settings,
+            theme.is_dark,
+            cx,
+        );
+
+        let entry_id_back = entry_id.clone();
+        let mut list = div()
+            .id("ctx-transform-scroll")
+            .w(px(menu_w))
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("ctx-transform-back")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(5.5))
+                    .rounded(px(RADIUS_MENU_ITEM))
+                    .hover(|s| s.bg(theme.row_hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.set_overlay(
+                                ActiveOverlay::ContextMenu {
+                                    entry_id: entry_id_back.clone(),
+                                    anchor,
+                                },
+                                Some(window),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(icon(Icon::ArrowLeft, 12.0, theme.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(t(locale, TextKey::CmdTextTransforms)),
+                    ),
+            )
+            .child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(theme.divider));
+
+        for (idx, &tf) in TextTransform::ALL.iter().enumerate() {
+            if matches!(
+                tf,
+                TextTransform::UpperCase
+                    | TextTransform::JsonPretty
+                    | TextTransform::UrlEncode
+                    | TextTransform::TimestampToDate
+            ) {
+                list = list.child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(theme.divider));
+            }
+            let highlighted = kb_idx == idx;
+            let raw_c = raw.clone();
+            let label = t(locale, text_transform_label_key(tf));
+            list = list.child(
+                div()
+                    .id(("ctx-tf-item", idx))
+                    .cursor_pointer()
+                    .px(px(9.0))
+                    .py(px(5.5))
+                    .rounded(px(RADIUS_MENU_ITEM))
+                    .bg(if highlighted {
+                        theme.row_hover_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(theme.row_hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let txt = raw_c.clone();
+                            this.close_overlay_and_refocus(window, cx);
+                            this.workspace
+                                .update(cx, |ws, cx| ws.copy_transformed_text(&txt, tf, cx));
+                        }),
+                    )
+                    .child(icon(Icon::Sparkles, 12.0, theme.accent))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(label),
+                    ),
+            );
+        }
+
+        let view_weak = cx.entity().downgrade();
+        render_overlay_dismiss_scrim("ctx-tf-dismiss", move |window, cx| {
             let _ = view_weak.update(cx, |this, cx| this.close_overlay_and_refocus(window, cx));
         })
         .child(

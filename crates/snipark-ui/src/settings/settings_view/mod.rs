@@ -28,7 +28,7 @@ use snipark_platform::{
     activate_settings_window, configure_settings_window, is_macos, is_windows, native_window_token,
     prefers_reduced_motion, toggle_window_maximize, uses_custom_glass_backdrop,
 };
-use snipark_storage::{ClearRange, StorageStats};
+use snipark_storage::{ClearRange, LocalUsageStats, StorageStats};
 
 use crate::shared::config_store::{
     AppConfigStore, DismissPanel, SettingsTab, cleanup_settings_window_closed,
@@ -100,6 +100,7 @@ pub struct SettingsWindowView {
     pub(super) held_modifiers: gpui::Modifiers,
     pub(super) testing_translation: bool,
     pub(super) cached_storage_stats: StorageStats,
+    pub(super) cached_usage_stats: LocalUsageStats,
     pub(super) status_banner: Option<(String, BannerTone)>,
     banner_epoch: u64,
     pub(super) preview_preset: PreviewBackdropPreset,
@@ -129,14 +130,20 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (locale, settings, initial_tab, initial_stats) = config.update(cx, |cfg, _| {
-            let tab = cfg
-                .requested_settings_tab
-                .take()
-                .unwrap_or(SettingsTab::General);
-            let stats = cfg.service.storage_stats().unwrap_or_default();
-            (cfg.locale, cfg.settings.clone(), tab, stats)
-        });
+        let (locale, settings, initial_tab, initial_stats, initial_usage) =
+            config.update(cx, |cfg, _| {
+                let tab = cfg
+                    .requested_settings_tab
+                    .take()
+                    .unwrap_or(SettingsTab::General);
+                let stats = cfg.service.storage_stats().unwrap_or_default();
+                let usage = if cfg.settings.show_local_stats {
+                    cfg.service.local_usage_stats(6).unwrap_or_default()
+                } else {
+                    LocalUsageStats::default()
+                };
+                (cfg.locale, cfg.settings.clone(), tab, stats, usage)
+            });
         let focus_handle = cx.focus_handle();
         let view_weak = cx.weak_entity();
 
@@ -478,6 +485,7 @@ impl SettingsWindowView {
             held_modifiers: gpui::Modifiers::default(),
             testing_translation: false,
             cached_storage_stats: initial_stats,
+            cached_usage_stats: initial_usage,
             status_banner: None,
             banner_epoch: 0,
             preview_preset: PreviewBackdropPreset::Vivid,
@@ -517,9 +525,18 @@ impl SettingsWindowView {
     }
 
     pub(super) fn refresh_storage_stats(&mut self, cx: &mut Context<Self>) {
-        if let Ok(stats) = self.config.read(cx).service.storage_stats() {
+        let (svc, show_stats) = {
+            let cfg = self.config.read(cx);
+            (cfg.service.clone(), cfg.settings.show_local_stats)
+        };
+        if let Ok(stats) = svc.storage_stats() {
             self.cached_storage_stats = stats;
         }
+        self.cached_usage_stats = if show_stats {
+            svc.local_usage_stats(6).unwrap_or_default()
+        } else {
+            LocalUsageStats::default()
+        };
     }
 
     pub(super) fn set_status_banner(

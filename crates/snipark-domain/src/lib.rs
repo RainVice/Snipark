@@ -1,4 +1,5 @@
 pub mod classifier;
+pub mod enhance;
 pub mod error;
 pub mod geometry;
 pub mod keybindings;
@@ -6,6 +7,13 @@ pub mod model;
 pub mod settings;
 
 pub use classifier::classify_representations;
+pub use enhance::{
+    CodeLanguage, CodeToken, ColorFormat, LocalDateRange, ParsedColor, ParsedSearchQuery,
+    TextTransform, TokenKind, TransformError, TypeFilter, apply_text_transform,
+    detect_code_language, format_json_folded, matches_text_term, parse_color, parse_search_query,
+    parse_search_query_at, parse_structured_json, preview_unix_timestamp_hint,
+    preview_url_decode_hint, query_has_filter_syntax, tokenize_code,
+};
 pub use error::DomainError;
 pub use geometry::{DisplayWorkArea, PlacementSide, Point, PreviewAnchorResult, Rect, Size};
 pub use keybindings::{

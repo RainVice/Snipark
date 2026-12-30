@@ -4,6 +4,7 @@ use gpui::{
     FontStyle, FontWeight, HighlightStyle, Hsla, SharedString, StrikethroughStyle, StyledText,
     UnderlineStyle, px, rgb, rgba,
 };
+use snipark_domain::{CodeLanguage, TokenKind, tokenize_code};
 
 const MAX_RICH_TEXT_CHARS: usize = 12_000;
 const WCAG_MIN_CONTRAST: f32 = 4.5;
@@ -904,6 +905,68 @@ fn extract_rtf_channel(entry: &str, tag: &str) -> Option<u8> {
     digits.parse::<u8>().ok()
 }
 
+/// Renders syntax-highlighted `StyledText` for detected code/JSON snippets (`E05`),
+/// clamping every token color through WCAG AA contrast adaptation for both Light and Dark glass.
+pub fn highlight_code_text(text: &str, lang: CodeLanguage, is_dark: bool) -> StyledText {
+    let tokens = tokenize_code(text, lang);
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for tok in tokens {
+        let color_rgb: Option<(u8, u8, u8)> = match tok.kind {
+            TokenKind::Keyword => Some(if is_dark {
+                (192, 132, 252)
+            } else {
+                (124, 58, 237)
+            }),
+            TokenKind::String => Some(if is_dark {
+                (110, 231, 183)
+            } else {
+                (4, 120, 87)
+            }),
+            TokenKind::Number => Some(if is_dark {
+                (252, 211, 77)
+            } else {
+                (180, 83, 9)
+            }),
+            TokenKind::Comment => Some(if is_dark {
+                (148, 163, 184)
+            } else {
+                (100, 116, 139)
+            }),
+            TokenKind::Key => Some(if is_dark {
+                (96, 165, 250)
+            } else {
+                (29, 78, 216)
+            }),
+            TokenKind::TypeOrMacro => Some(if is_dark {
+                (56, 189, 248)
+            } else {
+                (3, 105, 161)
+            }),
+            TokenKind::Punct | TokenKind::Plain => None,
+        };
+        if let Some((r, g, b)) = color_rgb
+            && let Some(hsla) = adapt_rgba_color(r, g, b, 1.0, is_dark, false)
+        {
+            let hl = HighlightStyle {
+                color: Some(hsla),
+                font_weight: matches!(tok.kind, TokenKind::Keyword | TokenKind::Key)
+                    .then_some(FontWeight::SEMIBOLD),
+                font_style: (tok.kind == TokenKind::Comment).then_some(FontStyle::Italic),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+                fade_out: None,
+            };
+            push_merged_span(&mut highlights, tok.range, hl);
+        }
+    }
+    let mut st = StyledText::new(text.to_string());
+    if !highlights.is_empty() {
+        st = st.with_highlights(highlights);
+    }
+    st
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1041,16 @@ mod tests {
             dark_ratio >= WCAG_MIN_CONTRAST - 0.05,
             "dark blue on dark glass should clamp to >= 4.5 contrast, got {dark_ratio:.2}"
         );
+    }
+
+    #[test]
+    fn highlights_json_and_rust_code_safely_in_light_and_dark() {
+        let json = "{\n  \"name\": \"Snipark\",\n  \"count\": 42,\n  \"ok\": true\n}";
+        let _ = highlight_code_text(json, CodeLanguage::Json, false);
+        let _ = highlight_code_text(json, CodeLanguage::Json, true);
+
+        let rust = "pub fn 演示() -> bool {\n    // 注释\n    let s = \"hello\";\n    true\n}";
+        let _ = highlight_code_text(rust, CodeLanguage::Rust, false);
+        let _ = highlight_code_text(rust, CodeLanguage::Rust, true);
     }
 }
