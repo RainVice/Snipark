@@ -28,7 +28,7 @@
 | 归类 | Windows `Ctrl + G`，Mac `Cmd + G` |
 | 打开设置 / 设置页内导航 | 面板与气泡 `Cmd/Ctrl + ,` 打开设置；设置页内 `Cmd/Ctrl + W` 关闭、`Cmd/Ctrl + 1–9, 0` 切换全部 10 个标签页 |
 | 退出与焦点回退 | `Esc` 依次关弹层（编辑框/归类/右键/来源下拉）、退出翻译、清空搜索、关闭面板；设置页内 `Esc` 先失焦当前输入框或取消行内重命名再关闭窗口 |
-| 截图 / 贴图 / 长截图 / OCR 窗快捷操作 | 截图：`C` 复制 HEX、`Shift+C` 复制 RGB、`Ctrl/Cmd+Z` 撤销、`Ctrl/Cmd+Shift+Z`（Windows 另支持 `Ctrl+Y`）重做、`Delete/Backspace` 删除选中标注、`Esc` 分层退出（IME 组词中不吞 `Esc`）；贴图：`Cmd/Ctrl+C` 复制、`Shift+C` 打开 OCR 窗、`Delete/Backspace` 删标注、`+`/`-`/`0` 缩放、`[`/`]` 透明度；长截图：`Space` 启停自动滚动、`R` 重置、方向下拉 `↑/↓/Enter`；**独立 OCR 结果窗（上源图 + 下文字）：** `Esc` 关闭、`Cmd/Ctrl+C` 复制全文、`Cmd/Ctrl+T` 翻译、`Cmd/Ctrl+R` 重新识别、`+`/`-`/`0` 缩放源图、单击任意行直接复制该行；全线匹配按键均 `stop_propagation` 零 `NSBeep()` |
+| 截图 / 贴图 / 长截图 / OCR 窗快捷操作 | 截图：`C` 复制 HEX、`Shift+C` 复制 RGB、`Ctrl/Cmd+Z` 撤销、`Ctrl/Cmd+Shift+Z`（Windows 另支持 `Ctrl+Y`）重做、`Delete/Backspace` 删除选中标注、`Esc` 分层退出（IME 组词中不吞 `Esc`）；贴图：`Cmd/Ctrl+C` 复制、`Shift+C` 打开 OCR 窗、`Delete/Backspace` 删标注、`+`/`-`/`0` 缩放、`[`/`]` 透明度；长截图：`Space` 启停自动滚动、`R` 重置、方向下拉 `↑/↓/Enter`；**独立 OCR 结果窗（上源图 + 下左识别文字 / 右并排译文分栏）：** `Esc` 关闭、`Cmd/Ctrl+C` 复制全文、`Cmd/Ctrl+T` 翻译（展开右侧并排译文卡片且不挤压原文，内置 3 免费引擎与目标语言一键切换及收起按钮）、`Cmd/Ctrl+R` 重新识别、`+`/`-`/`0` 缩放源图、单击任意行直接复制该行；全线匹配按键均 `stop_propagation` 零 `NSBeep()` |
 
 输入法组词优先（全链路搜索框、编辑框、设置页输入、截图与贴图行内文字输入均校验当前持焦输入框的 `is_focused_composing_ime()`，失焦与窗口失活自动清理残留组词态）。打开主面板默认聚焦搜索框确保直接打字与中文 IME 不丢首字，点击搜索胶囊任意区域均可聚焦；**搜索框为空且未在 IME 组词中时，`←`/`→` 直接切换分类**，搜索框有文字时移动光标编辑，按 `Tab` 切回列表后 `←`/`→` 始终切分类。来源下拉、右键菜单、归类弹窗与编辑弹窗 4 类弹层全部支持 `↑/↓/Enter/Space/Esc` 完整键盘导航。粘贴前验证目标应用及焦点，目标变更或 macOS 缺少辅助功能（Accessibility）权限时仅复制并提示 `ToastAccessibilityRequired`（设置页常规与隐私页均提供权限状态卡与一键授权入口），不向其他窗口发送按键。macOS 截图在缺少屏幕录制（Screen Recording）权限时先调用 `CGRequestScreenCaptureAccess()` 触发系统 TCC 注册再展示权限提示窗（支持 `Esc`/`Enter` 与「已授权，重试」复检）。
 

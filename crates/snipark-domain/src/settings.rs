@@ -125,6 +125,14 @@ pub enum TranslationTargetLanguage {
 }
 
 impl TranslationTargetLanguage {
+    pub const ALL: [Self; 5] = [
+        Self::FollowUi,
+        Self::ZhCn,
+        Self::EnUs,
+        Self::JaJp,
+        Self::KoKr,
+    ];
+
     pub fn resolve_name(self, ui_locale: ResolvedLocale) -> &'static str {
         match self {
             Self::FollowUi => match ui_locale {
@@ -154,19 +162,17 @@ impl TranslationTargetLanguage {
 #[serde(rename_all = "snake_case")]
 pub enum TranslationProvider {
     #[default]
-    Bilibili,
     Bing,
     Google,
     MyMemory,
 }
 
 impl TranslationProvider {
-    pub const ALL: [Self; 4] = [Self::Bilibili, Self::Bing, Self::Google, Self::MyMemory];
+    pub const ALL: [Self; 3] = [Self::Bing, Self::Google, Self::MyMemory];
 
     /// Hostname disclosed in the one-time external transmission consent prompt.
     pub fn display_domain(self) -> &'static str {
         match self {
-            Self::Bilibili => "index-translate.bilibili.com",
             Self::Bing => "bing.com",
             Self::Google => "translate.googleapis.com",
             Self::MyMemory => "api.mymemory.translated.net",
@@ -174,11 +180,25 @@ impl TranslationProvider {
     }
 }
 
+fn deserialize_provider_or_default<'de, D>(deserializer: D) -> Result<TranslationProvider, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref() {
+        Some("bing") => TranslationProvider::Bing,
+        Some("google") => TranslationProvider::Google,
+        Some("my_memory") => TranslationProvider::MyMemory,
+        _ => TranslationProvider::default(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranslationSettings {
     pub enabled: bool,
     pub offline_only: bool,
+    #[serde(deserialize_with = "deserialize_provider_or_default")]
     pub provider: TranslationProvider,
     pub target_language: TranslationTargetLanguage,
     pub timeout_secs: u64,
@@ -191,7 +211,7 @@ impl Default for TranslationSettings {
         Self {
             enabled: true,
             offline_only: false,
-            provider: TranslationProvider::Bilibili,
+            provider: TranslationProvider::Bing,
             target_language: TranslationTargetLanguage::FollowUi,
             timeout_secs: 15,
             consent_accepted: false,
@@ -706,5 +726,13 @@ mod tests {
         assert_eq!(bad.gif_max_mb, 50);
         assert_eq!(bad.mp4_max_secs, 1800);
         assert_eq!(bad.save_dir, None);
+    }
+
+    #[test]
+    fn removed_translation_provider_falls_back_to_bing_default() {
+        let json = r#"{"enabled":true,"offline_only":false,"provider":"bilibili","target_language":"en_us","timeout_secs":15,"consent_accepted":true,"require_sensitive_confirm":true}"#;
+        let parsed: TranslationSettings = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(parsed.provider, TranslationProvider::Bing);
+        assert_eq!(parsed.target_language, TranslationTargetLanguage::EnUs);
     }
 }

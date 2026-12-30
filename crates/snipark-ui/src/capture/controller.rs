@@ -21,7 +21,7 @@ use snipark_capture::{
 };
 use snipark_domain::{
     CaptureSettings, EntryId, GlassSettings, RecordingFormat, RecordingSettings, Rect,
-    ResolvedLocale, ThemeMode, TranslationProvider,
+    ResolvedLocale, ThemeMode, TranslationProvider, TranslationTargetLanguage,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
@@ -62,6 +62,7 @@ pub type CopyTextCallback = Rc<dyn Fn(String, &mut App)>;
 pub type AttachOcrCallback = Rc<dyn Fn(EntryId, u64, String, String, &mut App)>;
 pub type UnitActionCallback = Rc<dyn Fn(&mut App)>;
 pub type SwitchTranslationProviderCallback = Rc<dyn Fn(TranslationProvider, &mut App)>;
+pub type SwitchTranslationTargetLangCallback = Rc<dyn Fn(TranslationTargetLanguage, &mut App)>;
 pub type ToastCallback = Rc<dyn Fn(String, bool, &mut App)>;
 pub type ExcludeTokensProvider = Rc<dyn Fn(&App) -> Vec<usize>>;
 pub type CaptureUiActiveCallback = Rc<dyn Fn(bool, &mut App)>;
@@ -75,6 +76,7 @@ pub struct CaptureHostCallbacks {
     pub on_attach_ocr: AttachOcrCallback,
     pub on_accept_translation_consent: UnitActionCallback,
     pub on_switch_translation_provider: SwitchTranslationProviderCallback,
+    pub on_switch_translation_target_lang: SwitchTranslationTargetLangCallback,
     pub on_open_settings: UnitActionCallback,
     pub on_toast: ToastCallback,
     pub exclude_tokens_provider: ExcludeTokensProvider,
@@ -1765,6 +1767,18 @@ impl CaptureCoordinator {
         cx: &mut Context<Self>,
     ) {
         (self.callbacks.on_switch_translation_provider)(provider, cx);
+    }
+
+    pub fn switch_translation_target_lang(
+        &self,
+        target: TranslationTargetLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        (self.callbacks.on_switch_translation_target_lang)(target, cx);
+    }
+
+    pub fn active_translation_target_language(&self) -> TranslationTargetLanguage {
+        self.translator.settings().target_language
     }
 
     pub fn open_settings_from_capture(&mut self, close_overlays: bool, cx: &mut Context<Self>) {

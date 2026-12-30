@@ -32,12 +32,12 @@ const OCR_HEADER_H: f32 = 38.0;
 const OCR_FOOTER_H: f32 = 28.0;
 const OCR_GAP: f32 = 10.0;
 const OCR_SIDE_PAD: f32 = 14.0;
-const OCR_TEXT_SECTION_H: f32 = 264.0;
+const OCR_TEXT_SECTION_H: f32 = 360.0;
 const OCR_MIN_ZOOM: f32 = 1.0;
 const OCR_MAX_ZOOM: f32 = 2.5;
 const OCR_ZOOM_STEP: f32 = 0.25;
 
-/// Computed logical geometry for the standalone top-image / bottom-text OCR window.
+/// Computed logical geometry for the standalone top-image / bottom-text+translation OCR window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OcrWindowLayout {
     pub win_rect: Rect,
@@ -48,14 +48,15 @@ pub struct OcrWindowLayout {
     pub fit_img_h: f32,
 }
 
-/// Computes a centered, monitor-clamped Liquid Glass OCR window sized cleanly to `img_w × img_h`.
+/// Computes a centered, monitor-clamped Liquid Glass OCR window with generous room for the
+/// top source image well and side-by-side recognized text + translation panes below.
 pub fn compute_ocr_window_layout(img_w: u32, img_h: u32, mon_logical: Rect) -> OcrWindowLayout {
     let pad = EDITOR_GLASS_PAD;
-    let max_card_w = (mon_logical.size.width - 72.0).clamp(420.0, 680.0);
-    let max_card_h = (mon_logical.size.height - 72.0).clamp(420.0, 760.0);
-    let card_w = 560.0f32.clamp(420.0, max_card_w);
-    let inner_w = (card_w - OCR_SIDE_PAD * 2.0).max(240.0);
-    let max_img_well_h = (mon_logical.size.height * 0.34).clamp(156.0, 260.0);
+    let max_card_w = (mon_logical.size.width - 64.0).clamp(560.0, 960.0);
+    let max_card_h = (mon_logical.size.height - 64.0).clamp(520.0, 860.0);
+    let card_w = 820.0f32.clamp(560.0, max_card_w);
+    let inner_w = (card_w - OCR_SIDE_PAD * 2.0).max(320.0);
+    let max_img_well_h = (mon_logical.size.height * 0.30).clamp(140.0, 240.0);
 
     let iw = img_w.max(1) as f32;
     let ih = img_h.max(1) as f32;
@@ -66,8 +67,8 @@ pub fn compute_ocr_window_layout(img_w: u32, img_h: u32, mon_logical: Rect) -> O
     let fit_img_h = (ih * fit).round().max(24.0);
     let img_well_h = (fit_img_h + 16.0).clamp(112.0, max_img_well_h);
 
-    let raw_card_h = OCR_HEADER_H + img_well_h + OCR_GAP + OCR_TEXT_SECTION_H + OCR_FOOTER_H + 8.0;
-    let card_h = raw_card_h.min(max_card_h).max(420.0);
+    let raw_card_h = OCR_HEADER_H + img_well_h + OCR_GAP + OCR_TEXT_SECTION_H + OCR_FOOTER_H + 12.0;
+    let card_h = raw_card_h.min(max_card_h).max(520.0);
     let win_w = card_w + pad * 2.0;
     let win_h = card_h + pad * 2.0;
     let win_x = (mon_logical.left() + (mon_logical.size.width - win_w) * 0.5)
@@ -756,12 +757,18 @@ impl Render for OcrResultWindowView {
         let text_for_tr_retry = text_for_trans.clone();
         let text_for_tr_consent = text_for_trans.clone();
         let text_for_tr_switch = text_for_trans.clone();
+        let text_for_tr_target = text_for_trans.clone();
         let copied_flash = self.copied_flash;
+        let active_target = self
+            .coordinator
+            .read(cx)
+            .active_translation_target_language();
 
         let mut text_card = div()
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .w_full()
+            .h_full()
             .rounded(px(RADIUS_CARD))
             .bg(card_surface_bg)
             .border_1()
@@ -947,13 +954,18 @@ impl Render for OcrResultWindowView {
             );
         }
 
-        if has_text {
+        let translation_card = if has_text {
             let coord_tr_switch = self.coordinator.clone();
             let weak_tr_switch = cx.entity().downgrade();
-            if let Some(card) = render_inline_translation_card(
+            let coord_tr_target = self.coordinator.clone();
+            let weak_tr_target = cx.entity().downgrade();
+            let weak_tr_close = cx.entity().downgrade();
+            render_inline_translation_card(
                 &self.translation_state,
+                active_target,
                 locale,
-                shell_dark,
+                theme,
+                card_surface_bg,
                 "ocr-win-tr",
                 InlineTranslationActions {
                     on_copy: Box::new(move |txt, cx| {
@@ -985,10 +997,36 @@ impl Render for OcrResultWindowView {
                         let _ =
                             weak_tr_switch.update(cx, |v, cx| v.start_inline_translation(txt, cx));
                     }),
+                    on_switch_target_lang: std::rc::Rc::new(move |target, cx| {
+                        coord_tr_target
+                            .update(cx, |c, cx| c.switch_translation_target_lang(target, cx));
+                        let txt = text_for_tr_target.clone();
+                        let _ =
+                            weak_tr_target.update(cx, |v, cx| v.start_inline_translation(txt, cx));
+                    }),
+                    on_close: Box::new(move |cx| {
+                        let _ = weak_tr_close.update(cx, |v, cx| {
+                            v.translation_state = InlineTranslationState::Idle;
+                            cx.notify();
+                        });
+                    }),
                 },
-            ) {
-                text_card = text_card.child(div().flex_shrink_0().child(card));
-            }
+            )
+        } else {
+            None
+        };
+
+        let mut bottom_workspace = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(OCR_GAP))
+            .child(text_card);
+        if let Some(tr_card) = translation_card {
+            bottom_workspace = bottom_workspace.child(tr_card);
         }
 
         // 4. Calm bottom keycap hints bar matching Snipark MainPanel conventions.
@@ -1063,7 +1101,7 @@ impl Render for OcrResultWindowView {
                 .flex_col()
                 .gap(px(OCR_GAP))
                 .child(img_well)
-                .child(text_card),
+                .child(bottom_workspace),
         );
         shell = shell.child(footer);
 
@@ -1081,21 +1119,31 @@ mod tests {
         let mon = Rect::new(0.0, 0.0, 1440.0, 900.0);
 
         let wide = compute_ocr_window_layout(2400, 300, mon);
-        assert!(wide.card_w >= 420.0 && wide.card_w <= 680.0);
+        assert!(wide.card_w >= 560.0 && wide.card_w <= 960.0);
+        assert_eq!(wide.card_w, 820.0);
         assert!(wide.win_rect.left() >= mon.left() + 8.0);
         assert!(wide.win_rect.top() >= mon.top() + 8.0);
         assert!(wide.fit_img_w > wide.fit_img_h);
-        assert!(wide.img_well_h >= 112.0 && wide.img_well_h <= 260.0);
+        assert!(wide.img_well_h >= 112.0 && wide.img_well_h <= 240.0);
+        assert!(wide.card_h >= 520.0 && wide.card_h <= 860.0);
 
         let tall = compute_ocr_window_layout(400, 3200, mon);
-        assert!(tall.fit_img_h <= 260.0 - 16.0);
+        assert!(tall.fit_img_h <= 240.0 - 16.0);
         assert!(tall.fit_img_w <= tall.fit_img_h);
-        assert!(tall.card_h <= 760.0);
+        assert!(tall.card_h <= 860.0);
 
         let tiny = compute_ocr_window_layout(48, 24, mon);
         assert_eq!(tiny.fit_img_w, 48.0);
         assert_eq!(tiny.fit_img_h, 24.0);
         assert!(tiny.img_well_h >= 112.0);
+        assert!(tiny.card_h >= 520.0);
+
+        // Compact 1080p @ 150% (1280x720 logical) stays fully inside monitor bounds
+        let compact = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let fit_compact = compute_ocr_window_layout(1600, 900, compact);
+        assert!(fit_compact.win_rect.size.width <= compact.size.width);
+        assert!(fit_compact.win_rect.size.height <= compact.size.height);
+        assert!(fit_compact.card_w >= 720.0);
     }
 
     #[test]

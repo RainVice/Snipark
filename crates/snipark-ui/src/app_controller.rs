@@ -136,6 +136,8 @@ impl SniparkAppController {
             let tr_consent = shared_translator.clone();
             let cfg_switch = config_store.clone();
             let tr_switch = shared_translator.clone();
+            let cfg_target = config_store.clone();
+            let tr_target = shared_translator.clone();
             let cfg_settings = config_store.clone();
             let ws_toast = workspace.clone();
             let ws_excl = workspace.clone();
@@ -230,6 +232,16 @@ impl SniparkAppController {
                         ts
                     });
                     tr_switch.sync_settings(next_ts);
+                }),
+                on_switch_translation_target_lang: Rc::new(move |target, cx| {
+                    let next_ts = cfg_target.update(cx, |cfg, cx| {
+                        let mut next = cfg.settings.clone();
+                        next.translation.target_language = target;
+                        let ts = next.translation.clone();
+                        cfg.apply_settings(next, false, cx);
+                        ts
+                    });
+                    tr_target.sync_settings(next_ts);
                 }),
                 on_open_settings: Rc::new(move |cx| {
                     let tab = cfg_settings

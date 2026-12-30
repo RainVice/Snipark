@@ -2,14 +2,17 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use gpui::{AnyElement, App, Hsla, MouseButton, SharedString, div, prelude::*, px};
-use snipark_domain::{ResolvedLocale, TranslationProvider, TranslationSettings};
+use snipark_domain::{
+    ResolvedLocale, TranslationProvider, TranslationSettings, TranslationTargetLanguage,
+};
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_translation::{
     FreeMachineTranslator, TranslationError, TranslationRequest, TranslationResponse,
 };
 
 use crate::shared::icons::{Icon, icon};
-use crate::shared::theme::ThemeTokens;
+use crate::shared::theme::{RADIUS_CARD, ThemeTokens};
+use crate::shared::ui_kit::simple_tooltip;
 
 /// Shared preflight gate outcome reused by both Clipboard Preview and Capture/Pin OCR translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,15 +65,28 @@ pub fn localized_provider_name(
     locale: ResolvedLocale,
 ) -> &'static str {
     match provider {
-        TranslationProvider::Bilibili => t(locale, TextKey::TranslationProviderBilibili),
         TranslationProvider::Bing => t(locale, TextKey::TranslationProviderBing),
         TranslationProvider::Google => t(locale, TextKey::TranslationProviderGoogle),
         TranslationProvider::MyMemory => t(locale, TextKey::TranslationProviderMyMemory),
     }
 }
 
+/// Compact localized label for target language pills inside translation panels.
+pub fn localized_target_lang_short(
+    target: TranslationTargetLanguage,
+    locale: ResolvedLocale,
+) -> &'static str {
+    match target {
+        TranslationTargetLanguage::FollowUi => t(locale, TextKey::TranslationTargetShortFollow),
+        TranslationTargetLanguage::ZhCn => t(locale, TextKey::TranslationTargetShortZh),
+        TranslationTargetLanguage::EnUs => t(locale, TextKey::TranslationTargetShortEn),
+        TranslationTargetLanguage::JaJp => t(locale, TextKey::TranslationTargetShortJa),
+        TranslationTargetLanguage::KoKr => t(locale, TextKey::TranslationTargetShortKo),
+    }
+}
+
 /// Compact pill bar allowing users to switch free keyless translation providers in-place
-/// (shared between Clipboard Preview Bubble and OCR Result Window inline translation card).
+/// (shared between Clipboard Preview Bubble and OCR Result Window translation pane).
 pub fn render_provider_switcher_bar(
     active: TranslationProvider,
     locale: ResolvedLocale,
@@ -86,10 +102,10 @@ pub fn render_provider_switcher_bar(
         let pill = div()
             .id(SharedString::from(format!("{id_prefix}-prov-{provider:?}")))
             .cursor_pointer()
-            .px(px(7.0))
-            .py(px(2.5))
+            .px(px(8.0))
+            .py(px(3.0))
             .rounded_full()
-            .text_size(px(10.0))
+            .text_size(px(10.5))
             .font_weight(if is_active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -115,6 +131,75 @@ pub fn render_provider_switcher_bar(
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 cb(provider, cx);
+            })
+            .child(label);
+        row = row.child(pill);
+    }
+    row.into_any_element()
+}
+
+/// Compact pill bar allowing users to switch target translation language directly inside
+/// the Clipboard Preview Bubble or OCR Result Window without opening Settings.
+pub fn render_target_lang_switcher_bar(
+    active: TranslationTargetLanguage,
+    locale: ResolvedLocale,
+    theme: ThemeTokens,
+    id_prefix: &'static str,
+    on_select: SwitchTargetLangHandler,
+) -> AnyElement {
+    let mut row =
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .pr(px(2.0))
+                    .child(icon(Icon::Globe, 11.0, theme.text_tertiary)),
+            );
+    for lang in TranslationTargetLanguage::ALL {
+        let is_active = lang == active;
+        let cb = Rc::clone(&on_select);
+        let label = localized_target_lang_short(lang, locale);
+        let pill = div()
+            .id(SharedString::from(format!("{id_prefix}-lang-{lang:?}")))
+            .cursor_pointer()
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded_full()
+            .border_1()
+            .border_color(if is_active {
+                theme.accent.opacity(0.45)
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(10.5))
+            .font_weight(if is_active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .bg(if is_active {
+                theme.accent_soft
+            } else {
+                theme.chip_bg
+            })
+            .text_color(if is_active {
+                theme.accent
+            } else {
+                theme.text_secondary
+            })
+            .hover(move |s| {
+                if is_active {
+                    s.opacity(0.92)
+                } else {
+                    s.bg(theme.row_hover_bg).text_color(theme.text_primary)
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                cb(lang, cx);
             })
             .child(label);
         row = row.child(pill);
@@ -254,35 +339,30 @@ impl SharedTranslator {
 pub type CopyTextHandler = Box<dyn Fn(String, &mut App)>;
 pub type ActionHandler = Box<dyn Fn(&mut App)>;
 pub type SwitchProviderHandler = Rc<dyn Fn(TranslationProvider, &mut App) + 'static>;
+pub type SwitchTargetLangHandler = Rc<dyn Fn(TranslationTargetLanguage, &mut App) + 'static>;
 
-/// Callback bundle for the shared inline translation card (`OCR Result Window`).
+/// Callback bundle for the side-by-side translation pane inside `OcrResultWindowView`.
 pub struct InlineTranslationActions {
     pub on_copy: CopyTextHandler,
     pub on_retry: ActionHandler,
     pub on_accept_consent: ActionHandler,
     pub on_open_settings: ActionHandler,
     pub on_switch_provider: SwitchProviderHandler,
+    pub on_switch_target_lang: SwitchTargetLangHandler,
+    pub on_close: ActionHandler,
 }
 
-/// Renders an inline translation card directly inside an OCR drawer without touching the clipboard.
-/// Guarantees WCAG AA contrast, interactive hover states, and in-place provider switching.
+/// Renders a full-height sibling translation card beside the OCR text card without touching the
+/// clipboard. Supports in-place provider switching, target language switching, copy, and collapse.
 pub fn render_inline_translation_card(
     state: &InlineTranslationState,
+    active_target: TranslationTargetLanguage,
     locale: ResolvedLocale,
-    dark_surface: bool,
+    theme: ThemeTokens,
+    card_bg: Hsla,
     id_prefix: &'static str,
     actions: InlineTranslationActions,
 ) -> Option<AnyElement> {
-    let theme = if dark_surface {
-        ThemeTokens::dark()
-    } else {
-        ThemeTokens::light()
-    };
-    let card_bg: Hsla = if dark_surface {
-        gpui::rgba(0xFFFFFF10).into()
-    } else {
-        gpui::rgba(0x0F172A0A).into()
-    };
     let border: Hsla = theme.border;
     let text_primary: Hsla = theme.text_primary;
     let text_muted: Hsla = theme.text_secondary;
@@ -290,13 +370,131 @@ pub fn render_inline_translation_card(
     let secondary_btn_bg: Hsla = theme.chip_bg;
     let secondary_btn_hover: Hsla = theme.row_hover_bg;
 
-    let on_switch = actions.on_switch_provider;
+    let provider = match state {
+        InlineTranslationState::Idle => return None,
+        InlineTranslationState::Loading { provider, .. }
+        | InlineTranslationState::NeedsConsent { provider }
+        | InlineTranslationState::Translated { provider, .. }
+        | InlineTranslationState::Error { provider, .. } => *provider,
+    };
+
+    let on_switch_provider = actions.on_switch_provider;
+    let on_switch_target_lang = actions.on_switch_target_lang;
+    let on_close = actions.on_close;
+
+    let (title_text, title_color, title_icon_color, copy_payload) = match state {
+        InlineTranslationState::Translated {
+            text,
+            target_lang_code,
+            ..
+        } => {
+            let lang_name = localized_lang_name(target_lang_code, locale);
+            (
+                t_args(
+                    locale,
+                    TextKey::PreviewTranslatedTab,
+                    &[("lang", &lang_name)],
+                ),
+                theme.success,
+                theme.success,
+                Some(text.clone()),
+            )
+        }
+        _ => (
+            t(locale, TextKey::CaptureActionTranslate).to_string(),
+            text_primary,
+            theme.accent,
+            None,
+        ),
+    };
+
+    let mut header_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+    if let Some(copy_text) = copy_payload {
+        let on_copy = actions.on_copy;
+        header_right = header_right.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-copy-trans")))
+                .px(px(9.0))
+                .py(px(3.5))
+                .rounded(px(6.0))
+                .bg(accent_btn_bg)
+                .hover(|s| s.opacity(0.90))
+                .text_size(px(11.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text_on_accent)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_copy(copy_text.clone(), cx);
+                })
+                .child(t(locale, TextKey::CaptureCopyTranslation)),
+        );
+    }
+    header_right = header_right.child(
+        div()
+            .id(SharedString::from(format!("{id_prefix}-close-trans")))
+            .w(px(24.0))
+            .h(px(24.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(secondary_btn_hover))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                on_close(cx);
+            })
+            .tooltip(move |_w, cx| {
+                simple_tooltip(t(locale, TextKey::CaptureCloseTranslation), theme, cx)
+            })
+            .child(icon(Icon::Close, 12.5, text_muted)),
+    );
+
+    let header = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(title_color)
+                .child(icon(Icon::Languages, 13.0, title_icon_color))
+                .child(div().truncate().child(title_text)),
+        )
+        .child(header_right);
+
+    let controls = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .child(render_provider_switcher_bar(
+            provider,
+            locale,
+            theme,
+            id_prefix,
+            on_switch_provider,
+        ))
+        .child(render_target_lang_switcher_bar(
+            active_target,
+            locale,
+            theme,
+            id_prefix,
+            on_switch_target_lang,
+        ));
 
     let body = match state {
         InlineTranslationState::Idle => return None,
         InlineTranslationState::Loading {
-            provider,
-            target_lang_code,
+            target_lang_code, ..
         } => {
             let label = if target_lang_code.is_empty() {
                 t(locale, TextKey::CaptureTranslating).to_string()
@@ -305,45 +503,45 @@ pub fn render_inline_translation_card(
                 t_args(locale, TextKey::PreviewTranslating, &[("lang", &lang_name)])
             };
             div()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(render_provider_switcher_bar(
-                    *provider, locale, theme, id_prefix, on_switch,
-                ))
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(icon(Icon::Languages, 16.0, theme.accent))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .text_color(text_muted)
-                        .child(icon(Icon::Languages, 12.5, theme.accent))
                         .child(label),
                 )
+                .into_any_element()
         }
         InlineTranslationState::NeedsConsent { provider } => {
             let on_accept = actions.on_accept_consent;
             let prov_name = localized_provider_name(*provider, locale);
             let domain = provider.display_domain();
             div()
+                .id(SharedString::from(format!("{id_prefix}-consent-scroll")))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(render_provider_switcher_bar(
-                    *provider, locale, theme, id_prefix, on_switch,
-                ))
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(text_primary)
                         .child(t(locale, TextKey::PreviewTranslateConsentTitle)),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(px(11.5))
+                        .line_height(px(17.5))
                         .text_color(text_muted)
                         .child(t_args(
                             locale,
@@ -352,15 +550,15 @@ pub fn render_inline_translation_card(
                         )),
                 )
                 .child(
-                    div().flex().gap(px(6.0)).child(
+                    div().flex().gap(px(6.0)).pt(px(2.0)).child(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-consent-ok")))
-                            .px(px(10.0))
-                            .py(px(4.5))
+                            .px(px(11.0))
+                            .py(px(5.0))
                             .rounded(px(6.0))
                             .bg(accent_btn_bg)
                             .hover(|s| s.opacity(0.90))
-                            .text_size(px(11.0))
+                            .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_on_accent)
                             .cursor_pointer()
@@ -371,12 +569,13 @@ pub fn render_inline_translation_card(
                             .child(t(locale, TextKey::PreviewTranslateConsentAccept)),
                     ),
                 )
+                .into_any_element()
         }
         InlineTranslationState::Error {
             message,
-            provider,
             needs_config,
             retryable,
+            ..
         } => {
             let on_retry = actions.on_retry;
             let on_settings = actions.on_open_settings;
@@ -386,11 +585,11 @@ pub fn render_inline_translation_card(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-open-settings")))
                         .px(px(10.0))
-                        .py(px(4.5))
+                        .py(px(5.0))
                         .rounded(px(6.0))
                         .bg(accent_btn_bg)
                         .hover(|s| s.opacity(0.90))
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text_on_accent)
                         .cursor_pointer()
@@ -406,13 +605,13 @@ pub fn render_inline_translation_card(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-retry")))
                         .px(px(10.0))
-                        .py(px(4.5))
+                        .py(px(5.0))
                         .rounded(px(6.0))
                         .bg(secondary_btn_bg)
                         .border_1()
                         .border_color(border)
                         .hover(move |s| s.bg(secondary_btn_hover))
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(text_primary)
                         .cursor_pointer()
@@ -424,120 +623,71 @@ pub fn render_inline_translation_card(
                 );
             }
             div()
+                .id(SharedString::from(format!("{id_prefix}-err-scroll")))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(render_provider_switcher_bar(
-                    *provider, locale, theme, id_prefix, on_switch,
-                ))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(6.0))
-                        .p(px(7.0))
-                        .rounded(px(7.0))
+                        .gap(px(7.0))
+                        .p(px(9.0))
+                        .rounded(px(8.0))
                         .bg(theme.danger_soft)
-                        .child(div().pt(px(1.5)).child(icon(
+                        .child(div().pt(px(2.0)).child(icon(
                             Icon::AlertTriangle,
-                            12.5,
+                            13.0,
                             theme.danger,
                         )))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
-                                .line_height(px(16.0))
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
                                 .text_color(theme.danger)
                                 .child(message.clone()),
                         ),
                 )
                 .child(row)
+                .into_any_element()
         }
-        InlineTranslationState::Translated {
-            text,
-            provider,
-            target_lang_code,
-        } => {
-            let on_copy = actions.on_copy;
-            let copy_text = text.clone();
-            let lang_name = localized_lang_name(target_lang_code, locale);
-            let header_label = t_args(
-                locale,
-                TextKey::PreviewTranslatedTab,
-                &[("lang", &lang_name)],
-            );
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.success)
-                                .child(icon(Icon::Languages, 11.5, theme.success))
-                                .child(div().truncate().child(header_label)),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_prefix}-copy-trans")))
-                                .flex_shrink_0()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(accent_btn_bg)
-                                .hover(|s| s.opacity(0.90))
-                                .text_size(px(10.5))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text_on_accent)
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    on_copy(copy_text.clone(), cx);
-                                })
-                                .child(t(locale, TextKey::CaptureCopyTranslation)),
-                        ),
-                )
-                .child(render_provider_switcher_bar(
-                    *provider, locale, theme, id_prefix, on_switch,
-                ))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-trans-scroll")))
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .max_h(px(140.0))
-                        .overflow_y_scroll()
-                        .text_size(px(12.0))
-                        .line_height(px(18.0))
-                        .text_color(text_primary)
-                        .child(text.clone()),
-                )
-        }
+        InlineTranslationState::Translated { text, .. } => div()
+            .id(SharedString::from(format!("{id_prefix}-trans-scroll")))
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .px(px(4.0))
+            .py(px(2.0))
+            .text_size(px(12.5))
+            .line_height(px(19.5))
+            .text_color(text_primary)
+            .child(text.clone())
+            .into_any_element(),
     };
 
     Some(
         div()
-            .w_full()
+            .flex_1()
             .min_w_0()
-            .rounded(px(8.0))
+            .min_h_0()
+            .h_full()
+            .rounded(px(RADIUS_CARD))
             .bg(card_bg)
             .border_1()
             .border_color(border)
-            .p(px(8.0))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header)
+            .child(controls)
+            .child(div().flex_shrink_0().w_full().h(px(1.0)).bg(theme.divider))
             .child(body)
             .into_any_element(),
     )
@@ -570,7 +720,7 @@ mod tests {
         assert_eq!(
             check_translation_preflight(&cfg, ResolvedLocale::EnUs),
             TranslationPreflight::NeedsConsent {
-                provider: TranslationProvider::Bilibili,
+                provider: TranslationProvider::Bing,
             }
         );
 

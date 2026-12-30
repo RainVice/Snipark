@@ -11,8 +11,9 @@ use gpui::{
 use snipark_application::TranslationViewState;
 use snipark_domain::{
     CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, ParsedColor, PlacementSide,
-    ResolvedLocale, TextTransform, detect_code_language, format_json_folded, parse_color,
-    parse_structured_json, preview_unix_timestamp_hint, preview_url_decode_hint,
+    ResolvedLocale, TextTransform, TranslationTargetLanguage, detect_code_language,
+    format_json_folded, parse_color, parse_structured_json, preview_unix_timestamp_hint,
+    preview_url_decode_hint,
 };
 use snipark_i18n::{TextKey, t, t_args};
 
@@ -32,7 +33,8 @@ use crate::shared::theme::{
     RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
 };
 use crate::shared::translation::{
-    localized_lang_name, localized_provider_name, render_provider_switcher_bar,
+    SwitchProviderHandler, SwitchTargetLangHandler, localized_lang_name, localized_provider_name,
+    render_provider_switcher_bar, render_target_lang_switcher_bar,
 };
 use crate::shared::ui_kit::{
     SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
@@ -259,6 +261,7 @@ impl Render for PreviewBubbleView {
             hide_preview,
             selected,
             translation_state,
+            target_language,
             force_load_id,
             data_dir,
             glass_settings,
@@ -278,6 +281,7 @@ impl Render for PreviewBubbleView {
                 ws.settings.privacy.hide_preview_content,
                 ws.displayed_bubble_entry().cloned(),
                 ws.translation.state().clone(),
+                ws.settings.translation.target_language,
                 ws.force_load_large_image_id.clone(),
                 ws.data_dir.clone(),
                 ws.settings.glass,
@@ -334,6 +338,7 @@ impl Render for PreviewBubbleView {
                 hide_preview,
                 selected,
                 translation_state,
+                target_language,
                 force_load_id,
                 data_dir: &data_dir,
                 scroll_handle: Some(&self.scroll_handle),
@@ -437,6 +442,7 @@ pub struct PreviewBodyProps<'a> {
     pub hide_preview: bool,
     pub selected: Option<Entry>,
     pub translation_state: TranslationViewState,
+    pub target_language: TranslationTargetLanguage,
     pub force_load_id: Option<EntryId>,
     pub data_dir: &'a Path,
     pub scroll_handle: Option<&'a ScrollHandle>,
@@ -455,6 +461,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
         hide_preview,
         selected,
         translation_state,
+        target_language,
         force_load_id,
         data_dir,
         scroll_handle,
@@ -496,12 +503,17 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
     }
 
     let ws_switch = workspace.clone();
-    let on_switch_provider: crate::shared::translation::SwitchProviderHandler =
-        Rc::new(move |provider, cx| {
-            ws_switch.update(cx, |ws, cx| {
-                ws.switch_translation_provider(provider, cx);
-            });
+    let on_switch_provider: SwitchProviderHandler = Rc::new(move |provider, cx| {
+        ws_switch.update(cx, |ws, cx| {
+            ws.switch_translation_provider(provider, cx);
         });
+    });
+    let ws_target = workspace.clone();
+    let on_switch_target_lang: SwitchTargetLangHandler = Rc::new(move |lang, cx| {
+        ws_target.update(cx, |ws, cx| {
+            ws.switch_translation_target_lang(lang, cx);
+        });
+    });
 
     match translation_state {
         TranslationViewState::NeedsConsent { provider } => {
@@ -513,7 +525,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
@@ -521,6 +533,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     theme,
                     "preview-consent",
                     on_switch_provider,
+                ))
+                .child(render_target_lang_switcher_bar(
+                    target_language,
+                    locale,
+                    theme,
+                    "preview-consent",
+                    on_switch_target_lang,
                 ))
                 .child(
                     div()
@@ -660,7 +679,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
@@ -668,6 +687,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     theme,
                     "preview-loading",
                     on_switch_provider,
+                ))
+                .child(render_target_lang_switcher_bar(
+                    target_language,
+                    locale,
+                    theme,
+                    "preview-loading",
+                    on_switch_target_lang,
                 ))
                 .child(
                     div()
@@ -862,15 +888,29 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                                 ),
                         ),
                 )
-                .child(div().flex_shrink_0().px(px(12.0)).pb(px(6.0)).child(
-                    render_provider_switcher_bar(
-                        provider,
-                        locale,
-                        theme,
-                        "preview-tr",
-                        on_switch_provider,
-                    ),
-                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .px(px(12.0))
+                        .pb(px(6.0))
+                        .child(render_provider_switcher_bar(
+                            provider,
+                            locale,
+                            theme,
+                            "preview-tr",
+                            on_switch_provider,
+                        ))
+                        .child(render_target_lang_switcher_bar(
+                            target_language,
+                            locale,
+                            theme,
+                            "preview-tr",
+                            on_switch_target_lang,
+                        )),
+                )
                 .child(scroll_box)
                 .into_any_element()
         }
@@ -888,7 +928,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
@@ -896,6 +936,13 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                     theme,
                     "preview-err",
                     on_switch_provider,
+                ))
+                .child(render_target_lang_switcher_bar(
+                    target_language,
+                    locale,
+                    theme,
+                    "preview-err",
+                    on_switch_target_lang,
                 ))
                 .child(
                     div()
@@ -982,6 +1029,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 hide_preview,
                 selected: None,
                 translation_state: TranslationViewState::Idle,
+                target_language,
                 force_load_id,
                 data_dir,
                 scroll_handle,

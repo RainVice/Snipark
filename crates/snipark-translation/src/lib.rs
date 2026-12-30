@@ -1,21 +1,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
-use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, ResponseExt};
 use url::form_urlencoded;
 use uuid::Uuid;
 
 use snipark_domain::{ResolvedLocale, TranslationProvider, TranslationSettings};
 
 pub const MAX_TRANSLATION_CHARS: usize = 16_000;
-
-const BILIBILI_CHAT_URL: &str = "https://index-translate.bilibili.com/v1/chat/completions";
-const BILIBILI_MODEL: &str = "Index-Translate-35B-A3B";
-const BILIBILI_USER_AGENT: &str = "Index-Translate-Client/1.0";
 
 const BING_PRIMARY_ORIGIN: &str = "https://cn.bing.com";
 const BING_FALLBACK_ORIGIN: &str = "https://www.bing.com";
@@ -95,35 +91,8 @@ struct BingSessionToken {
     iid: String,
     key: String,
     token: String,
+    cookie_header: String,
     expires_at: Instant,
-}
-
-#[derive(Debug, Serialize)]
-struct BilibiliChatRequest<'a> {
-    model: &'a str,
-    temperature: f32,
-    messages: Vec<BilibiliMessage<'a>>,
-}
-
-#[derive(Debug, Serialize)]
-struct BilibiliMessage<'a> {
-    role: &'a str,
-    content: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-struct BilibiliChatResponse {
-    choices: Vec<BilibiliChoice>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BilibiliChoice {
-    message: BilibiliChoiceMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct BilibiliChoiceMessage {
-    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,8 +111,8 @@ struct MyMemoryData {
     translated_text: Option<String>,
 }
 
-/// Unified zero-key, free machine translation client supporting Bilibili Index-Translate,
-/// Bing Web, Google (`gtx`), and MyMemory without any API keys or user-configured AI endpoints.
+/// Unified zero-key, free machine translation client supporting Bing Web, Google (`gtx`),
+/// and MyMemory without any API keys or user-configured AI endpoints.
 #[derive(Debug, Clone)]
 pub struct FreeMachineTranslator {
     agent: Arc<Mutex<Option<Agent>>>,
@@ -260,11 +229,6 @@ impl FreeMachineTranslator {
         endpoint_override: Option<&str>,
     ) -> Result<TranslationResponse, TranslationError> {
         let translated = match provider {
-            TranslationProvider::Bilibili => self.translate_bilibili(
-                req,
-                timeout,
-                endpoint_override.unwrap_or(BILIBILI_CHAT_URL),
-            )?,
             TranslationProvider::Bing => self.translate_bing(req, timeout, endpoint_override)?,
             TranslationProvider::Google => {
                 self.translate_google(req, timeout, endpoint_override.unwrap_or(GOOGLE_GTX_URL))?
@@ -284,52 +248,6 @@ impl FreeMachineTranslator {
         })
     }
 
-    fn translate_bilibili(
-        &self,
-        req: &TranslationRequest,
-        timeout: Duration,
-        url: &str,
-    ) -> Result<String, TranslationError> {
-        let target_zh = bilibili_target_name(&req.target_lang_code, &req.target_lang_name);
-        let prompt = format!(
-            "请将以下文本翻译为{target_zh}，直接输出翻译结果，不要进行任何解释。\n\n{}",
-            req.text
-        );
-        let body = BilibiliChatRequest {
-            model: BILIBILI_MODEL,
-            temperature: 0.0,
-            messages: vec![BilibiliMessage {
-                role: "user",
-                content: &prompt,
-            }],
-        };
-
-        let mut resp = self
-            .agent()
-            .post(url)
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .header("User-Agent", BILIBILI_USER_AGENT)
-            .send_json(&body)
-            .map_err(map_ureq_err)?;
-
-        check_http_status(&mut resp)?;
-        let parsed: BilibiliChatResponse = resp
-            .body_mut()
-            .read_json()
-            .map_err(|e| TranslationError::Network(e.to_string()))?;
-
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or(TranslationError::EmptyResponse)
-    }
-
     fn translate_bing(
         &self,
         req: &TranslationRequest,
@@ -340,11 +258,15 @@ impl FreeMachineTranslator {
 
         for attempt in 0..2 {
             let token = self.resolve_bing_token(timeout, origin_override, attempt > 0)?;
+            let iid_param = if token.iid.matches('.').count() >= 2 {
+                token.iid.clone()
+            } else {
+                format!("{}.1", token.iid)
+            };
+            let base = token.origin.trim_end_matches('/');
             let url = format!(
-                "{}/ttranslatev3?isVertical=1&IG={}&IID={}.1",
-                token.origin.trim_end_matches('/'),
-                token.ig,
-                token.iid
+                "{base}/ttranslatev3?isVertical=1&IG={}&IID={iid_param}",
+                token.ig
             );
             let form_body = form_urlencoded::Serializer::new(String::new())
                 .append_pair("fromLang", "auto-detect")
@@ -355,16 +277,19 @@ impl FreeMachineTranslator {
                 .append_pair("tryFetchingGenderDebiasedTranslations", "true")
                 .finish();
 
-            let mut resp = self
+            let mut req_builder = self
                 .agent()
                 .post(&url)
                 .config()
                 .timeout_global(Some(timeout))
                 .build()
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .header("Referer", &format!("{}/translator", token.origin))
-                .send(form_body)
-                .map_err(map_ureq_err)?;
+                .header("Origin", base)
+                .header("Referer", &format!("{base}/translator"));
+            if !token.cookie_header.is_empty() {
+                req_builder = req_builder.header("Cookie", &token.cookie_header);
+            }
+            let mut resp = req_builder.send(form_body).map_err(map_ureq_err)?;
 
             let status = resp.status().as_u16();
             if (status == 401 || status == 403) && attempt == 0 {
@@ -452,6 +377,14 @@ impl FreeMachineTranslator {
             .map_err(map_ureq_err)?;
 
         check_http_status(&mut resp)?;
+        let final_origin = {
+            let uri = resp.get_uri();
+            match (uri.scheme_str(), uri.authority()) {
+                (Some(scheme), Some(auth)) => format!("{scheme}://{auth}"),
+                _ => origin.to_string(),
+            }
+        };
+        let cookie_header = collect_cookie_header(&resp);
         let html = resp
             .body_mut()
             .read_to_string()
@@ -465,11 +398,12 @@ impl FreeMachineTranslator {
         // Refresh slightly ahead of server expiry (minimum 60s, capped to 25min).
         let safe_ttl_secs = (ttl_ms / 1000).saturating_sub(60).clamp(60, 1500);
         Ok(BingSessionToken {
-            origin: origin.to_string(),
+            origin: final_origin,
             ig,
             iid,
             key,
             token,
+            cookie_header,
             expires_at: Instant::now() + Duration::from_secs(safe_ttl_secs),
         })
     }
@@ -611,14 +545,19 @@ fn check_http_status(resp: &mut ureq::http::Response<ureq::Body>) -> Result<(), 
     Ok(())
 }
 
-fn bilibili_target_name<'a>(code: &str, fallback: &'a str) -> &'a str {
-    match code {
-        "zh-CN" => "简体中文",
-        "en-US" => "英语",
-        "ja-JP" => "日语",
-        "ko-KR" => "韩语",
-        _ => fallback,
+fn collect_cookie_header(resp: &ureq::http::Response<ureq::Body>) -> String {
+    let mut pairs = Vec::new();
+    for val in resp.headers().get_all("set-cookie") {
+        if let Ok(raw) = val.to_str()
+            && let Some(first_segment) = raw.split(';').next()
+        {
+            let trimmed = first_segment.trim();
+            if trimmed.contains('=') {
+                pairs.push(trimmed.to_string());
+            }
+        }
     }
+    pairs.join("; ")
 }
 
 fn bing_lang_code(code: &str) -> &str {
@@ -846,13 +785,13 @@ mod tests {
     use super::*;
 
     fn spawn_mock_http_sequence(
-        responses: Vec<(&'static str, &'static str, &'static str)>,
+        responses: Vec<(&'static str, &'static str, &'static str, &'static str)>,
     ) -> (SocketAddr, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let mut seen_requests = Vec::new();
-            for (status_line, content_type, body) in responses {
+            for (status_line, content_type, extra_headers, body) in responses {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut req_buf = Vec::with_capacity(2048);
                 let mut chunk = [0u8; 1024];
@@ -887,7 +826,7 @@ mod tests {
                 seen_requests.push(String::from_utf8_lossy(&req_buf).to_string());
 
                 let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes());
@@ -939,46 +878,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_four_free_keyless_providers_via_local_mock() {
-        // 1. Bilibili Index-Translate (no Authorization header, custom User-Agent)
-        {
-            let (addr, srv) = spawn_mock_http_sequence(vec![(
-                "200 OK",
-                "application/json",
-                r#"{"choices":[{"message":{"content":"你好，Snipark"}}]}"#,
-            )]);
-            let tr = FreeMachineTranslator::new();
-            let settings = TranslationSettings {
-                enabled: true,
-                provider: TranslationProvider::Bilibili,
-                consent_accepted: true,
-                ..Default::default()
-            };
-            let req = TranslationRequest::new(
-                "Hello, Snipark",
-                &settings,
-                ResolvedLocale::ZhCn,
-                false,
-                false,
-            );
-            let url = format!("http://{addr}/v1/chat/completions");
-            let res = tr
-                .translate_with_override(&settings, &req, Some(&url))
-                .unwrap();
-            assert_eq!(res.provider, TranslationProvider::Bilibili);
-            assert_eq!(res.translated_text, "你好，Snipark");
-            let seen = srv.join().unwrap();
-            assert!(seen[0].contains("Index-Translate-Client/1.0"));
-            assert!(!seen[0].to_ascii_lowercase().contains("authorization:"));
-        }
-
-        // 2. Bing Web (fetches IG/IID/params_AbusePreventionHelper then posts ttranslatev3)
+    fn parses_all_three_free_keyless_providers_via_local_mock() {
+        // 1. Bing Web (fetches IG/IID/params_AbusePreventionHelper + Set-Cookie then posts ttranslatev3)
         {
             let bing_html = r#"<html><script>IG:"ABCDEF1234",var params_AbusePreventionHelper = [1700000000,"tok-xyz-99",3600000];</script><div data-iid="translator.5028"></div></html>"#;
             let bing_json = r#"[{"translations":[{"text":"世界你好","to":"zh-Hans"}]}]"#;
             let (addr, srv) = spawn_mock_http_sequence(vec![
-                ("200 OK", "text/html", bing_html),
-                ("200 OK", "application/json", bing_json),
+                (
+                    "200 OK",
+                    "text/html",
+                    "Set-Cookie: MUID=abc123; Path=/; Secure\r\n",
+                    bing_html,
+                ),
+                ("200 OK", "application/json", "", bing_json),
             ]);
             let tr = FreeMachineTranslator::new();
             let settings = TranslationSettings {
@@ -1006,13 +918,15 @@ mod tests {
                 seen[1].contains("/ttranslatev3?isVertical=1&IG=ABCDEF1234&IID=translator.5028.1")
             );
             assert!(seen[1].contains("token=tok-xyz-99"));
+            assert!(seen[1].to_ascii_lowercase().contains("cookie: muid=abc123"));
+            assert!(seen[1].to_ascii_lowercase().contains("origin: http://"));
         }
 
-        // 3. Google gtx (multi-segment array concatenation)
+        // 2. Google gtx (multi-segment array concatenation)
         {
             let google_json = r#"[[["第一句。","First sentence.",null,null,10],["第二句。","Second sentence.",null,null,10]],null,"en"]"#;
             let (addr, srv) =
-                spawn_mock_http_sequence(vec![("200 OK", "application/json", google_json)]);
+                spawn_mock_http_sequence(vec![("200 OK", "application/json", "", google_json)]);
             let tr = FreeMachineTranslator::new();
             let settings = TranslationSettings {
                 enabled: true,
@@ -1036,11 +950,11 @@ mod tests {
             let _ = srv.join().unwrap();
         }
 
-        // 4. MyMemory (auto-detected langpair + JSON parsing)
+        // 3. MyMemory (auto-detected langpair + JSON parsing)
         {
             let mm_json = r#"{"responseStatus":200,"responseData":{"translatedText":"你好世界"}}"#;
             let (addr, srv) =
-                spawn_mock_http_sequence(vec![("200 OK", "application/json", mm_json)]);
+                spawn_mock_http_sequence(vec![("200 OK", "application/json", "", mm_json)]);
             let tr = FreeMachineTranslator::new();
             let settings = TranslationSettings {
                 enabled: true,
@@ -1068,8 +982,12 @@ mod tests {
 
     #[test]
     fn maps_rate_limit_and_provider_errors_and_chunks_mymemory() {
-        let (addr, srv) =
-            spawn_mock_http_sequence(vec![("429 Too Many Requests", "text/plain", "slow down")]);
+        let (addr, srv) = spawn_mock_http_sequence(vec![(
+            "429 Too Many Requests",
+            "text/plain",
+            "",
+            "slow down",
+        )]);
         let tr = FreeMachineTranslator::new();
         let settings = TranslationSettings {
             enabled: true,

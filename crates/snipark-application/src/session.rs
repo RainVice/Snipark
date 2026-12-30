@@ -200,7 +200,7 @@ mod tests {
             e1.clone(),
             1,
             "req-1".into(),
-            TranslationProvider::Bilibili,
+            TranslationProvider::Bing,
             "zh-CN".into(),
         );
         // User switches selection to e2 before req-1 arrives
@@ -213,7 +213,7 @@ mod tests {
             "req-1",
             Ok(TranslationResponse {
                 request_id: "req-1".into(),
-                provider: TranslationProvider::Bilibili,
+                provider: TranslationProvider::Bing,
                 translated_text: "旧译文".into(),
                 target_lang_code: "zh-CN".into(),
             }),

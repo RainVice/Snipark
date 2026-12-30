@@ -18,8 +18,9 @@ use snipark_domain::{
     AppSettings, BindingScope, Category, CategoryFilter, CommandId, ContentKind, DomainError,
     Entry, EntryId, GlassEngine, KeybindingProfile, Modifiers, PlacementSide, Point,
     PreviewDisplayMode, Rect, ResolvedLocale, Size, SourceFilter, SystemCategory, TextTransform,
-    TransformError, TranslationProvider, apply_text_transform, current_platform_tag,
-    is_function_key, parse_color, parse_structured_json, preview_unix_timestamp_hint,
+    TransformError, TranslationProvider, TranslationTargetLanguage, apply_text_transform,
+    current_platform_tag, is_function_key, parse_color, parse_structured_json,
+    preview_unix_timestamp_hint,
 };
 use snipark_i18n::{TextKey, resolve_locale, t, t_args};
 use snipark_platform::{
@@ -1122,6 +1123,37 @@ impl WorkspaceModel {
         if !already_active {
             let mut next = self.settings.clone();
             next.translation.provider = provider;
+            self.apply_settings(next, false, cx);
+        }
+        self.translation.return_to_original();
+        self.trigger_translation(was_past_sensitive, cx);
+    }
+
+    /// Switches the active translation target language directly from the Clipboard Preview Bubble,
+    /// persists it to settings, and immediately re-runs translation.
+    pub fn switch_translation_target_lang(
+        &mut self,
+        target: TranslationTargetLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        let already_active = self.settings.translation.target_language == target;
+        if already_active
+            && matches!(
+                self.translation.state(),
+                TranslationViewState::Translated { .. } | TranslationViewState::Loading { .. }
+            )
+        {
+            return;
+        }
+        let was_past_sensitive = matches!(
+            self.translation.state(),
+            TranslationViewState::Translated { .. }
+                | TranslationViewState::Loading { .. }
+                | TranslationViewState::Error { .. }
+        );
+        if !already_active {
+            let mut next = self.settings.clone();
+            next.translation.target_language = target;
             self.apply_settings(next, false, cx);
         }
         self.translation.return_to_original();

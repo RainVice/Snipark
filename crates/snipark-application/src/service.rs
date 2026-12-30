@@ -1452,7 +1452,7 @@ mod tests {
         svc.update_settings(settings, false).unwrap();
 
         assert!(matches!(
-            svc.test_translation_connection(TranslationProvider::Bilibili, ResolvedLocale::ZhCn),
+            svc.test_translation_connection(TranslationProvider::Bing, ResolvedLocale::ZhCn),
             Err(AppError::Translation(
                 snipark_translation::TranslationError::OfflineModeBlocked
             ))
