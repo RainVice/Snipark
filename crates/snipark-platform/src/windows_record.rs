@@ -317,8 +317,8 @@ impl WgcRegionCapturer {
                 Some(&mut context_opt),
             )
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
-            let device = device_opt.ok_or_else(|| "D3D11CreateDevice returned null device")?;
-            let context = context_opt.ok_or_else(|| "D3D11CreateDevice returned null context")?;
+            let device = device_opt.ok_or("D3D11CreateDevice returned null device")?;
+            let context = context_opt.ok_or("D3D11CreateDevice returned null context")?;
 
             let dxgi_device: IDXGIDevice = device
                 .cast()
@@ -385,8 +385,7 @@ impl WgcRegionCapturer {
             device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
                 .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
-            let staging_tex =
-                staging_opt.ok_or_else(|| "CreateTexture2D returned null staging texture")?;
+            let staging_tex = staging_opt.ok_or("CreateTexture2D returned null staging texture")?;
 
             session
                 .StartCapture()
