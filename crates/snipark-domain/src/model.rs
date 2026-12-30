@@ -136,6 +136,10 @@ pub struct Occurrence {
     pub method: SourceMethod,
     pub confidence: SourceConfidence,
     pub captured_at: DateTime<Utc>,
+    #[serde(default)]
+    pub origin_device_id: Option<String>,
+    #[serde(default)]
+    pub origin_device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

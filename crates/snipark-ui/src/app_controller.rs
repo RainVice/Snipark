@@ -30,6 +30,7 @@ use crate::shared::config_store::{
 };
 use crate::shared::event_wake::EventWake;
 use crate::shared::liquid_glass::GLASS_SHADOW_PAD;
+use crate::shared::sync_store::SharedSyncStore;
 use crate::shared::translation::SharedTranslator;
 
 /// Top-level composition coordinator.
@@ -85,6 +86,7 @@ impl SniparkAppController {
             initial_translation_cfg,
             initial_theme,
             initial_glass,
+            initial_full_settings,
         ) = {
             let cfg = config_store.read(cx);
             (
@@ -95,6 +97,7 @@ impl SniparkAppController {
                 cfg.settings.translation.clone(),
                 cfg.settings.theme,
                 cfg.settings.glass,
+                cfg.settings.clone(),
             )
         };
         let initial_status = if initial_paused {
@@ -109,6 +112,19 @@ impl SniparkAppController {
             service.secret_store(),
             initial_translation_cfg,
         ));
+
+        // Shared neutral sync store (zero sockets, mDNS, or polling when channels are off).
+        let wake_for_sync = event_wake.notifier();
+        let sync_store = SharedSyncStore::new(
+            service.clone(),
+            &initial_full_settings,
+            Arc::new(move || wake_for_sync()),
+        )
+        .ok()
+        .map(Arc::new);
+        if let Some(ref ss) = sync_store {
+            ss.apply_settings(&initial_full_settings);
+        }
 
         // Wire CaptureCoordinator upward callbacks -> ClipboardService / AppConfigStore / WorkspaceModel
         let capture_callbacks = {
@@ -267,10 +283,14 @@ impl SniparkAppController {
             let ws_closed = workspace.clone();
             let ws_open_check = workspace.clone();
 
+            let sync_settings_cb = sync_store.clone();
             ConfigHostCallbacks {
                 on_settings_applied: Some(Rc::new(move |next, visual_changed, cx| {
                     let loc = resolve_locale(next.language);
                     tr_settings.sync_settings(next.translation.clone());
+                    if let Some(ref ss) = sync_settings_cb {
+                        ss.apply_settings(&next);
+                    }
                     ocr_settings.set_engine(next.capture.ocr_engine);
                     cap_settings.update(cx, |c, cx| {
                         if c.settings != next.capture
@@ -334,6 +354,16 @@ impl SniparkAppController {
             let svc_ocr_run = service.clone();
             let cap_shot = capture.clone();
             let ws_close_for_shot = workspace.clone();
+            let sync_flag = sync_store.clone();
+            let svc_flag = service.clone();
+            let sync_del = sync_store.clone();
+            let svc_del = service.clone();
+            let sync_send = sync_store.clone();
+            let svc_send = service.clone();
+            let ws_send = workspace.clone();
+            let sync_dl = sync_store.clone();
+            let svc_dl = service.clone();
+            let ws_dl = workspace.clone();
 
             ClipboardHostCallbacks {
                 on_open_settings: Some(Rc::new(move |tab, cx| {
@@ -393,6 +423,136 @@ impl SniparkAppController {
                         cx,
                     );
                 })),
+                on_entry_flag_changed: sync_flag.map(|ss| {
+                    let svc = svc_flag.clone();
+                    Rc::new(
+                        move |entry_id: EntryId, field, value: bool, _cx: &mut App| {
+                            let settings = svc.settings();
+                            if settings.sync.is_any_channel_enabled()
+                                && !settings.translation.offline_only
+                            {
+                                let ss_t = ss.clone();
+                                std::thread::spawn(move || {
+                                    ss_t.on_local_flag_changed(&entry_id, field, value, &settings);
+                                });
+                            }
+                        },
+                    ) as crate::clipboard::workspace::EntryFlagHostCallback
+                }),
+                on_delete_entry_global: sync_del.map(|ss| {
+                    let svc = svc_del.clone();
+                    Rc::new(move |entry_id: EntryId, _cx: &mut App| {
+                        let settings = svc.settings();
+                        let ss_t = ss.clone();
+                        std::thread::spawn(move || {
+                            ss_t.on_local_global_delete(&entry_id, &settings);
+                        });
+                    }) as crate::clipboard::workspace::EntryHostCallback
+                }),
+                on_send_file_to_peer: sync_send.map(|ss| {
+                    let svc = svc_send.clone();
+                    let ws_weak = ws_send.downgrade();
+                    Rc::new(move |entry_id: EntryId, cx: &mut App| {
+                        let settings = svc.settings();
+                        let locale = resolve_locale(settings.language);
+                        if !settings.sync.file_transfer_enabled {
+                            let _ = ws_weak.update(cx, |ws, cx| {
+                                ws.show_toast(
+                                    t(locale, TextKey::SyncToastFileTransferDisabled),
+                                    true,
+                                    false,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                        let file_path = svc
+                            .with_storage(|st| st.get_entry(&entry_id))
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .flatten()
+                            .and_then(|e| {
+                                e.file_refs()
+                                    .and_then(|fs| fs.first().map(|f| PathBuf::from(&f.path)))
+                            });
+                        let Some(path) = file_path else {
+                            return;
+                        };
+                        let ss_t = ss.clone();
+                        let ws_cb = ws_weak.clone();
+                        cx.spawn(async move |cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(
+                                    async move { ss_t.offer_file_to_peer(&path, &settings.sync) },
+                                )
+                                .await;
+                            cx.update(|cx| {
+                                let _ = ws_cb.update(cx, |ws, cx| match res {
+                                    Ok(_) => ws.show_toast(
+                                        t(ws.locale, TextKey::SyncToastFileOffered),
+                                        false,
+                                        false,
+                                        cx,
+                                    ),
+                                    Err(err) => ws.show_toast(
+                                        snipark_i18n::t_args(
+                                            ws.locale,
+                                            TextKey::SyncToastFailed,
+                                            &[("error", &err.to_string())],
+                                        ),
+                                        true,
+                                        false,
+                                        cx,
+                                    ),
+                                });
+                            });
+                        })
+                        .detach();
+                    }) as crate::clipboard::workspace::EntryHostCallback
+                }),
+                on_download_pending_attachment: sync_dl.map(|ss| {
+                    let svc = svc_dl.clone();
+                    let ws_weak = ws_dl.downgrade();
+                    Rc::new(move |att_id: String, cx: &mut App| {
+                        let settings = svc.settings();
+                        let ss_t = ss.clone();
+                        let ws_cb = ws_weak.clone();
+                        cx.spawn(async move |cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    ss_t.download_pending_attachment(&att_id, &settings.sync)
+                                })
+                                .await;
+                            cx.update(|cx| {
+                                let _ = ws_cb.update(cx, |ws, cx| match res {
+                                    Ok(()) => {
+                                        ws.reload_data(true);
+                                        ws.show_toast(
+                                            t(ws.locale, TextKey::SyncToastImageDownloaded),
+                                            false,
+                                            false,
+                                            cx,
+                                        );
+                                        schedule_preview_bubble_sync(cx.entity(), cx);
+                                    }
+                                    Err(err) => ws.show_toast(
+                                        snipark_i18n::t_args(
+                                            ws.locale,
+                                            TextKey::SyncToastFailed,
+                                            &[("error", &err.to_string())],
+                                        ),
+                                        true,
+                                        false,
+                                        cx,
+                                    ),
+                                });
+                            });
+                        })
+                        .detach();
+                    }) as crate::clipboard::workspace::StringHostCallback
+                }),
             }
         };
 
@@ -425,13 +585,17 @@ impl SniparkAppController {
             (!msgs.is_empty()).then(|| msgs.join(" · "))
         };
 
+        let local_device_id = sync_store.as_ref().map(|ss| ss.snapshot().device_id);
+
         config_store.update(cx, |cfg, _| {
             cfg.hotkeys = Some(hotkeys.clone());
             cfg.last_hotkey_error = startup_hotkey_err.clone();
+            cfg.sync_store = sync_store.clone();
             cfg.callbacks = config_callbacks;
         });
 
         workspace.update(cx, |ws, cx| {
+            ws.local_device_id = local_device_id;
             ws.host_callbacks = clipboard_callbacks;
             if let Some(msg) = startup_hotkey_err {
                 ws.show_toast(msg, true, false, cx);
@@ -448,6 +612,7 @@ impl SniparkAppController {
         let cfg_poll = config_store.clone();
         let ws_poll = workspace.clone();
         let cap_poll = capture.clone();
+        let sync_poll = sync_store.clone();
         let stop_poll = stop_flag.clone();
         cx.spawn(async move |cx| {
             let mut tray = tray;
@@ -482,8 +647,11 @@ impl SniparkAppController {
                 let refresh_tray_flag = tray_dirty.swap(false, Ordering::AcqRel);
                 let active_window_now = any_window_open.load(Ordering::Acquire);
 
+                let remote_sync_dirty = sync_poll.as_ref().is_some_and(|ss| ss.take_remote_dirty());
+
                 let has_events = !snapshots.is_empty()
                     || had_read_err
+                    || remote_sync_dirty
                     || !hotkey_actions.is_empty()
                     || !tray_actions.is_empty()
                     || refresh_tray_flag;
@@ -495,9 +663,23 @@ impl SniparkAppController {
                 cx.update(|cx| {
                     let mut ingested_while_hidden = false;
                     if has_events {
+                        if remote_sync_dirty {
+                            refresh_panel_if_open(&ws_poll, cx);
+                        }
                         for snap in snapshots {
                             match service.ingest(snap) {
                                 Ok(IngestOutcome::Created(entry_id)) => {
+                                    if let Some(ss) = sync_poll.clone() {
+                                        let eid_sync = entry_id.clone();
+                                        let s_sync = service.settings();
+                                        if s_sync.sync.is_any_channel_enabled()
+                                            && !s_sync.translation.offline_only
+                                        {
+                                            std::thread::spawn(move || {
+                                                ss.on_local_entry_captured(&eid_sync, &s_sync);
+                                            });
+                                        }
+                                    }
                                     let (auto_ocr, img_opt) = {
                                         let s = service.settings();
                                         let auto = s.capture.auto_ocr_background;
@@ -647,6 +829,9 @@ impl SniparkAppController {
                                         c.close_all_overlays(cx);
                                         c.close_all_pins(cx);
                                     });
+                                    if let Some(ref ss) = sync_poll {
+                                        ss.shutdown();
+                                    }
                                     stop_poll.store(true, Ordering::Relaxed);
                                     event_wake.notify();
                                     service.shutdown_checkpoint();

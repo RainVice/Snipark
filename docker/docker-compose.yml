@@ -1,0 +1,21 @@
+services:
+  snipark-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    container_name: snipark-server
+    restart: unless-stopped
+    environment:
+      SNIPARK_BIND: "0.0.0.0:8787"
+      SNIPARK_DATA_DIR: "/data"
+      SNIPARK_MAX_ATTACHMENT_MB: "64"
+      # Generate with: openssl rand -hex 24
+      # Never commit real tokens.
+      SNIPARK_BOOTSTRAP_TOKEN: "${SNIPARK_BOOTSTRAP_TOKEN:?Set SNIPARK_BOOTSTRAP_TOKEN in .env}"
+    volumes:
+      - snipark-data:/data
+    ports:
+      - "127.0.0.1:8787:8787"
+
+volumes:
+  snipark-data:

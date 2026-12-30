@@ -150,6 +150,23 @@ impl ClipboardService {
             .unwrap_or_default()
     }
 
+    pub fn with_storage<R>(&self, f: impl FnOnce(&Storage) -> R) -> Result<R, AppError> {
+        let guard = self.storage()?;
+        Ok(f(&guard))
+    }
+
+    pub fn with_storage_mut<R>(&self, f: impl FnOnce(&mut Storage) -> R) -> Result<R, AppError> {
+        let mut guard = self.storage()?;
+        Ok(f(&mut guard))
+    }
+
+    /// Writes a remote-synced entry into the OS clipboard with self-write echo suppression
+    /// so it never re-enters history or re-broadcasts (`doc/11-sync.md` S05).
+    pub fn write_entry_for_remote_paste(&self, id: &EntryId) -> Result<bool, AppError> {
+        let res = self.copy_or_paste_entry(id, false, false, None)?;
+        Ok(!matches!(res, PasteResult::WriteFailed(_)))
+    }
+
     /// Unified single ingestion path (`doc/04-architecture.md` & `D04`):
     /// Used identically by OS clipboard listeners AND direct image producers (future screenshots).
     pub fn ingest(&self, snapshot: ClipboardSnapshot) -> Result<IngestOutcome, AppError> {

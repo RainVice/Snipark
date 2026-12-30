@@ -1,0 +1,37 @@
+[package]
+name = "snipark-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+snipark-domain = { workspace = true }
+snipark-storage = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+hkdf = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+mdns-sd = { workspace = true }
+roxmltree = { workspace = true }
+ureq = { workspace = true }
+url = { workspace = true }
+image = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

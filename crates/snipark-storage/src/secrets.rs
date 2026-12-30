@@ -4,7 +4,15 @@ use std::sync::Mutex;
 use crate::error::StorageError;
 
 pub const TRANSLATION_API_KEY_ACCOUNT: &str = "translation_api_key";
+pub const SYNC_DEVICE_IDENTITY_ACCOUNT: &str = "sync_device_identity";
+pub const SYNC_RECOVERY_KEY_ACCOUNT: &str = "sync_recovery_key";
+pub const SYNC_WEBDAV_PASSWORD_ACCOUNT: &str = "sync_webdav_password";
+pub const SYNC_SERVER_TOKEN_ACCOUNT: &str = "sync_server_token";
 const SERVICE_NAME: &str = "Snipark";
+
+pub fn sync_group_key_account(epoch: u64) -> String {
+    format!("sync_group_key_epoch_{epoch}")
+}
 
 pub trait SecretStore: Send + Sync {
     fn get_secret(&self, account: &str) -> Result<Option<String>, StorageError>;

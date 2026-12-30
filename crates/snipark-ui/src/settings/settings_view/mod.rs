@@ -2,6 +2,7 @@ mod controls;
 mod live_preview;
 mod tabs_data;
 mod tabs_general;
+mod tabs_sync;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -83,6 +84,21 @@ pub struct SettingsWindowView {
     pub(super) endpoint_input: Entity<TextInput>,
     pub(super) model_input: Entity<TextInput>,
     pub(super) api_key_input: Entity<TextInput>,
+    pub(super) sync_device_name_input: Entity<TextInput>,
+    pub(super) sync_pair_input: Entity<TextInput>,
+    pub(super) sync_pair_code_input: Entity<TextInput>,
+    pub(super) sync_webdav_url_input: Entity<TextInput>,
+    pub(super) sync_webdav_user_input: Entity<TextInput>,
+    pub(super) sync_webdav_folder_input: Entity<TextInput>,
+    pub(super) sync_webdav_pass_input: Entity<TextInput>,
+    pub(super) sync_server_url_input: Entity<TextInput>,
+    pub(super) sync_server_token_input: Entity<TextInput>,
+    pub(super) sync_rec_import_key_input: Entity<TextInput>,
+    pub(super) sync_rec_import_bundle_input: Entity<TextInput>,
+    pub(super) sync_ft_save_dir_input: Entity<TextInput>,
+    pub(super) sync_peer_rename_input: Entity<TextInput>,
+    pub(super) sync_renaming_peer_id: Option<String>,
+    pub(super) sync_revealed_recovery_key: Option<String>,
     pub(super) draft_limits: RetentionLimits,
     pub(super) pending_prune_count: Option<usize>,
     pub(super) pending_clear_confirm: Option<(ClearRange, usize)>,
@@ -278,6 +294,101 @@ impl SettingsWindowView {
             input
         });
 
+        let make_sync_input =
+            |placeholder: &str, initial: String, masked: bool, cx: &mut Context<Self>| {
+                let ph = placeholder.to_string();
+                let vw_esc = view_weak.clone();
+                cx.new(|cx| {
+                    let mut input = TextInput::new(ph, masked, settings.theme, cx);
+                    if !initial.is_empty() {
+                        input.set_text(initial, cx);
+                    }
+                    input.set_on_escape(move |window, cx| {
+                        let _ = vw_esc.update(cx, |this, cx| {
+                            window.focus(&this.focus_handle, cx);
+                        });
+                    });
+                    input
+                })
+            };
+        let sync_device_name_input = make_sync_input(
+            t(locale, TextKey::SyncDeviceNameLabel),
+            settings.sync.device_display_name.clone(),
+            false,
+            cx,
+        );
+        let sync_pair_input = make_sync_input(
+            t(locale, TextKey::SyncLanPairUriPlaceholder),
+            String::new(),
+            false,
+            cx,
+        );
+        let sync_pair_code_input = make_sync_input("000000", String::new(), false, cx);
+        let sync_webdav_url_input = make_sync_input(
+            "https://dav.example.com",
+            settings.sync.webdav_url.clone(),
+            false,
+            cx,
+        );
+        let sync_webdav_user_input = make_sync_input(
+            t(locale, TextKey::SyncWebDavUsernameLabel),
+            settings.sync.webdav_username.clone(),
+            false,
+            cx,
+        );
+        let sync_webdav_folder_input = make_sync_input(
+            "snipark-sync",
+            settings.sync.webdav_folder.clone(),
+            false,
+            cx,
+        );
+        let sync_webdav_pass_input = make_sync_input(
+            t(locale, TextKey::SyncWebDavPasswordLabel),
+            String::new(),
+            true,
+            cx,
+        );
+        let sync_server_url_input = make_sync_input(
+            "https://sync.example.com",
+            settings.sync.server_url.clone(),
+            false,
+            cx,
+        );
+        let sync_server_token_input = make_sync_input(
+            t(locale, TextKey::SyncServerBootstrapLabel),
+            String::new(),
+            true,
+            cx,
+        );
+        let sync_rec_import_key_input = make_sync_input(
+            t(locale, TextKey::SyncRecoveryImportKeyPlaceholder),
+            String::new(),
+            true,
+            cx,
+        );
+        let sync_rec_import_bundle_input = make_sync_input(
+            t(locale, TextKey::SyncRecoveryImportBundlePlaceholder),
+            String::new(),
+            false,
+            cx,
+        );
+        let sync_ft_save_dir_input = make_sync_input(
+            t(locale, TextKey::SyncFileTransferSaveDirPlaceholder),
+            settings
+                .sync
+                .file_transfer_save_dir
+                .clone()
+                .unwrap_or_default(),
+            false,
+            cx,
+        );
+        let sync_peer_rename_input = make_sync_input(
+            t(locale, TextKey::SyncPeerRenamePlaceholder),
+            String::new(),
+            false,
+            cx,
+        );
+
         for inp in [
             &cap_save_dir_input,
             &new_cat_input,
@@ -286,6 +397,19 @@ impl SettingsWindowView {
             &endpoint_input,
             &model_input,
             &api_key_input,
+            &sync_device_name_input,
+            &sync_pair_input,
+            &sync_pair_code_input,
+            &sync_webdav_url_input,
+            &sync_webdav_user_input,
+            &sync_webdav_folder_input,
+            &sync_webdav_pass_input,
+            &sync_server_url_input,
+            &sync_server_token_input,
+            &sync_rec_import_key_input,
+            &sync_rec_import_bundle_input,
+            &sync_ft_save_dir_input,
+            &sync_peer_rename_input,
         ] {
             inp.update(cx, |i, cx| i.attach_focus_out(window, cx));
         }
@@ -386,6 +510,21 @@ impl SettingsWindowView {
             endpoint_input,
             model_input,
             api_key_input,
+            sync_device_name_input,
+            sync_pair_input,
+            sync_pair_code_input,
+            sync_webdav_url_input,
+            sync_webdav_user_input,
+            sync_webdav_folder_input,
+            sync_webdav_pass_input,
+            sync_server_url_input,
+            sync_server_token_input,
+            sync_rec_import_key_input,
+            sync_rec_import_bundle_input,
+            sync_ft_save_dir_input,
+            sync_peer_rename_input,
+            sync_renaming_peer_id: None,
+            sync_revealed_recovery_key: None,
             draft_limits: settings.retention,
             pending_prune_count: None,
             pending_clear_confirm: None,
@@ -493,6 +632,23 @@ impl SettingsWindowView {
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
         self.api_key_input
             .update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        for inp in [
+            &self.sync_device_name_input,
+            &self.sync_pair_input,
+            &self.sync_pair_code_input,
+            &self.sync_webdav_url_input,
+            &self.sync_webdav_user_input,
+            &self.sync_webdav_folder_input,
+            &self.sync_webdav_pass_input,
+            &self.sync_server_url_input,
+            &self.sync_server_token_input,
+            &self.sync_rec_import_key_input,
+            &self.sync_rec_import_bundle_input,
+            &self.sync_ft_save_dir_input,
+            &self.sync_peer_rename_input,
+        ] {
+            inp.update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        }
     }
 
     /// Unified single-step Windows 20 FPS live backdrop capture reusing
@@ -846,6 +1002,19 @@ impl SettingsWindowView {
             &self.endpoint_input,
             &self.model_input,
             &self.api_key_input,
+            &self.sync_device_name_input,
+            &self.sync_pair_input,
+            &self.sync_pair_code_input,
+            &self.sync_webdav_url_input,
+            &self.sync_webdav_user_input,
+            &self.sync_webdav_folder_input,
+            &self.sync_webdav_pass_input,
+            &self.sync_server_url_input,
+            &self.sync_server_token_input,
+            &self.sync_rec_import_key_input,
+            &self.sync_rec_import_bundle_input,
+            &self.sync_ft_save_dir_input,
+            &self.sync_peer_rename_input,
         ] {
             inp.update(cx, |i, cx| i.clear_composition(window, cx));
         }
@@ -865,6 +1034,21 @@ impl SettingsWindowView {
             SettingsTab::Translation => {
                 vec![&self.endpoint_input, &self.model_input, &self.api_key_input]
             }
+            SettingsTab::Sync => vec![
+                &self.sync_device_name_input,
+                &self.sync_pair_input,
+                &self.sync_pair_code_input,
+                &self.sync_webdav_url_input,
+                &self.sync_webdav_user_input,
+                &self.sync_webdav_folder_input,
+                &self.sync_webdav_pass_input,
+                &self.sync_server_url_input,
+                &self.sync_server_token_input,
+                &self.sync_rec_import_key_input,
+                &self.sync_rec_import_bundle_input,
+                &self.sync_ft_save_dir_input,
+                &self.sync_peer_rename_input,
+            ],
             _ => Vec::new(),
         }
     }
@@ -1090,6 +1274,7 @@ impl SettingsWindowView {
             SettingsTab::Privacy => self.render_privacy(style, locale, cx),
             SettingsTab::Hotkeys => self.render_hotkeys(style, locale, cx),
             SettingsTab::Translation => self.render_translation(style, locale, cx),
+            SettingsTab::Sync => self.render_sync(style, locale, cx),
             SettingsTab::Storage => self.render_storage(style, locale, cx),
         }
     }

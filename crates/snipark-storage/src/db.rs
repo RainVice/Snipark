@@ -49,6 +49,7 @@ enum EntryFlag {
 pub struct EntryQuery {
     pub category: CategoryFilter,
     pub source: SourceFilter,
+    pub device_id: Option<String>,
     pub search_query: String,
     pub limit: usize,
     pub offset: usize,
@@ -167,6 +168,7 @@ impl Storage {
             init_schema(&conn)?;
         } else {
             ensure_ocr_results_table(&conn)?;
+            crate::sync_store::ensure_sync_tables(&conn)?;
         }
 
         let attachments = AttachmentStore::new(attachments_dir)?;
@@ -179,6 +181,14 @@ impl Storage {
             tracing::warn!("startup orphan attachment cleanup skipped: {err}");
         }
         Ok(storage)
+    }
+
+    pub(crate) fn conn_ref(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     pub fn attachments(&self) -> &AttachmentStore {
@@ -411,14 +421,26 @@ impl Storage {
             }
         }
 
-        match &query.source {
-            SourceFilter::All => {}
-            SourceFilter::Unknown => {
+        match (&query.source, query.device_id.as_deref()) {
+            (SourceFilter::All, None) => {}
+            (SourceFilter::All, Some(dev)) => {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM occurrences o JOIN occurrence_origins oo ON oo.occurrence_id = o.id WHERE o.entry_id = e.id AND oo.device_id = ?)",
+                );
+                args.push(rusqlite::types::Value::Text(dev.to_string()));
+            }
+            (SourceFilter::Unknown, None) => {
                 sql.push_str(
                     " AND EXISTS (SELECT 1 FROM occurrences o WHERE o.entry_id = e.id AND (o.app_key IS NULL OR o.confidence = 'unknown'))",
                 );
             }
-            SourceFilter::Apps(keys) if !keys.is_empty() => {
+            (SourceFilter::Unknown, Some(dev)) => {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM occurrences o JOIN occurrence_origins oo ON oo.occurrence_id = o.id WHERE o.entry_id = e.id AND oo.device_id = ? AND (o.app_key IS NULL OR o.confidence = 'unknown'))",
+                );
+                args.push(rusqlite::types::Value::Text(dev.to_string()));
+            }
+            (SourceFilter::Apps(keys), None) if !keys.is_empty() => {
                 let placeholders = vec!["?"; keys.len()].join(", ");
                 sql.push_str(&format!(
                     " AND EXISTS (SELECT 1 FROM occurrences o WHERE o.entry_id = e.id AND o.app_key IN ({placeholders}))"
@@ -427,7 +449,23 @@ impl Storage {
                     args.push(rusqlite::types::Value::Text(k.clone()));
                 }
             }
-            SourceFilter::Apps(_) => {}
+            (SourceFilter::Apps(keys), Some(dev)) if !keys.is_empty() => {
+                let placeholders = vec!["?"; keys.len()].join(", ");
+                sql.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM occurrences o JOIN occurrence_origins oo ON oo.occurrence_id = o.id WHERE o.entry_id = e.id AND oo.device_id = ? AND o.app_key IN ({placeholders}))"
+                ));
+                args.push(rusqlite::types::Value::Text(dev.to_string()));
+                for k in keys {
+                    args.push(rusqlite::types::Value::Text(k.clone()));
+                }
+            }
+            (SourceFilter::Apps(_), Some(dev)) => {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM occurrences o JOIN occurrence_origins oo ON oo.occurrence_id = o.id WHERE o.entry_id = e.id AND oo.device_id = ?)",
+                );
+                args.push(rusqlite::types::Value::Text(dev.to_string()));
+            }
+            (SourceFilter::Apps(_), None) => {}
         }
 
         // Whitespace-separated multi-term intersection supporting 1-char & 2-char CJK + symbols
@@ -596,9 +634,11 @@ impl Storage {
 
             let occ_sql = format!(
                 "SELECT o.entry_id, o.id, o.method, o.confidence, o.captured_at,
-                        a.app_key, a.display_name, a.icon_key
+                        a.app_key, a.display_name, a.icon_key,
+                        oo.device_id, oo.device_name
                  FROM occurrences o
                  LEFT JOIN applications a ON a.app_key = o.app_key
+                 LEFT JOIN occurrence_origins oo ON oo.occurrence_id = o.id
                  WHERE o.entry_id IN ({placeholders})
                  ORDER BY o.captured_at DESC"
             );
@@ -613,6 +653,8 @@ impl Storage {
                     let app_key: Option<String> = row.get(5)?;
                     let display_name: Option<String> = row.get(6)?;
                     let icon_key: Option<String> = row.get(7)?;
+                    let origin_device_id: Option<String> = row.get(8)?;
+                    let origin_device_name: Option<String> = row.get(9)?;
                     Ok((
                         entry_id,
                         id,
@@ -622,6 +664,8 @@ impl Storage {
                         app_key,
                         display_name,
                         icon_key,
+                        origin_device_id,
+                        origin_device_name,
                     ))
                 })?;
             for row in occ_rows {
@@ -634,6 +678,8 @@ impl Storage {
                     app_key,
                     display_name,
                     icon_key,
+                    origin_device_id,
+                    origin_device_name,
                 ) = row?;
                 let Some(&idx) = idx_by_id.get(&entry_id) else {
                     continue;
@@ -664,6 +710,8 @@ impl Storage {
                     method: parsed_method,
                     confidence: parsed_confidence,
                     captured_at: parsed_time,
+                    origin_device_id,
+                    origin_device_name,
                 });
             }
 
@@ -925,6 +973,17 @@ impl Storage {
                     occ.captured_at.to_rfc3339(),
                 ],
             )?;
+            if let (Some(dev_id), Some(dev_name)) = (&occ.origin_device_id, &occ.origin_device_name)
+            {
+                tx.execute(
+                    "INSERT INTO occurrence_origins (occurrence_id, device_id, device_name)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(occurrence_id) DO UPDATE SET
+                       device_id = excluded.device_id,
+                       device_name = excluded.device_name",
+                    params![occ.id, dev_id, dev_name],
+                )?;
+            }
         }
 
         for cid in &entry.category_ids {
@@ -937,6 +996,72 @@ impl Storage {
         update_search_index(&tx, entry.id.as_str(), &searchable)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn upsert_category_direct(&mut self, cat: &Category) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO categories (id, name, color_hex, icon_name, sort_order, hidden, is_system)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               color_hex = excluded.color_hex,
+               icon_name = excluded.icon_name,
+               sort_order = excluded.sort_order,
+               hidden = excluded.hidden",
+            params![
+                cat.id,
+                cat.name,
+                cat.color_hex,
+                cat.icon_name,
+                cat.sort_order,
+                i32::from(cat.hidden),
+                i32::from(cat.is_system),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_entry_if_exists_ignore_lock(
+        &mut self,
+        id: &EntryId,
+    ) -> Result<bool, StorageError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute("DELETE FROM entries WHERE id = ?1", params![id.as_str()])?;
+        let unreferenced = sweep_unreferenced_attachment_rows(&tx)?;
+        tx.commit()?;
+        for rel in unreferenced {
+            let _ = self.attachments.remove_file(&rel);
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn list_entries_for_sync_backfill(
+        &self,
+        limit: usize,
+        include_sensitive: bool,
+    ) -> Result<Vec<Entry>, StorageError> {
+        let sql = if include_sensitive {
+            format!(
+                "SELECT {ENTRY_SELECT_COLS} FROM entries e
+                 ORDER BY e.last_copied_at ASC, e.id ASC LIMIT ?1"
+            )
+        } else {
+            format!(
+                "SELECT {ENTRY_SELECT_COLS} FROM entries e
+                 WHERE e.is_sensitive = 0
+                 ORDER BY e.last_copied_at ASC, e.id ASC LIMIT ?1"
+            )
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![limit.max(1) as i64])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(parse_entry_shell(read_raw_entry_row(row)?)?);
+        }
+        drop(rows);
+        drop(stmt);
+        self.hydrate_entries(&mut entries)?;
+        Ok(entries)
     }
 
     // ---- Custom Categories ----
@@ -1411,6 +1536,7 @@ fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         );",
     )?;
     ensure_ocr_results_table(conn)?;
+    crate::sync_store::ensure_sync_tables(conn)?;
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
         params![CURRENT_SCHEMA_VERSION],

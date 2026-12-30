@@ -4,6 +4,7 @@ pub mod glass_controls;
 pub mod icons;
 pub mod liquid_glass;
 pub mod rich_text;
+pub mod sync_store;
 pub mod text_input;
 pub mod theme;
 pub mod translation;

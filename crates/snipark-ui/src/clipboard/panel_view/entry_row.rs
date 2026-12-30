@@ -18,6 +18,7 @@ pub(super) struct EntryRowProps<'a> {
     pub row_h: f32,
     pub quick_index: Option<usize>,
     pub source_filter: &'a SourceFilter,
+    pub local_device_id: Option<&'a str>,
     pub theme: ThemeTokens,
     pub locale: ResolvedLocale,
     pub workspace: Entity<WorkspaceModel>,
@@ -34,6 +35,7 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
         row_h,
         quick_index,
         source_filter,
+        local_device_id,
         theme,
         locale,
         workspace,
@@ -48,6 +50,17 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
         .and_then(|o| o.app.as_ref().map(|a| a.display_name.clone()))
         .unwrap_or_else(|| t(locale, TextKey::SourceUnknown).to_string());
     let inferred = occ.is_some_and(|o| o.confidence == SourceConfidence::Inferred);
+    let remote_device_name = occ.and_then(|o| {
+        let dev_id = o.origin_device_id.as_deref()?;
+        if local_device_id == Some(dev_id) {
+            return None;
+        }
+        o.origin_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
 
     let (tile_bg, tile_fg) = theme.app_tile_style(app_key, entry.kind);
     let monogram = app_name
@@ -205,6 +218,21 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(app_name),
                         )
+                        .when_some(remote_device_name, |el, dev_name| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(84.0))
+                                    .truncate()
+                                    .px(px(4.0))
+                                    .py(px(0.5))
+                                    .rounded(px(3.0))
+                                    .bg(theme.accent_soft)
+                                    .text_size(px(9.5))
+                                    .text_color(theme.accent)
+                                    .child(dev_name),
+                            )
+                        })
                         .when(inferred, |el| {
                             el.child(
                                 div()

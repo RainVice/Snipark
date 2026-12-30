@@ -917,7 +917,15 @@ impl MainPanelView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (pinned_window, source_filter, source_facets, start_shot_cb, start_shot_sc) = {
+        let (
+            pinned_window,
+            source_filter,
+            source_facets,
+            device_filter,
+            known_devices,
+            start_shot_cb,
+            start_shot_sc,
+        ) = {
             let ws = self.workspace.read(cx);
             let is_mac = snipark_platform::is_macos();
             let shot_sc = ws
@@ -934,6 +942,8 @@ impl MainPanelView {
                 ws.settings.pinned_window,
                 ws.source_filter.clone(),
                 ws.source_facets.clone(),
+                ws.device_filter.clone(),
+                ws.known_devices.clone(),
                 ws.host_callbacks.on_start_screenshot.clone(),
                 shot_sc,
             )
@@ -955,7 +965,7 @@ impl MainPanelView {
         let pin_pressed = self.pressed_topbar_btn == Some("pin-window-btn");
         let set_pressed = self.pressed_topbar_btn == Some("open-settings-btn");
 
-        let source_label = match &source_filter {
+        let app_label = match &source_filter {
             SourceFilter::All => t(locale, TextKey::FilterAllSources).to_string(),
             SourceFilter::Unknown => t(locale, TextKey::FilterUnknownSource).to_string(),
             SourceFilter::Apps(keys) => {
@@ -971,7 +981,21 @@ impl MainPanelView {
                 }
             }
         };
-        let source_active = !matches!(source_filter, SourceFilter::All);
+        let source_label = if let Some(ref did) = device_filter {
+            let dev_name = known_devices
+                .iter()
+                .find(|(id, _)| id == did)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| did.chars().take(8).collect());
+            if matches!(source_filter, SourceFilter::All) {
+                dev_name
+            } else {
+                format!("{dev_name} · {app_label}")
+            }
+        } else {
+            app_label
+        };
+        let source_active = !matches!(source_filter, SourceFilter::All) || device_filter.is_some();
         let ws_pin = self.workspace.clone();
         let ws_set = self.workspace.clone();
         let pin_tip = if pinned_window {
@@ -1856,7 +1880,9 @@ impl MainPanelView {
                 });
             (
                 ws.entries.len(),
-                !ws.search_query.is_empty() || ws.source_filter != SourceFilter::All,
+                !ws.search_query.is_empty()
+                    || ws.source_filter != SourceFilter::All
+                    || ws.device_filter.is_some(),
                 ws.category.clone(),
                 fav_sc,
             )
@@ -1968,6 +1994,7 @@ impl MainPanelView {
                         row_h,
                         quick_index,
                         source_filter: &ws.source_filter,
+                        local_device_id: ws.local_device_id.as_deref(),
                         theme,
                         locale,
                         workspace: ws_for_list.clone(),

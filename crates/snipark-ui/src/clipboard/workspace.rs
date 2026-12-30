@@ -39,6 +39,7 @@ use crate::shared::liquid_glass::{
     build_monitor_glass_backdrop, measure_average_luminance, motion_duration_ms,
     synthesize_liquid_glass_image, synthesize_live_window_glass, synthesize_realtime_window_glass,
 };
+use crate::shared::sync_store::SyncFlagKind;
 use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
 use crate::shared::translation::check_translation_preflight;
 use crate::shared::ui_kit::{drop_render_image, raw_window_handle_of, replace_render_image};
@@ -46,13 +47,15 @@ use crate::shared::ui_kit::{drop_render_image, raw_window_handle_of, replace_ren
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
 
 pub type EntryHostCallback = Rc<dyn Fn(EntryId, &mut App)>;
+pub type EntryFlagHostCallback = Rc<dyn Fn(EntryId, SyncFlagKind, bool, &mut App)>;
+pub type StringHostCallback = Rc<dyn Fn(String, &mut App)>;
 pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
 pub type StartScreenshotHostCallback = Rc<dyn Fn(Option<&mut Window>, &mut App)>;
 pub type OpenSettingsHostCallback = Rc<dyn Fn(Option<SettingsTab>, &mut App)>;
 pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
 
 /// Narrow upward callbacks emitted by Clipboard UI when the user requests an external action
-/// (e.g. Open Settings, Persist Settings, Pin image, Re-annotate image, Run OCR, Start Screenshot).
+/// (e.g. Open Settings, Persist Settings, Pin image, Re-annotate image, Run OCR, Start Screenshot, Sync).
 /// Implemented strictly by `app_controller.rs` so `clipboard/` NEVER imports `capture/` or `settings/`.
 #[derive(Clone, Default)]
 pub struct ClipboardHostCallbacks {
@@ -63,6 +66,10 @@ pub struct ClipboardHostCallbacks {
     pub on_reannotate_image_entry: Option<EntryHostCallback>,
     pub on_run_ocr_entry: Option<EntryHostCallback>,
     pub on_start_screenshot: Option<StartScreenshotHostCallback>,
+    pub on_entry_flag_changed: Option<EntryFlagHostCallback>,
+    pub on_delete_entry_global: Option<EntryHostCallback>,
+    pub on_send_file_to_peer: Option<EntryHostCallback>,
+    pub on_download_pending_attachment: Option<StringHostCallback>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +89,13 @@ pub struct WorkspaceModel {
 
     pub category: CategoryFilter,
     pub source_filter: SourceFilter,
+    pub device_filter: Option<String>,
+    pub local_device_id: Option<String>,
     pub search_query: String,
     pub entries: Vec<Entry>,
     pub custom_categories: Vec<Category>,
     pub source_facets: Vec<SourceFacet>,
+    pub known_devices: Vec<(String, String)>,
 
     pub selected_entry_id: Option<EntryId>,
     pub selected_index: usize,
@@ -161,10 +171,13 @@ impl WorkspaceModel {
             keybindings,
             category: CategoryFilter::default(),
             source_filter: SourceFilter::All,
+            device_filter: None,
+            local_device_id: None,
             search_query: String::new(),
             entries: Vec::new(),
             custom_categories: Vec::new(),
             source_facets: Vec::new(),
+            known_devices: Vec::new(),
             selected_entry_id: None,
             selected_index: 0,
             large_preview: false,
@@ -425,6 +438,7 @@ impl WorkspaceModel {
         let query = EntryQuery {
             category: self.category.clone(),
             source: self.source_filter.clone(),
+            device_id: self.device_filter.clone(),
             search_query: self.search_query.clone(),
             limit: 500,
             offset: 0,
@@ -466,6 +480,12 @@ impl WorkspaceModel {
         self.reload_entries(preserve_selected_id);
         self.custom_categories = self.service.list_custom_categories().unwrap_or_default();
         self.source_facets = self.service.source_facets().unwrap_or_default();
+        self.known_devices = self
+            .service
+            .with_storage(|st| st.list_known_devices())
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
     }
 
     pub fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -555,9 +575,18 @@ impl WorkspaceModel {
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
 
+    pub fn set_device_filter(&mut self, device_id: Option<String>, cx: &mut Context<Self>) {
+        self.device_filter = device_id;
+        self.panel_scroll_top = 0.0;
+        self.reload_data(false);
+        cx.notify();
+        schedule_preview_bubble_sync(cx.entity(), cx);
+    }
+
     pub fn clear_filters(&mut self, cx: &mut Context<Self>) {
         self.category = CategoryFilter::System(SystemCategory::All);
         self.source_filter = SourceFilter::All;
+        self.device_filter = None;
         self.search_query.clear();
         self.panel_scroll_top = 0.0;
         self.reload_data(false);
@@ -1176,7 +1205,11 @@ impl WorkspaceModel {
 
     pub fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.selected_entry().cloned() {
-            let _ = self.service.set_pin(&entry.id, !entry.pinned);
+            let next = !entry.pinned;
+            let _ = self.service.set_pin(&entry.id, next);
+            if let Some(cb) = self.host_callbacks.on_entry_flag_changed.clone() {
+                cb(entry.id, SyncFlagKind::Pinned, next, cx);
+            }
             self.reload_data(true);
             cx.notify();
         }
@@ -1184,7 +1217,11 @@ impl WorkspaceModel {
 
     pub fn toggle_favorite_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.selected_entry().cloned() {
-            let _ = self.service.set_favorite(&entry.id, !entry.favorited);
+            let next = !entry.favorited;
+            let _ = self.service.set_favorite(&entry.id, next);
+            if let Some(cb) = self.host_callbacks.on_entry_flag_changed.clone() {
+                cb(entry.id, SyncFlagKind::Favorited, next, cx);
+            }
             self.reload_data(true);
             cx.notify();
         }
@@ -1192,9 +1229,55 @@ impl WorkspaceModel {
 
     pub fn toggle_lock_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(entry) = self.selected_entry().cloned() {
-            let _ = self.service.set_lock(&entry.id, !entry.locked);
+            let next = !entry.locked;
+            let _ = self.service.set_lock(&entry.id, next);
+            if let Some(cb) = self.host_callbacks.on_entry_flag_changed.clone() {
+                cb(entry.id, SyncFlagKind::Locked, next, cx);
+            }
             self.reload_data(true);
             cx.notify();
+        }
+    }
+
+    pub fn delete_selected_global(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_entry_id.clone() else {
+            return;
+        };
+        let prev_idx = self.selected_index;
+        match self.service.delete_entry_with_undo(&id) {
+            Ok(_) => {
+                if let Some(cb) = self.host_callbacks.on_delete_entry_global.clone() {
+                    cb(id, cx);
+                }
+                self.reload_data(false);
+                if !self.entries.is_empty() {
+                    let next_idx = prev_idx.min(self.entries.len() - 1);
+                    self.selected_index = next_idx;
+                    let entry = &self.entries[next_idx];
+                    self.selected_entry_id = Some(entry.id.clone());
+                    self.translation
+                        .on_selection_changed(Some(entry.id.clone()), entry.content_version);
+                }
+                self.show_toast(
+                    t(self.locale, TextKey::SyncToastGlobalDeleted),
+                    false,
+                    false,
+                    cx,
+                );
+                schedule_preview_bubble_sync(cx.entity(), cx);
+            }
+            Err(err) => {
+                let msg = self.localize_app_error(&err);
+                self.show_toast(msg, true, false, cx);
+            }
+        }
+    }
+
+    pub fn send_selected_file_to_peer(&mut self, cx: &mut Context<Self>) {
+        if let Some(entry) = self.selected_entry().cloned()
+            && let Some(cb) = self.host_callbacks.on_send_file_to_peer.clone()
+        {
+            cb(entry.id, cx);
         }
     }
 

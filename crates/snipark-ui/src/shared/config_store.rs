@@ -39,11 +39,12 @@ pub enum SettingsTab {
     Privacy,
     Hotkeys,
     Translation,
+    Sync,
     Storage,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::General,
         Self::Window,
         Self::Preview,
@@ -53,6 +54,7 @@ impl SettingsTab {
         Self::Privacy,
         Self::Hotkeys,
         Self::Translation,
+        Self::Sync,
         Self::Storage,
     ];
 
@@ -67,6 +69,7 @@ impl SettingsTab {
             Self::Privacy => TextKey::SettingsTabPrivacy,
             Self::Hotkeys => TextKey::SettingsTabHotkeys,
             Self::Translation => TextKey::SettingsTabTranslation,
+            Self::Sync => TextKey::SettingsTabSync,
             Self::Storage => TextKey::SettingsTabStorage,
         }
     }
@@ -82,6 +85,7 @@ impl SettingsTab {
             Self::Privacy => Icon::Shield,
             Self::Hotkeys => Icon::Keyboard,
             Self::Translation => Icon::Languages,
+            Self::Sync => Icon::Refresh,
             Self::Storage => Icon::HardDrive,
         }
     }
@@ -97,6 +101,7 @@ impl SettingsTab {
             Self::Privacy => 0x16A34A,
             Self::Hotkeys => 0xE11D48,
             Self::Translation => 0x0D9488,
+            Self::Sync => 0x2563EB,
             Self::Storage => 0x475569,
         };
         rgb(hex).into()
@@ -146,6 +151,7 @@ pub struct AppConfigStore {
     pub settings_window_open: Arc<AtomicBool>,
     pub tray_dirty: Arc<AtomicBool>,
     pub ocr_model_manager: Option<Arc<dyn snipark_capture::OcrModelManagerPort>>,
+    pub sync_store: Option<Arc<crate::shared::sync_store::SharedSyncStore>>,
 
     pub callbacks: ConfigHostCallbacks,
 }
@@ -185,6 +191,7 @@ impl AppConfigStore {
             settings_window_open,
             tray_dirty,
             ocr_model_manager: None,
+            sync_store: None,
             callbacks: ConfigHostCallbacks::default(),
         }
     }
@@ -642,9 +649,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_tab_covers_all_ten_tabs_including_capture() {
-        assert_eq!(SettingsTab::ALL.len(), 10);
+    fn settings_tab_covers_all_eleven_tabs_including_sync() {
+        assert_eq!(SettingsTab::ALL.len(), 11);
         assert!(SettingsTab::ALL.contains(&SettingsTab::Capture));
+        assert!(SettingsTab::ALL.contains(&SettingsTab::Sync));
     }
 
     #[test]

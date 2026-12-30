@@ -41,8 +41,11 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --release --locked
 
-      - name: Build Windows installer (.exe) via Inno Setup
+      - name: Build Windows installer (.exe) via Inno Setup and sign binaries
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -53,6 +56,57 @@ jobs:
           $exeBytes = (Get-Item $exePath).Length
           $exeMB = [math]::Round($exeBytes / 1MB, 2)
           Write-Host "snipark.exe size: $exeMB MB ($exeBytes bytes)"
+
+          $signtool = $null
+          $pfxPath = $null
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64) -and -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $signtool = $cmd.Source
+            } else {
+              $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+              if (Test-Path $sdkRoot) {
+                $candidate = Get-ChildItem -Path $sdkRoot -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+                  Sort-Object FullName -Descending |
+                  Select-Object -First 1
+                if ($candidate) { $signtool = $candidate.FullName }
+              }
+            }
+            if (-not $signtool) {
+              throw "WINDOWS_CERT_PFX_BASE64 is configured, but signtool.exe was not found on runner"
+            }
+            $pfxPath = Join-Path $env:RUNNER_TEMP "snipark-signing.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            Write-Host "Using signtool.exe: $signtool"
+          } else {
+            Write-Host "WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD not set; leaving Windows binaries unsigned."
+          }
+
+          function Sign-WinBinary {
+            param([string]$TargetPath)
+            if (-not $pfxPath) { return }
+            $timestamps = @(
+              "http://timestamp.digicert.com",
+              "http://timestamp.sectigo.com"
+            )
+            $signed = $false
+            foreach ($ts in $timestamps) {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd sha256 /tr $ts /td sha256 /d "Snipark" $TargetPath
+              if ($LASTEXITCODE -eq 0) {
+                $signed = $true
+                break
+              }
+              Write-Warning "Timestamp signing via $ts failed; trying next server..."
+            }
+            if (-not $signed) {
+              throw "Failed to sign $TargetPath with configured Windows certificate"
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $TargetPath
+            Write-Host "Signed $TargetPath | Subject=$($sig.SignerCertificate.Subject) | Thumbprint=$($sig.SignerCertificate.Thumbprint) | Status=$($sig.Status)"
+          }
+
+          Sign-WinBinary $exePath
 
           function Find-Iscc {
             $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
@@ -90,6 +144,7 @@ jobs:
           if (-not (Test-Path $setupPath)) {
             throw "Expected installer not produced at $setupPath"
           }
+          Sign-WinBinary $setupPath
           $setupBytes = (Get-Item $setupPath).Length
           $setupMB = [math]::Round($setupBytes / 1MB, 2)
           Write-Host "$setupName size: $setupMB MB ($setupBytes bytes)"
@@ -102,6 +157,15 @@ jobs:
             "- ``snipark.exe``: **$exeMB MB** ($exeBytes bytes)"
             "- ``$setupName``: **$setupMB MB** ($setupBytes bytes)"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+
+      - name: Clean up temporary Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "snipark-signing.pfx"
+          if (Test-Path $pfxPath) {
+            Remove-Item -Force $pfxPath
+          }
 
       - name: Upload Windows installer artifact (no release published)
         uses: actions/upload-artifact@v4

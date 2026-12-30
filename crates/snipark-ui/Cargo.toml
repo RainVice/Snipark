@@ -11,6 +11,7 @@ snipark-domain.workspace = true
 snipark-i18n.workspace = true
 snipark-platform.workspace = true
 snipark-storage.workspace = true
+snipark-sync.workspace = true
 snipark-translation.workspace = true
 chrono.workspace = true
 gpui.workspace = true
@@ -19,6 +20,7 @@ unicode-segmentation.workspace = true
 raw-window-handle.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

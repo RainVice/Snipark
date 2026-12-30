@@ -493,6 +493,143 @@ impl Default for CaptureSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSyncMode {
+    #[default]
+    Disabled,
+    WebDav,
+    SelfHosted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSettings {
+    /// Optional human-readable device name advertised on LAN discovery.
+    #[serde(default)]
+    pub device_display_name: String,
+    /// M5 LAN sync master switch (strictly default OFF).
+    #[serde(default)]
+    pub lan_enabled: bool,
+    /// Bound TCP port for LAN sync (`0` = OS ephemeral port advertised via mDNS).
+    #[serde(default)]
+    pub lan_port: u16,
+    /// Whether enabling LAN sync initially backfills existing history (default OFF = from now on).
+    #[serde(default)]
+    pub lan_include_existing: bool,
+    /// Auto-connect to already-authorized LAN peers when LAN sync is enabled.
+    #[serde(default = "default_true")]
+    pub lan_auto_connect: bool,
+    /// Whether user explicitly chose "from now on" vs "include existing" on first LAN enable.
+    #[serde(default)]
+    pub lan_history_choice_made: bool,
+    /// M6 remote sync backend (strictly default Disabled).
+    #[serde(default)]
+    pub remote_mode: RemoteSyncMode,
+    /// Whether enabling remote sync initially backfills existing history (default OFF = from now on).
+    #[serde(default)]
+    pub remote_include_existing: bool,
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default = "default_webdav_folder")]
+    pub webdav_folder: String,
+    #[serde(default = "default_webdav_poll_secs")]
+    pub webdav_poll_secs: u64,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default = "default_server_poll_secs")]
+    pub server_poll_secs: u64,
+    /// D07 / 11-sync: `is_sensitive` entries never leave device unless explicitly opted in.
+    #[serde(default)]
+    pub sync_sensitive_items: bool,
+    /// File path references stay local by default.
+    #[serde(default)]
+    pub sync_file_refs: bool,
+    /// Optional cross-device file transfer (explicit confirmation per file, default OFF).
+    #[serde(default)]
+    pub file_transfer_enabled: bool,
+    /// Maximum single file size in MiB for cross-device file transfer (default 100 MiB).
+    #[serde(default = "default_file_transfer_max_mb")]
+    pub file_transfer_max_mb: u32,
+    /// Optional directory where confirmed incoming files are saved.
+    #[serde(default)]
+    pub file_transfer_save_dir: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_webdav_folder() -> String {
+    "snipark-sync".to_string()
+}
+
+fn default_webdav_poll_secs() -> u64 {
+    60
+}
+
+fn default_server_poll_secs() -> u64 {
+    30
+}
+
+fn default_file_transfer_max_mb() -> u32 {
+    100
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            device_display_name: String::new(),
+            lan_enabled: false,
+            lan_port: 0,
+            lan_include_existing: false,
+            lan_auto_connect: true,
+            lan_history_choice_made: false,
+            remote_mode: RemoteSyncMode::Disabled,
+            remote_include_existing: false,
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_folder: default_webdav_folder(),
+            webdav_poll_secs: default_webdav_poll_secs(),
+            server_url: String::new(),
+            server_poll_secs: default_server_poll_secs(),
+            sync_sensitive_items: false,
+            sync_file_refs: false,
+            file_transfer_enabled: false,
+            file_transfer_max_mb: default_file_transfer_max_mb(),
+            file_transfer_save_dir: None,
+        }
+    }
+}
+
+impl SyncSettings {
+    pub fn clamped(mut self) -> Self {
+        self.device_display_name = self.device_display_name.trim().chars().take(64).collect();
+        self.webdav_url = self.webdav_url.trim().trim_end_matches('/').to_string();
+        self.webdav_username = self.webdav_username.trim().to_string();
+        let folder = self.webdav_folder.trim().trim_matches('/').to_string();
+        self.webdav_folder = if folder.is_empty() {
+            default_webdav_folder()
+        } else {
+            folder
+        };
+        self.webdav_poll_secs = self.webdav_poll_secs.clamp(15, 3600);
+        self.server_url = self.server_url.trim().trim_end_matches('/').to_string();
+        self.server_poll_secs = self.server_poll_secs.clamp(5, 3600);
+        self.file_transfer_max_mb = self.file_transfer_max_mb.clamp(1, 2048);
+        self.file_transfer_save_dir = self
+            .file_transfer_save_dir
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        self
+    }
+
+    pub fn is_any_channel_enabled(&self) -> bool {
+        self.lan_enabled || self.remote_mode != RemoteSyncMode::Disabled
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: LanguageSetting,
@@ -501,6 +638,8 @@ pub struct AppSettings {
     pub glass: GlassSettings,
     #[serde(default)]
     pub capture: CaptureSettings,
+    #[serde(default)]
+    pub sync: SyncSettings,
     pub launch_at_login: bool,
     pub remember_last_category: bool,
     pub last_category_id: Option<String>,
@@ -526,6 +665,7 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             glass: GlassSettings::default(),
             capture: CaptureSettings::default(),
+            sync: SyncSettings::default(),
             launch_at_login: false,
             remember_last_category: false,
             last_category_id: None,

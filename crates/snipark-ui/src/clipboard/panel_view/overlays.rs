@@ -66,7 +66,20 @@ pub(super) enum ContextAction {
     ToggleLock,
     Reclassify(ContentKind),
     BlacklistSource,
+    SendFileToPeer,
+    DownloadFullImage,
     Delete,
+    DeleteGlobal,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ContextMenuCaps {
+    pub has_pin_image: bool,
+    pub has_reannotate_image: bool,
+    pub has_run_ocr: bool,
+    pub has_send_file: bool,
+    pub has_delete_global: bool,
+    pub can_download_full_image: bool,
 }
 
 pub(super) struct ContextItem {
@@ -124,10 +137,16 @@ pub(super) fn build_context_items(
     source_filter: &SourceFilter,
     keybindings: &KeybindingProfile,
     locale: ResolvedLocale,
-    has_pin_image: bool,
-    has_reannotate_image: bool,
-    has_run_ocr: bool,
+    caps: ContextMenuCaps,
 ) -> Vec<ContextItem> {
+    let ContextMenuCaps {
+        has_pin_image,
+        has_reannotate_image,
+        has_run_ocr,
+        has_send_file,
+        has_delete_global,
+        can_download_full_image,
+    } = caps;
     let sc = |cmd: &CommandId| {
         keybindings
             .primary_label(cmd)
@@ -244,6 +263,18 @@ pub(super) fn build_context_items(
             });
             first_img_action = false;
         }
+        if can_download_full_image {
+            items.push(ContextItem {
+                id: "ctx-download-full-img",
+                icon: Icon::Download,
+                label: t(locale, TextKey::SyncDownloadFullImageBtn).into(),
+                shortcut: None,
+                danger: false,
+                divider_before: first_img_action,
+                action: ContextAction::DownloadFullImage,
+            });
+            first_img_action = false;
+        }
         if has_ocr_text {
             items.push(ContextItem {
                 id: "ctx-copy-ocr",
@@ -264,6 +295,18 @@ pub(super) fn build_context_items(
                 action: ContextAction::TranslateOcrText,
             });
         }
+    }
+
+    if entry.kind == ContentKind::File && has_send_file {
+        items.push(ContextItem {
+            id: "ctx-send-file-peer",
+            icon: Icon::Globe,
+            label: t(locale, TextKey::SyncMenuSendFile).into(),
+            shortcut: None,
+            danger: false,
+            divider_before: true,
+            action: ContextAction::SendFileToPeer,
+        });
     }
 
     items.push(ContextItem {
@@ -368,8 +411,26 @@ pub(super) fn build_context_items(
         divider_before: true,
         action: ContextAction::Delete,
     });
+    if has_delete_global {
+        items.push(ContextItem {
+            id: "ctx-delete-global",
+            icon: Icon::Trash,
+            label: t(locale, TextKey::SyncMenuDeleteAllDevices).into(),
+            shortcut: None,
+            danger: true,
+            divider_before: false,
+            action: ContextAction::DeleteGlobal,
+        });
+    }
 
     items
+}
+
+fn entry_missing_local_image(entry: &Entry, data_dir: &std::path::Path) -> bool {
+    entry.kind == ContentKind::Image
+        && entry
+            .image_attachment()
+            .is_some_and(|att| !data_dir.join("attachments").join(&att.rel_path).is_file())
 }
 
 impl MainPanelView {
@@ -397,8 +458,19 @@ impl MainPanelView {
             ActiveOverlay::None => {}
             ActiveOverlay::SourceDropdown => {
                 let query = self.source_search_input.read(cx).text().to_string();
-                let facets = filtered_source_facets(&self.workspace.read(cx).source_facets, &query);
-                let total = 2 + facets.len();
+                let (facets, devices) = {
+                    let ws = self.workspace.read(cx);
+                    (
+                        filtered_source_facets(&ws.source_facets, &query),
+                        ws.known_devices.clone(),
+                    )
+                };
+                let dev_rows = if devices.is_empty() {
+                    0
+                } else {
+                    1 + devices.len()
+                };
+                let total = 2 + facets.len() + dev_rows;
                 match ks.key.as_str() {
                     "down" => {
                         if total > 0 {
@@ -419,6 +491,7 @@ impl MainPanelView {
                         self.activate_source_dropdown_index(
                             self.overlay_selected_idx,
                             &facets,
+                            &devices,
                             window,
                             cx,
                         );
@@ -428,31 +501,34 @@ impl MainPanelView {
                 }
             }
             ActiveOverlay::ContextMenu { entry_id, .. } => {
-                let (entry_opt, src_filter, keybindings, locale, has_pin, has_reannot, has_ocr) = {
+                let (entry_opt, src_filter, keybindings, locale, caps) = {
                     let ws = self.workspace.read(cx);
+                    let entry_opt = ws.entries.iter().find(|e| e.id == entry_id).cloned();
+                    let can_dl = ws.host_callbacks.on_download_pending_attachment.is_some()
+                        && entry_opt
+                            .as_ref()
+                            .is_some_and(|e| entry_missing_local_image(e, &ws.data_dir));
+                    let caps = ContextMenuCaps {
+                        has_pin_image: ws.host_callbacks.on_pin_image_entry.is_some(),
+                        has_reannotate_image: ws.host_callbacks.on_reannotate_image_entry.is_some(),
+                        has_run_ocr: ws.host_callbacks.on_run_ocr_entry.is_some(),
+                        has_send_file: ws.host_callbacks.on_send_file_to_peer.is_some(),
+                        has_delete_global: ws.host_callbacks.on_delete_entry_global.is_some(),
+                        can_download_full_image: can_dl,
+                    };
                     (
-                        ws.entries.iter().find(|e| e.id == entry_id).cloned(),
+                        entry_opt,
                         ws.source_filter.clone(),
                         ws.keybindings.clone(),
                         ws.locale,
-                        ws.host_callbacks.on_pin_image_entry.is_some(),
-                        ws.host_callbacks.on_reannotate_image_entry.is_some(),
-                        ws.host_callbacks.on_run_ocr_entry.is_some(),
+                        caps,
                     )
                 };
                 let Some(entry) = entry_opt else {
                     self.close_overlay_and_refocus(window, cx);
                     return;
                 };
-                let items = build_context_items(
-                    &entry,
-                    &src_filter,
-                    &keybindings,
-                    locale,
-                    has_pin,
-                    has_reannot,
-                    has_ocr,
-                );
+                let items = build_context_items(&entry, &src_filter, &keybindings, locale, caps);
                 let total = items.len();
                 match ks.key.as_str() {
                     "down" => {
@@ -536,19 +612,32 @@ impl MainPanelView {
         &mut self,
         idx: usize,
         facets: &[SourceFacet],
+        devices: &[(String, String)],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next_filter = match idx {
-            0 => SourceFilter::All,
-            1 => SourceFilter::Unknown,
-            n => facets
-                .get(n - 2)
-                .map(|f| SourceFilter::Apps(vec![f.app_key.clone()]))
-                .unwrap_or(SourceFilter::All),
-        };
-        self.workspace
-            .update(cx, |ws, cx| ws.set_source_filter(next_filter, cx));
+        let dev_start = 2 + facets.len();
+        if idx < dev_start {
+            let next_filter = match idx {
+                0 => SourceFilter::All,
+                1 => SourceFilter::Unknown,
+                n => facets
+                    .get(n - 2)
+                    .map(|f| SourceFilter::Apps(vec![f.app_key.clone()]))
+                    .unwrap_or(SourceFilter::All),
+            };
+            self.workspace
+                .update(cx, |ws, cx| ws.set_source_filter(next_filter, cx));
+        } else {
+            let dev_idx = idx - dev_start;
+            let next_dev = if dev_idx == 0 {
+                None
+            } else {
+                devices.get(dev_idx - 1).map(|(id, _)| id.clone())
+            };
+            self.workspace
+                .update(cx, |ws, cx| ws.set_device_filter(next_dev, cx));
+        }
         self.close_overlay_and_refocus(window, cx);
     }
 
@@ -664,9 +753,33 @@ impl MainPanelView {
                 self.workspace
                     .update(cx, |ws, cx| ws.blacklist_selected_source(cx));
             }
+            ContextAction::SendFileToPeer => {
+                self.close_overlay_and_refocus(window, cx);
+                self.workspace
+                    .update(cx, |ws, cx| ws.send_selected_file_to_peer(cx));
+            }
+            ContextAction::DownloadFullImage => {
+                self.close_overlay_and_refocus(window, cx);
+                if let Some(att_id) = entry.image_attachment().map(|a| a.attachment_id.clone()) {
+                    let cb = self
+                        .workspace
+                        .read(cx)
+                        .host_callbacks
+                        .on_download_pending_attachment
+                        .clone();
+                    if let Some(f) = cb {
+                        f(att_id, cx);
+                    }
+                }
+            }
             ContextAction::Delete => {
                 self.close_overlay_and_refocus(window, cx);
                 self.workspace.update(cx, |ws, cx| ws.delete_selected(cx));
+            }
+            ContextAction::DeleteGlobal => {
+                self.close_overlay_and_refocus(window, cx);
+                self.workspace
+                    .update(cx, |ws, cx| ws.delete_selected_global(cx));
             }
         }
     }
@@ -770,21 +883,28 @@ impl MainPanelView {
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (all_facets, active, panel_w) = {
+        let (all_facets, active, active_dev, devices, panel_w) = {
             let ws = self.workspace.read(cx);
             (
                 ws.source_facets.clone(),
                 ws.source_filter.clone(),
+                ws.device_filter.clone(),
+                ws.known_devices.clone(),
                 ws.panel_bounds.size.width.max(360.0),
             )
         };
         let query = self.source_search_input.read(cx).text().to_string();
         let facets = filtered_source_facets(&all_facets, &query);
-        let total = 2 + facets.len();
+        let dev_rows = if devices.is_empty() {
+            0
+        } else {
+            1 + devices.len()
+        };
+        let total = 2 + facets.len() + dev_rows;
         let kb_idx = self.overlay_selected_idx.min(total.saturating_sub(1));
 
         let menu_w = 248.0f32;
-        let est_h = (52.0 + (total as f32) * 32.0 + 18.0).clamp(112.0, 296.0);
+        let est_h = (52.0 + (total as f32) * 32.0 + 18.0).clamp(112.0, 320.0);
         let menu_x = (panel_w - menu_w - 12.0).max(8.0);
         let menu_y = 48.0f32;
         let glass_img = self.ensure_overlay_glass(
@@ -798,6 +918,7 @@ impl MainPanelView {
         let all_active = active == SourceFilter::All;
         let unk_active = active == SourceFilter::Unknown;
         let facets_for_clicks = facets.clone();
+        let devices_for_clicks = devices.clone();
 
         let dropdown_row = |id: gpui::SharedString,
                             idx: usize,
@@ -808,6 +929,7 @@ impl MainPanelView {
                             cx: &mut Context<Self>| {
             let highlighted = kb_idx == idx;
             let facets_c = facets_for_clicks.clone();
+            let devices_c = devices_for_clicks.clone();
             div()
                 .id(id)
                 .cursor_pointer()
@@ -836,7 +958,7 @@ impl MainPanelView {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.activate_source_dropdown_index(idx, &facets_c, window, cx);
+                        this.activate_source_dropdown_index(idx, &facets_c, &devices_c, window, cx);
                     }),
                 )
                 .child(
@@ -886,7 +1008,7 @@ impl MainPanelView {
 
         let mut list = div()
             .id("source-dropdown-scroll")
-            .max_h(px(230.0))
+            .max_h(px(250.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -925,6 +1047,41 @@ impl MainPanelView {
             ));
         }
 
+        if !devices.is_empty() {
+            let dev_start = 2 + facets.len();
+            list = list
+                .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(theme.divider))
+                .child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(2.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(t(locale, TextKey::SyncFilterDevicesHeading)),
+                )
+                .child(dropdown_row(
+                    "dev-opt-all".into(),
+                    dev_start,
+                    active_dev.is_none(),
+                    None,
+                    t(locale, TextKey::SyncFilterAllDevices).into(),
+                    None,
+                    cx,
+                ));
+            for (d_off, (dev_id, dev_name)) in devices.iter().enumerate() {
+                let is_active = active_dev.as_deref() == Some(dev_id.as_str());
+                list = list.child(dropdown_row(
+                    gpui::SharedString::from(format!("dev-opt-{dev_id}")),
+                    dev_start + 1 + d_off,
+                    is_active,
+                    Some(theme.accent),
+                    dev_name.clone(),
+                    None,
+                    cx,
+                ));
+            }
+        }
+
         let card = div()
             .w(px(menu_w))
             .p(px(6.0))
@@ -957,32 +1114,35 @@ impl MainPanelView {
         locale: ResolvedLocale,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (entry_opt, src_filter, keybindings, panel_w, panel_h, has_pin, has_reannot, has_ocr) = {
+        let (entry_opt, src_filter, keybindings, panel_w, panel_h, caps) = {
             let ws = self.workspace.read(cx);
+            let entry_opt = ws.entries.iter().find(|e| e.id == entry_id).cloned();
+            let can_dl = ws.host_callbacks.on_download_pending_attachment.is_some()
+                && entry_opt
+                    .as_ref()
+                    .is_some_and(|e| entry_missing_local_image(e, &ws.data_dir));
+            let caps = ContextMenuCaps {
+                has_pin_image: ws.host_callbacks.on_pin_image_entry.is_some(),
+                has_reannotate_image: ws.host_callbacks.on_reannotate_image_entry.is_some(),
+                has_run_ocr: ws.host_callbacks.on_run_ocr_entry.is_some(),
+                has_send_file: ws.host_callbacks.on_send_file_to_peer.is_some(),
+                has_delete_global: ws.host_callbacks.on_delete_entry_global.is_some(),
+                can_download_full_image: can_dl,
+            };
             (
-                ws.entries.iter().find(|e| e.id == entry_id).cloned(),
+                entry_opt,
                 ws.source_filter.clone(),
                 ws.keybindings.clone(),
                 ws.panel_bounds.size.width.max(360.0),
                 ws.panel_bounds.size.height.max(260.0),
-                ws.host_callbacks.on_pin_image_entry.is_some(),
-                ws.host_callbacks.on_reannotate_image_entry.is_some(),
-                ws.host_callbacks.on_run_ocr_entry.is_some(),
+                caps,
             )
         };
         let Some(entry) = entry_opt else {
             return div().into_any_element();
         };
 
-        let items = build_context_items(
-            &entry,
-            &src_filter,
-            &keybindings,
-            locale,
-            has_pin,
-            has_reannot,
-            has_ocr,
-        );
+        let items = build_context_items(&entry, &src_filter, &keybindings, locale, caps);
         let kb_idx = self.overlay_selected_idx.min(items.len().saturating_sub(1));
 
         let menu_w = 240.0f32.min((panel_w - 16.0).max(196.0));

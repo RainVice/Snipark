@@ -46,3 +46,33 @@
 | 可选文件传输 | 单独确认、大小限制、拒绝路径穿越和覆盖、校验完整性，禁止自动打开 | 
 
 同一网络小文本端到端 P95 初始目标 200ms 内，同步开启空闲内存目标 60MB 内。WebDAV 同步延迟按实际轮询周期单列，不沿用局域网目标。
+
+### 威胁模型与加密协议规范（Protocol v1）
+
+#### 1. 信任边界与威胁假设
+* **局域网敌手**：可嗅探、伪造 mDNS 广播、冒充同名设备、重放密文包、暴力尝试配对码。**对策**：mDNS 仅广播 `_snipark._tcp.local.` 服务名、`device_id`、`display_name`、`proto=1` 与端口（零内容、零应用名）；身份按 Ed25519 公钥指纹绑定而非设备名；配对码 6 位单次有效、TTL 120s、最多 5 次失败即作废；传输握手完成双向 Ed25519 签名 + 临时 X25519 ECDH 派生会话密钥后仅接受 ChaCha20-Poly1305 帧。
+* **远程存储/中继敌手（WebDAV / 自建服务端）**：可读取所有存储对象、修改或截断批次、窥探时序与大小。**对策**：客户端本地完成全部 AEAD 加密（服务端零明文索引）；AAD 绑定 `protocol_version || event_id || origin_device_id || key_epoch` 防密文跨事件/跨设备挪用；批次附 SHA-256，校验失败不推进游标。**已知限制**：服务端仍可见设备活跃时间、对象数量与密文大小。
+* **已撤销/丢失设备**：撤销后立即在本地递增 `key_epoch` 生成全新 256-bit 组密钥，仅用剩余活跃设备的 X25519 公钥重新封装；旧密钥无法解密后续新事件，UI 明确提示先前已下载副本无法远程抹除。
+
+#### 2. 密钥层次与存储（均进 OS 凭据库 `keyring`，零明文落盘 SQLite）
+* `sync_device_identity`：Ed25519 签名私钥 + X25519 静态密钥协商私钥 + `device_id`（UUIDv7）+ 指纹（SHA-256 公钥前 8 字节分组展示）。
+* `sync_group_key_epoch_{n}`：每代随机 256-bit 对称组密钥 `K_n`；事件加密派生子钥 `HKDF-SHA256(K_n, salt=event_id, info="snipark-event-v1")`，附件子钥 `info="snipark-att-v1"`，文件传输子钥 `info="snipark-file-v1"`。每次加密随机生成 96-bit Nonce（`OsRng`），并经 `zeroize` 在析构时清零。
+* `sync_recovery_key`：首次初始化生成 256-bit 恢复密钥（分组展示供用户离线备份）；导出恢复包以恢复密钥派生钥加密当前组密钥历史，丢失全部恢复材料不可绕过解密。
+* `sync_webdav_password` / `sync_server_token`：远程凭证仅存系统凭据库，绝不写入 `settings` JSON 或诊断报告。
+
+#### 3. 事件协议、冲突与删除优先
+* 协议标识 `SYNC_PROTOCOL_VERSION = 1`；未知/旧版本直接拒绝，不写库不迁移。
+* 所有同步操作携带 `event_id` (UUIDv7)、`origin_device_id`、`entity_id`、`op`、HLC `(ts_ms, counter, device_id)`、`key_epoch`、`ciphertext_b64`、`nonce_b64`。
+* **幂等与防回环**：`sync_applied_events` 按 `event_id` 去重，远端应用事务严禁再次写入 `sync_outbox`。
+* **删除优先**：`DeleteEntryGlobal` 写入 `sync_tombstones`，任意迟到的旧 `UpsertEntry` / `SetEntryFlag` / 分类修改不得复活已删除条目；仅本机容量清理不会发送全局删除。
+* **并发字段 LWW**：`pinned`/`favorited`/`locked`/分类名颜色按 `(hlc_ts, hlc_counter, device_id)` 逐字段决胜。
+
+#### 4. WebDAV 目录契约与自建服务端 API
+* **WebDAV 目录**：`<base>/snipark-sync/v1/batches/<device_id>/<batch_id>.enc.json`（每端独立不可变批次）、`<base>/snipark-sync/v1/attachments/<sha256>.enc`、`<base>/snipark-sync/v1/devices/<device_id>.json`。连接测试执行 `PROPFIND` + 临时文件 `PUT`/`GET`/`DELETE` 清理探测。
+* **自建服务端 API（`snipark-server`）**：
+  * `POST /v1/devices/register`（凭初始化共享令牌注册设备并返回唯一设备 Bearer Token；库内仅存 SHA-256 哈希）
+  * `GET /v1/devices` / `DELETE /v1/devices/{id}`（列出与撤销设备）
+  * `POST /v1/batches` / `GET /v1/batches?since={seq}&limit={n}`（提交不可变密文批次与游标拉取）
+  * `PUT /v1/attachments/{sha256}` / `GET /v1/attachments/{sha256}`（受大小上限约束的密文附件存取）
+  * `GET /v1/events`（SSE 变化通知：仅推送新序列号，客户端仍走游标拉取 + 校验）
+* **跨设备文件传输安全规则**：显式发起 + 接收方手动确认、默认单文件上限 `100 MiB`（可配）、严格拒绝 `..` / `/` / `\` / 绝对路径 / Windows 保留名、不自动覆盖同名文件、先写 `.part` 并校验完整 SHA-256 后原子落盘、严禁自动打开。
