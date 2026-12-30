@@ -5540,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-application"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "image",
@@ -5557,7 +5557,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-capture"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "image",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-desktop"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-domain"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "hex",
@@ -5600,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-i18n"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "snipark-domain",
  "sys-locale",
@@ -5608,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-platform"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "block2 0.6.2",
  "chrono",
@@ -5641,7 +5641,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-storage"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "hex",
@@ -5659,7 +5659,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-translation"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "serde",
  "snipark-domain",
@@ -5671,7 +5671,7 @@ dependencies = [
 
 [[package]]
 name = "snipark-ui"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "chrono",
  "gpui",
@@ -6302,8 +6302,6 @@ dependencies = [
 [[package]]
 name = "tract-linalg"
 version = "0.23.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a005c6646c170ecee8dd1669f8e4ebddffd0d4f13dc9f0a7109a8a89b331bc8"
 dependencies = [
  "byteorder",
  "cc",
