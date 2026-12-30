@@ -5679,15 +5679,19 @@ name = "snipark-application"
 version = "0.1.13"
 dependencies = [
  "chrono",
+ "hex",
  "image",
  "serde",
  "serde_json",
+ "sha2",
  "snipark-domain",
  "snipark-storage",
  "snipark-translation",
  "tempfile",
  "thiserror",
  "tracing",
+ "ureq",
+ "url",
  "uuid",
 ]
 

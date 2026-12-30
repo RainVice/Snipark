@@ -1266,6 +1266,30 @@ pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("explorer reveal failed: {e}"))
 }
 
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Opens a verified `https://` URL with the Windows default browser via ShellExecuteW.
+    let code = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(wide_url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    if code.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecuteW open URL failed ({})",
+            code.0 as isize
+        ))
+    }
+}
+
 struct MonitorInfo {
     hmonitor: HMONITOR,
     phys_rect: RECT,

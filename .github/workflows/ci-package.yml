@@ -14,6 +14,45 @@ env:
   APP_VERSION: "0.1.13"
 
 jobs:
+  security-and-hygiene:
+    name: Security, Licenses & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check licenses, advisories, bans, and sources (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+      - name: Audit Cargo.lock against RustSec advisories (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for unused workspace dependencies (cargo-machete)
+        uses: bnjbvr/cargo-machete@v0.9.1
+        with:
+          args: crates
+
+      - name: Verify UI 3-way zero coupling (clipboard / capture / settings)
+        run: |
+          set -euo pipefail
+          if rg -n 'crate::(capture|settings)' crates/snipark-ui/src/clipboard/; then
+            echo "ERROR: clipboard/ must not import capture/ or settings/" >&2
+            exit 1
+          fi
+          if rg -n 'crate::(clipboard|settings)' crates/snipark-ui/src/capture/; then
+            echo "ERROR: capture/ must not import clipboard/ or settings/" >&2
+            exit 1
+          fi
+          if rg -n 'crate::(clipboard|capture)' crates/snipark-ui/src/settings/; then
+            echo "ERROR: settings/ must not import clipboard/ or capture/" >&2
+            exit 1
+          fi
+          echo "3-way UI zero coupling verified."
+
   windows-build-and-package:
     name: Windows (x86_64) Verify & Installer
     runs-on: windows-latest

@@ -1,0 +1,55 @@
+# Snipark dependency security, license, and source hygiene policy (doc/05-quality.md, D48).
+# Checked in CI via `cargo deny check advisories licenses bans sources`.
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Permissive & weak-copyleft licenses verified across the locked Snipark dependency graph.
+# Strong copyleft (GPL / AGPL / LGPL) is explicitly excluded.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+    "MIT-0",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    # Transitive weak-copyleft crates used by gpui / directories / build tools:
+    # dwrote (Windows DirectWrite), option-ext, cbindgen
+    "MPL-2.0",
+    # Transitive LLVM/NCSA dual-clause if pulled on Linux/macOS targets
+    "NCSA",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

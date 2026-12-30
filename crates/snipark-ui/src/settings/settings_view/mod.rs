@@ -17,7 +17,10 @@ use gpui::{
     Task, Window, WindowBounds, WindowKind, WindowOptions, div, ease_out_quint, point, prelude::*,
     px, rgb, rgba,
 };
-use snipark_application::find_display_for_point;
+use snipark_application::{
+    UpdateCheckOutcome, UpdateError, UpdateReleaseInfo, VerifiedUpdateFile, check_for_update,
+    download_verified_update, find_display_for_point,
+};
 use snipark_domain::{
     BindingScope, CommandId, GlassEngine, GlassSettings, Point, Rect, ResolvedLocale,
     RetentionLimits, ThemeMode,
@@ -70,6 +73,30 @@ pub(super) struct OpenSettingsDropdown {
     pub(super) options: Vec<DropdownOption>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available(UpdateReleaseInfo),
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Ready {
+        release: UpdateReleaseInfo,
+        file: VerifiedUpdateFile,
+    },
+    Error {
+        message: String,
+        release: Option<UpdateReleaseInfo>,
+    },
+}
+
 pub struct SettingsWindowView {
     pub(super) config: Entity<AppConfigStore>,
     pub(super) focus_handle: FocusHandle,
@@ -119,6 +146,9 @@ pub struct SettingsWindowView {
     pub(super) model_download_cancel:
         HashMap<snipark_domain::OcrEngineChoice, Arc<std::sync::atomic::AtomicBool>>,
     pub(super) model_download_epoch: HashMap<snipark_domain::OcrEngineChoice, u64>,
+    pub(super) update_state: UpdateUiState,
+    pub(super) update_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) update_epoch: u64,
     pub(super) open_dropdown: Option<OpenSettingsDropdown>,
     pub(super) dropdown_anchors: Rc<RefCell<HashMap<&'static str, Rect>>>,
     _subscriptions: Vec<Subscription>,
@@ -424,6 +454,7 @@ impl SettingsWindowView {
         let vw_close = view_weak.clone();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = vw_close.update(cx, |this, cx| {
+                this.cancel_in_flight_update();
                 this.drop_all_gpu_images(Some(window), cx);
             });
             cleanup_settings_window_closed(&cfg_close, true, cx);
@@ -502,6 +533,9 @@ impl SettingsWindowView {
             model_download_state: HashMap::new(),
             model_download_cancel: HashMap::new(),
             model_download_epoch: HashMap::new(),
+            update_state: UpdateUiState::Idle,
+            update_cancel: None,
+            update_epoch: 0,
             open_dropdown: None,
             dropdown_anchors: Rc::new(RefCell::new(HashMap::new())),
             _subscriptions: vec![cfg_obs, bounds_sub, appearance_sub, act_sub],
@@ -509,6 +543,274 @@ impl SettingsWindowView {
         view.refresh_window_glass(window, cx);
         window.focus(&view.focus_handle, cx);
         view
+    }
+
+    pub(super) fn localize_update_error(locale: ResolvedLocale, err: &UpdateError) -> String {
+        match err {
+            UpdateError::OfflineMode => t(locale, TextKey::SettingUpdateOfflineNotice).to_string(),
+            UpdateError::ChecksumMismatch => {
+                t(locale, TextKey::SettingUpdateChecksumMismatch).to_string()
+            }
+            UpdateError::Cancelled => t(locale, TextKey::SettingUpdateCancelled).to_string(),
+            UpdateError::NoPlatformAsset => t(locale, TextKey::SettingUpdateNoAsset).to_string(),
+            other => t_args(
+                locale,
+                TextKey::SettingUpdateFailed,
+                &[("error", &other.to_string())],
+            ),
+        }
+    }
+
+    pub(super) fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        let (offline_only, locale) = {
+            let cfg = self.config.read(cx);
+            (cfg.settings.translation.offline_only, cfg.locale)
+        };
+        if offline_only {
+            let msg = t(locale, TextKey::SettingUpdateOfflineNotice).to_string();
+            self.update_state = UpdateUiState::Error {
+                message: msg.clone(),
+                release: None,
+            };
+            self.set_status_banner(msg, BannerTone::Info, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.update_epoch = self.update_epoch.wrapping_add(1);
+        let epoch = self.update_epoch;
+        self.update_state = UpdateUiState::Checking;
+        cx.notify();
+
+        let result_slot: Arc<std::sync::Mutex<Option<Result<UpdateCheckOutcome, UpdateError>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot_bg = Arc::clone(&result_slot);
+        std::thread::spawn(move || {
+            let res = check_for_update(false);
+            if let Ok(mut g) = slot_bg.lock() {
+                *g = Some(res);
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let done = result_slot.lock().ok().and_then(|mut g| g.take());
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.update_epoch != epoch {
+                            return false;
+                        }
+                        if let Some(res) = done {
+                            let loc = this.config.read(cx).locale;
+                            match res {
+                                Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                                    this.update_state = UpdateUiState::UpToDate {
+                                        latest: latest.clone(),
+                                    };
+                                    this.set_status_banner(
+                                        t_args(
+                                            loc,
+                                            TextKey::SettingUpdateUpToDate,
+                                            &[("version", &latest)],
+                                        ),
+                                        BannerTone::Success,
+                                        cx,
+                                    );
+                                }
+                                Ok(UpdateCheckOutcome::UpdateAvailable(rel)) => {
+                                    let ver = rel.version.clone();
+                                    this.update_state = UpdateUiState::Available(rel);
+                                    this.set_status_banner(
+                                        t_args(
+                                            loc,
+                                            TextKey::SettingUpdateAvailableTitle,
+                                            &[("version", &ver)],
+                                        ),
+                                        BannerTone::Info,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = Self::localize_update_error(loc, &err);
+                                    this.update_state = UpdateUiState::Error {
+                                        message: msg.clone(),
+                                        release: None,
+                                    };
+                                    this.set_status_banner(msg, BannerTone::Error, cx);
+                                }
+                            }
+                            cx.notify();
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn start_update_download(
+        &mut self,
+        release: UpdateReleaseInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let (offline_only, data_dir, locale) = {
+            let cfg = self.config.read(cx);
+            (
+                cfg.settings.translation.offline_only,
+                cfg.data_dir.clone(),
+                cfg.locale,
+            )
+        };
+        if offline_only {
+            let msg = t(locale, TextKey::SettingUpdateOfflineNotice).to_string();
+            self.update_state = UpdateUiState::Error {
+                message: msg.clone(),
+                release: Some(release),
+            };
+            self.set_status_banner(msg, BannerTone::Info, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(prev) = self.update_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_epoch = self.update_epoch.wrapping_add(1);
+        let epoch = self.update_epoch;
+        let expected_total = release.asset.as_ref().map(|a| a.byte_size).unwrap_or(0);
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: expected_total,
+        };
+        cx.notify();
+
+        let progress_pair = Arc::new((
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(expected_total),
+        ));
+        let prog_bg = Arc::clone(&progress_pair);
+        let result_slot: Arc<std::sync::Mutex<Option<Result<VerifiedUpdateFile, UpdateError>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot_bg = Arc::clone(&result_slot);
+        let rel_bg = release.clone();
+        std::thread::spawn(move || {
+            let res = download_verified_update(&rel_bg, &data_dir, false, &cancel, &|done, tot| {
+                prog_bg.0.store(done, std::sync::atomic::Ordering::Relaxed);
+                prog_bg.1.store(tot, std::sync::atomic::Ordering::Relaxed);
+            });
+            if let Ok(mut g) = slot_bg.lock() {
+                *g = Some(res);
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let done_res = result_slot.lock().ok().and_then(|mut g| g.take());
+                let cur_done = progress_pair.0.load(std::sync::atomic::Ordering::Relaxed);
+                let cur_tot = progress_pair.1.load(std::sync::atomic::Ordering::Relaxed);
+
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.update_epoch != epoch {
+                            return false;
+                        }
+                        if let Some(res) = done_res {
+                            this.update_cancel = None;
+                            let loc = this.config.read(cx).locale;
+                            match res {
+                                Ok(file) => {
+                                    let sha_short: String =
+                                        file.sha256_hex.chars().take(12).collect();
+                                    this.update_state = UpdateUiState::Ready {
+                                        release: release.clone(),
+                                        file,
+                                    };
+                                    this.set_status_banner(
+                                        t_args(
+                                            loc,
+                                            TextKey::SettingUpdateReadyTitle,
+                                            &[("sha", &sha_short)],
+                                        ),
+                                        BannerTone::Success,
+                                        cx,
+                                    );
+                                }
+                                Err(UpdateError::Cancelled) => {
+                                    this.update_state = UpdateUiState::Available(release.clone());
+                                    this.set_status_banner(
+                                        t(loc, TextKey::SettingUpdateCancelled).to_string(),
+                                        BannerTone::Info,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = Self::localize_update_error(loc, &err);
+                                    this.update_state = UpdateUiState::Error {
+                                        message: msg.clone(),
+                                        release: Some(release.clone()),
+                                    };
+                                    this.set_status_banner(msg, BannerTone::Error, cx);
+                                }
+                            }
+                            cx.notify();
+                            return false;
+                        }
+
+                        if let UpdateUiState::Downloading {
+                            downloaded, total, ..
+                        } = &mut this.update_state
+                            && (*downloaded != cur_done || *total != cur_tot)
+                        {
+                            *downloaded = cur_done;
+                            *total = cur_tot;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.update_epoch = self.update_epoch.wrapping_add(1);
+        let fallback_rel = match &self.update_state {
+            UpdateUiState::Downloading { release, .. } => Some(release.clone()),
+            _ => None,
+        };
+        self.update_state = match fallback_rel {
+            Some(rel) => UpdateUiState::Available(rel),
+            None => UpdateUiState::Idle,
+        };
+        let loc = self.config.read(cx).locale;
+        self.set_status_banner(
+            t(loc, TextKey::SettingUpdateCancelled).to_string(),
+            BannerTone::Info,
+            cx,
+        );
+        cx.notify();
     }
 
     pub(super) fn switch_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
@@ -573,8 +875,16 @@ impl SettingsWindowView {
         }
     }
 
+    pub(super) fn cancel_in_flight_update(&mut self) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.update_epoch = self.update_epoch.wrapping_add(1);
+    }
+
     fn close_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_hotkey_recording(cx);
+        self.cancel_in_flight_update();
         self.drop_all_gpu_images(Some(window), cx);
         cleanup_settings_window_closed(&self.config, true, cx);
         window.remove_window();

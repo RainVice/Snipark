@@ -127,3 +127,12 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     backend::reveal_in_file_manager(path)
 }
+
+/// Opens a verified external `https://` URL in the OS default browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("only https:// URLs may be opened externally".into());
+    }
+    backend::open_external_url(trimmed)
+}

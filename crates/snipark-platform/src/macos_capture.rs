@@ -858,6 +858,21 @@ pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
     })
 }
 
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let ns_str = NSString::from_str(url);
+        let Some(ns_url) = NSURL::URLWithString(&ns_str) else {
+            return Err("invalid NSURL string".into());
+        };
+        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        if ws.openURL(&ns_url) {
+            Ok(())
+        } else {
+            Err("NSWorkspace openURL failed".into())
+        }
+    })
+}
+
 fn cg_image_to_pixel_buffer(raw_img: *const CGImage) -> Result<PixelBuffer, CaptureError> {
     // SAFETY: `raw_img` is a valid retained `CGImage` owned by the caller for this synchronous call.
     unsafe {

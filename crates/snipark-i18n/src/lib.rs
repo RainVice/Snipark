@@ -648,6 +648,25 @@ pub enum TextKey {
     SettingStatsTopPhrases,
     SettingStatsEmpty,
     SettingStatsCountSuffix,
+    SettingUpdateSectionTitle,
+    SettingUpdateCurrentVersion,
+    SettingUpdateCheckBtn,
+    SettingUpdateChecking,
+    SettingUpdateUpToDate,
+    SettingUpdateAvailableTitle,
+    SettingUpdateDownloadBtn,
+    SettingUpdateDownloading,
+    SettingUpdateCancelBtn,
+    SettingUpdateReadyTitle,
+    SettingUpdateInstallBtn,
+    SettingUpdateRevealBtn,
+    SettingUpdateOpenReleaseBtn,
+    SettingUpdateOfflineNotice,
+    SettingUpdateDowngradeNote,
+    SettingUpdateFailed,
+    SettingUpdateChecksumMismatch,
+    SettingUpdateCancelled,
+    SettingUpdateNoAsset,
 }
 
 impl TextKey {
@@ -1241,6 +1260,25 @@ impl TextKey {
         Self::SettingStatsTopPhrases,
         Self::SettingStatsEmpty,
         Self::SettingStatsCountSuffix,
+        Self::SettingUpdateSectionTitle,
+        Self::SettingUpdateCurrentVersion,
+        Self::SettingUpdateCheckBtn,
+        Self::SettingUpdateChecking,
+        Self::SettingUpdateUpToDate,
+        Self::SettingUpdateAvailableTitle,
+        Self::SettingUpdateDownloadBtn,
+        Self::SettingUpdateDownloading,
+        Self::SettingUpdateCancelBtn,
+        Self::SettingUpdateReadyTitle,
+        Self::SettingUpdateInstallBtn,
+        Self::SettingUpdateRevealBtn,
+        Self::SettingUpdateOpenReleaseBtn,
+        Self::SettingUpdateOfflineNotice,
+        Self::SettingUpdateDowngradeNote,
+        Self::SettingUpdateFailed,
+        Self::SettingUpdateChecksumMismatch,
+        Self::SettingUpdateCancelled,
+        Self::SettingUpdateNoAsset,
     ];
 }
 
@@ -1901,6 +1939,29 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingStatsTopPhrases => "高频常用短语",
         TextKey::SettingStatsEmpty => "暂无足够本地记录（同一非敏感内容复制 2 次及以上将自动归纳）",
         TextKey::SettingStatsCountSuffix => "{count} 次",
+        TextKey::SettingUpdateSectionTitle => "版本与软件更新",
+        TextKey::SettingUpdateCurrentVersion => "当前版本",
+        TextKey::SettingUpdateCheckBtn => "检查更新",
+        TextKey::SettingUpdateChecking => "正在检查更新…",
+        TextKey::SettingUpdateUpToDate => "当前已是最新版本（v{version}）",
+        TextKey::SettingUpdateAvailableTitle => "发现新版本 v{version}",
+        TextKey::SettingUpdateDownloadBtn => "下载并校验安装包",
+        TextKey::SettingUpdateDownloading => "正在下载并校验：{done} / {total}",
+        TextKey::SettingUpdateCancelBtn => "取消下载",
+        TextKey::SettingUpdateReadyTitle => "安装包已通过 SHA-256 校验（{sha}…）",
+        TextKey::SettingUpdateInstallBtn => "打开安装程序",
+        TextKey::SettingUpdateRevealBtn => "打开所在目录",
+        TextKey::SettingUpdateOpenReleaseBtn => "查看 GitHub 发布页",
+        TextKey::SettingUpdateOfflineNotice => "已开启「严格禁网模式」，无法联网检查或下载更新。",
+        TextKey::SettingUpdateDowngradeNote => {
+            "更新不会删除本地数据；若未来数据库格式升级，回退旧程序无法降级读取新库。"
+        }
+        TextKey::SettingUpdateFailed => "更新失败：{error}",
+        TextKey::SettingUpdateChecksumMismatch => {
+            "安装包 SHA-256 校验失败，已自动删除异常文件。请重试或前往 GitHub 手动下载。"
+        }
+        TextKey::SettingUpdateCancelled => "已取消下载并清理临时文件。",
+        TextKey::SettingUpdateNoAsset => "未找到当前平台安装包，请前往 GitHub 发布页下载。",
     }
 }
 
@@ -2597,6 +2658,33 @@ fn lookup_en_us(key: TextKey) -> &'static str {
             "Not enough local history yet (non-sensitive items copied 2+ times appear here)."
         }
         TextKey::SettingStatsCountSuffix => "{count}×",
+        TextKey::SettingUpdateSectionTitle => "Version & Software Updates",
+        TextKey::SettingUpdateCurrentVersion => "Current Version",
+        TextKey::SettingUpdateCheckBtn => "Check for Updates",
+        TextKey::SettingUpdateChecking => "Checking for updates…",
+        TextKey::SettingUpdateUpToDate => "You are up to date (v{version})",
+        TextKey::SettingUpdateAvailableTitle => "New version v{version} available",
+        TextKey::SettingUpdateDownloadBtn => "Download & Verify Installer",
+        TextKey::SettingUpdateDownloading => "Downloading & verifying: {done} / {total}",
+        TextKey::SettingUpdateCancelBtn => "Cancel Download",
+        TextKey::SettingUpdateReadyTitle => "Installer verified via SHA-256 ({sha}…)",
+        TextKey::SettingUpdateInstallBtn => "Open Installer",
+        TextKey::SettingUpdateRevealBtn => "Reveal in Folder",
+        TextKey::SettingUpdateOpenReleaseBtn => "View GitHub Release",
+        TextKey::SettingUpdateOfflineNotice => {
+            "Strict Offline Mode is ON. Update checks and downloads are disabled."
+        }
+        TextKey::SettingUpdateDowngradeNote => {
+            "Updating never deletes local data; if a future schema upgrades, older binaries cannot downgrade-read newer databases."
+        }
+        TextKey::SettingUpdateFailed => "Update failed: {error}",
+        TextKey::SettingUpdateChecksumMismatch => {
+            "Installer SHA-256 verification failed; corrupted file removed. Retry or download manually from GitHub Releases."
+        }
+        TextKey::SettingUpdateCancelled => "Download cancelled and temporary file cleaned up.",
+        TextKey::SettingUpdateNoAsset => {
+            "No installer asset found for this platform; open GitHub Releases instead."
+        }
     }
 }
 

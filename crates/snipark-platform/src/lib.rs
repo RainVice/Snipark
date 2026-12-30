@@ -46,8 +46,9 @@ pub use capture_os::{
     configure_capture_overlay_window, configure_pin_window, configure_scroll_frame_window,
     configure_scroll_hud_window, create_native_ocr_engine, create_ocr_engine_and_manager,
     create_save_file_dialog_port, create_screen_capture_port, create_screen_recording_port,
-    open_path_in_os, position_capture_overlay_window_physical, reveal_in_file_manager,
-    write_file_ref_to_os_clipboard, write_png_to_os_clipboard, write_text_to_os_clipboard,
+    open_external_url, open_path_in_os, position_capture_overlay_window_physical,
+    reveal_in_file_manager, write_file_ref_to_os_clipboard, write_png_to_os_clipboard,
+    write_text_to_os_clipboard,
 };
 pub use hotkey::{GlobalHotkeyAction, HotkeyApplyError, NativeHotkeyController};
 pub use ppocr::SelectableOcrEngine;

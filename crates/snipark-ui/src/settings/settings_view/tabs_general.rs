@@ -7,6 +7,7 @@ use gpui::{
     AnimationExt, AnyElement, Context, Focusable, Hsla, MouseButton, SpringAnimation, Window, div,
     prelude::*, px, rgb,
 };
+use snipark_application::{APP_VERSION, GITHUB_RELEASES_WEB_URL};
 use snipark_capture::{OcrModelInstallState, format_bytes_human};
 use snipark_domain::{
     CaptureSaveFormat, GIF_FPS_OPTIONS, GIF_MAX_EDGE_OPTIONS, GIF_MAX_MB_OPTIONS,
@@ -17,8 +18,9 @@ use snipark_domain::{
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
     has_accessibility_permission, has_screen_recording_permission, is_macos, is_windows,
-    open_accessibility_settings, open_screen_recording_settings, request_accessibility_permission,
-    request_screen_recording_permission, uses_custom_glass_backdrop,
+    open_accessibility_settings, open_external_url, open_path_in_os,
+    open_screen_recording_settings, request_accessibility_permission,
+    request_screen_recording_permission, reveal_in_file_manager, uses_custom_glass_backdrop,
 };
 
 use crate::shared::icons::{Icon, icon};
@@ -26,12 +28,12 @@ use crate::shared::liquid_glass::{SPRING_GLASS_PRESS, spring_for_motion};
 use crate::shared::theme::{RADIUS_CHIP, RADIUS_MENU_ITEM};
 use crate::shared::ui_kit::{BannerTone, SolidButtonTone, solid_button, subtle_button};
 
-use super::SettingsWindowView;
 use super::controls::{
     SegmentChoice, SettingsVisualStyle, SliderRowSpec, card_control_row, form_field_row,
     glass_param_row, radio_card_row, section_label, segmented_control, setting_card,
     toggle_card_row,
 };
+use super::{SettingsWindowView, UpdateUiState};
 
 pub(super) const CATEGORY_COLOR_SWATCHES: [&str; 6] = [
     "#2563EB", "#0891B2", "#16A34A", "#EA580C", "#9333EA", "#E11D48",
@@ -577,7 +579,448 @@ impl SettingsWindowView {
             col = col.child(self.render_accessibility_card(style, locale, cx));
         }
 
+        col = col
+            .child(section_label(
+                theme,
+                t(locale, TextKey::SettingUpdateSectionTitle),
+            ))
+            .child(self.render_update_card(style, locale, settings.translation.offline_only, cx));
+
         col.into_any_element()
+    }
+
+    fn render_update_card(
+        &self,
+        style: &SettingsVisualStyle,
+        locale: ResolvedLocale,
+        offline_only: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = style.theme;
+        let state = self.update_state.clone();
+        let is_busy = matches!(
+            state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        );
+        let view_check = cx.entity();
+        let view_open_url = cx.entity();
+
+        let release_page_url = match &state {
+            UpdateUiState::Available(r)
+            | UpdateUiState::Downloading { release: r, .. }
+            | UpdateUiState::Ready { release: r, .. } => r.html_url.clone(),
+            UpdateUiState::Error {
+                release: Some(r), ..
+            } => r.html_url.clone(),
+            _ => GITHUB_RELEASES_WEB_URL.to_string(),
+        };
+
+        let top_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(t(locale, TextKey::SettingUpdateCurrentVersion)),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(format!("Snipark v{APP_VERSION}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(subtle_button(
+                        "btn-open-github-releases",
+                        t(locale, TextKey::SettingUpdateOpenReleaseBtn),
+                        true,
+                        Some(Icon::ExternalLink),
+                        Some(theme.divider),
+                        theme,
+                        move |_, cx| {
+                            let url = release_page_url.clone();
+                            if let Err(err) = open_external_url(&url) {
+                                view_open_url.update(cx, |this, cx| {
+                                    this.set_status_banner(
+                                        t_args(
+                                            locale,
+                                            TextKey::ErrActionFailed,
+                                            &[("error", &err)],
+                                        ),
+                                        BannerTone::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        },
+                    ))
+                    .child(solid_button(
+                        "btn-check-updates",
+                        t(
+                            locale,
+                            if matches!(state, UpdateUiState::Checking) {
+                                TextKey::SettingUpdateChecking
+                            } else {
+                                TextKey::SettingUpdateCheckBtn
+                            },
+                        ),
+                        SolidButtonTone::Primary,
+                        !offline_only && !is_busy,
+                        Some(Icon::Refresh),
+                        theme,
+                        move |_, cx| {
+                            view_check.update(cx, |this, cx| {
+                                this.start_update_check(cx);
+                            });
+                        },
+                    )),
+            )
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = vec![top_row];
+
+        if offline_only {
+            rows.push(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(t(locale, TextKey::SettingUpdateOfflineNotice))
+                    .into_any_element(),
+            );
+        }
+
+        match state {
+            UpdateUiState::Idle | UpdateUiState::Checking => {}
+            UpdateUiState::UpToDate { latest } => {
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.success)
+                        .child(icon(Icon::Check, 13.0, theme.success))
+                        .child(t_args(
+                            locale,
+                            TextKey::SettingUpdateUpToDate,
+                            &[("version", &latest)],
+                        ))
+                        .into_any_element(),
+                );
+            }
+            UpdateUiState::Available(release) => {
+                let view_dl = cx.entity();
+                let rel_dl = release.clone();
+                let has_asset = release.asset.is_some();
+                let asset_size = release
+                    .asset
+                    .as_ref()
+                    .map(|a| format_bytes_human(a.byte_size));
+
+                let mut box_el = div().w_full().flex().flex_col().gap(px(8.0)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.accent)
+                                .child(icon(Icon::Download, 13.0, theme.accent))
+                                .child(t_args(
+                                    locale,
+                                    TextKey::SettingUpdateAvailableTitle,
+                                    &[("version", &release.version)],
+                                )),
+                        )
+                        .when_some(asset_size, |el, sz| {
+                            el.child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_tertiary)
+                                    .child(sz),
+                            )
+                        }),
+                );
+
+                if !release.notes_excerpt.is_empty() {
+                    box_el = box_el.child(
+                        div()
+                            .w_full()
+                            .p(px(8.0))
+                            .rounded(px(RADIUS_CHIP))
+                            .bg(theme.input_bg)
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(theme.text_secondary)
+                            .child(release.notes_excerpt.clone()),
+                    );
+                }
+
+                if has_asset {
+                    box_el =
+                        box_el.child(div().flex().items_center().gap(px(8.0)).child(solid_button(
+                            "btn-download-update",
+                            t(locale, TextKey::SettingUpdateDownloadBtn),
+                            SolidButtonTone::Primary,
+                            !offline_only,
+                            Some(Icon::Download),
+                            theme,
+                            move |_, cx| {
+                                let r = rel_dl.clone();
+                                view_dl.update(cx, |this, cx| {
+                                    this.start_update_download(r, cx);
+                                });
+                            },
+                        )));
+                } else {
+                    box_el = box_el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_tertiary)
+                            .child(t(locale, TextKey::SettingUpdateNoAsset)),
+                    );
+                }
+
+                box_el = box_el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.5))
+                        .text_color(theme.text_tertiary)
+                        .child(t(locale, TextKey::SettingUpdateDowngradeNote)),
+                );
+
+                rows.push(box_el.into_any_element());
+            }
+            UpdateUiState::Downloading {
+                downloaded, total, ..
+            } => {
+                let view_cancel = cx.entity();
+                let ratio = if total > 0 {
+                    (downloaded as f32 / total as f32).clamp(0.02, 1.0)
+                } else {
+                    0.15
+                };
+                let done_str = format_bytes_human(downloaded);
+                let total_str = if total > 0 {
+                    format_bytes_human(total)
+                } else {
+                    "—".into()
+                };
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child(t_args(
+                                            locale,
+                                            TextKey::SettingUpdateDownloading,
+                                            &[("done", &done_str), ("total", &total_str)],
+                                        )),
+                                )
+                                .child(subtle_button(
+                                    "btn-cancel-update-download",
+                                    t(locale, TextKey::SettingUpdateCancelBtn),
+                                    true,
+                                    Some(Icon::Close),
+                                    Some(theme.divider),
+                                    theme,
+                                    move |_, cx| {
+                                        view_cancel.update(cx, |this, cx| {
+                                            this.cancel_update_download(cx);
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(theme.chip_bg)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio))
+                                        .rounded_full()
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateUiState::Ready { file, .. } => {
+                let sha_short: String = file.sha256_hex.chars().take(12).collect();
+                let open_path = file.file_path.clone();
+                let reveal_path = file.file_path.clone();
+                let view_inst = cx.entity();
+                let view_rev = cx.entity();
+
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.success)
+                                .child(icon(Icon::Check, 13.0, theme.success))
+                                .child(t_args(
+                                    locale,
+                                    TextKey::SettingUpdateReadyTitle,
+                                    &[("sha", &sha_short)],
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(solid_button(
+                                    "btn-open-update-installer",
+                                    t(locale, TextKey::SettingUpdateInstallBtn),
+                                    SolidButtonTone::Primary,
+                                    true,
+                                    Some(Icon::Download),
+                                    theme,
+                                    move |_, cx| {
+                                        if let Err(err) = open_path_in_os(&open_path) {
+                                            view_inst.update(cx, |this, cx| {
+                                                this.set_status_banner(
+                                                    t_args(
+                                                        locale,
+                                                        TextKey::ErrActionFailed,
+                                                        &[("error", &err)],
+                                                    ),
+                                                    BannerTone::Error,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                ))
+                                .child(subtle_button(
+                                    "btn-reveal-update-installer",
+                                    t(locale, TextKey::SettingUpdateRevealBtn),
+                                    true,
+                                    Some(Icon::FolderOpen),
+                                    Some(theme.divider),
+                                    theme,
+                                    move |_, cx| {
+                                        if let Err(err) = reveal_in_file_manager(&reveal_path) {
+                                            view_rev.update(cx, |this, cx| {
+                                                this.set_status_banner(
+                                                    t_args(
+                                                        locale,
+                                                        TextKey::ErrActionFailed,
+                                                        &[("error", &err)],
+                                                    ),
+                                                    BannerTone::Error,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(15.5))
+                                .text_color(theme.text_tertiary)
+                                .child(t(locale, TextKey::SettingUpdateDowngradeNote)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            UpdateUiState::Error { message, release } => {
+                let view_retry = cx.entity();
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .line_height(px(16.5))
+                                .text_color(theme.danger)
+                                .child(div().pt(px(2.0)).child(icon(
+                                    Icon::AlertTriangle,
+                                    13.0,
+                                    theme.danger,
+                                )))
+                                .child(div().flex_1().min_w_0().child(message)),
+                        )
+                        .when_some(release, |el, rel| {
+                            el.child(subtle_button(
+                                "btn-retry-update-download",
+                                t(locale, TextKey::SettingUpdateDownloadBtn),
+                                !offline_only,
+                                Some(Icon::Refresh),
+                                Some(theme.divider),
+                                theme,
+                                move |_, cx| {
+                                    let r = rel.clone();
+                                    view_retry.update(cx, |this, cx| {
+                                        this.start_update_download(r, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        setting_card(style, rows)
     }
 
     pub(super) fn render_window(

@@ -3,6 +3,7 @@ pub mod ports;
 pub mod positioner;
 pub mod service;
 pub mod session;
+pub mod updater;
 
 pub use error::AppError;
 pub use ports::{
@@ -17,3 +18,9 @@ pub use service::{
     CaptureMetrics, ClipboardService, DiagnosticReport, EntryImagePayload, RetentionApplyResult,
 };
 pub use session::{TranslationSession, TranslationViewState};
+pub use updater::{
+    APP_VERSION, GITHUB_RELEASES_API_URL, GITHUB_RELEASES_WEB_URL, SemVer, UpdateAsset,
+    UpdateCheckOutcome, UpdateError, UpdatePlatform, UpdateReleaseInfo, VerifiedUpdateFile,
+    check_for_update, download_verified_update, is_newer_version, parse_sha256sums_for_file,
+    validate_update_url,
+};

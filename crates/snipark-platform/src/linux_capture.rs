@@ -106,6 +106,10 @@ pub fn reveal_in_file_manager(_path: &std::path::Path) -> Result<(), String> {
     Err("revealing files is unavailable on headless Linux".into())
 }
 
+pub fn open_external_url(_url: &str) -> Result<(), String> {
+    Err("opening external URLs is unavailable on headless Linux".into())
+}
+
 pub struct PlatformScreenRecording;
 
 impl snipark_capture::ScreenRecordingPort for PlatformScreenRecording {
