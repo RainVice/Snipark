@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Generates Snipark app icons (Windows multi-size .ico and macOS .iconset) using pure Python stdlib."""
+"""Generates Snipark app icons (Windows multi-size .ico and macOS .iconset) from assets/Snipark.png using pure Python stdlib."""
 import argparse
-import math
 import os
 import struct
 import zlib
@@ -21,172 +20,103 @@ ICONSET_SPECS = (
     ("icon_512x512@2x.png", 1024),
 )
 
-
-def _clamp01(v: float) -> float:
-    if v <= 0.0:
-        return 0.0
-    if v >= 1.0:
-        return 1.0
-    return v
+DEFAULT_SOURCE = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "Snipark.png")
+)
 
 
-def _lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
 
 
-def _sd_round_box(
-    px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float
-) -> float:
-    dx = abs(px - cx) - (hx - r)
-    dy = abs(py - cy) - (hy - r)
-    ox = dx if dx > 0.0 else 0.0
-    oy = dy if dy > 0.0 else 0.0
-    return math.hypot(ox, oy) + min(max(dx, dy), 0.0) - r
+def decode_rgba_png(path: str) -> tuple[int, int, bytearray]:
+    """Decode an 8-bit non-interlaced RGBA PNG into `(width, height, rgba_bytes)` via stdlib only."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"not a PNG file: {path}")
 
-
-def _over(
-    bg_r: float,
-    bg_g: float,
-    bg_b: float,
-    bg_a: float,
-    sr: float,
-    sg: float,
-    sb: float,
-    sa: float,
-) -> tuple[float, float, float, float]:
-    if sa <= 0.0:
-        return bg_r, bg_g, bg_b, bg_a
-    inv_sa = 1.0 - sa
-    out_a = sa + bg_a * inv_sa
-    if out_a <= 1e-6:
-        return 0.0, 0.0, 0.0, 0.0
-    k = bg_a * inv_sa
-    inv_out = 1.0 / out_a
-    return (
-        (sr * sa + bg_r * k) * inv_out,
-        (sg * sa + bg_g * k) * inv_out,
-        (sb * sa + bg_b * k) * inv_out,
-        out_a,
-    )
-
-
-def render_png_bytes(size: int) -> bytes:
-    """Render an anti-aliased Snipark Cobalt clipboard emblem at `size x size` as RGBA PNG."""
-    raw = bytearray()
-    inv_size = 1.0 / size
-    compact = size <= 24
-    show_detent = size >= 32
-
-    for y in range(size):
-        raw.append(0)  # PNG filter type 0 (None)
-        py = (y + 0.5) * inv_size
-        for x in range(size):
-            px = (x + 0.5) * inv_size
-
-            # 1. Deep Cobalt rounded squircle backdrop (#2563EB -> #1854B4 -> #133E87)
-            d_bg = _sd_round_box(px, py, 0.5, 0.5, 0.43, 0.43, 0.19)
-            a_bg = _clamp01(0.5 - d_bg * size)
-            if a_bg <= 0.0:
-                raw.extend((0, 0, 0, 0))
-                continue
-
-            t_grad = _clamp01((px * 0.42 + py * 0.58 - 0.08) / 0.84)
-            if t_grad < 0.5:
-                u = t_grad * 2.0
-                r = _lerp(37.0, 24.0, u)
-                g = _lerp(99.0, 84.0, u)
-                b = _lerp(235.0, 180.0, u)
-            else:
-                u = (t_grad - 0.5) * 2.0
-                r = _lerp(24.0, 19.0, u)
-                g = _lerp(84.0, 62.0, u)
-                b = _lerp(180.0, 135.0, u)
-            a = a_bg
-
-            # Subtle inner top specular rim
-            rim_dist = -d_bg
-            if 0.0 < rim_dist < 0.026:
-                rim_strength = (1.0 - rim_dist / 0.026) * _clamp01(1.15 - py * 1.4) * 0.22
-                r, g, b, a = _over(r, g, b, a, 255.0, 255.0, 255.0, rim_strength * a_bg)
-
-            # 2. Soft drop shadow beneath floating clipboard sheet
-            d_sh = _sd_round_box(px, py, 0.5, 0.555, 0.242, 0.268, 0.068)
-            if d_sh < 0.055:
-                sh_a = _clamp01(1.0 - max(0.0, d_sh) / 0.055) * 0.26 * a_bg
-                r, g, b, a = _over(r, g, b, a, 8.0, 22.0, 58.0, sh_a)
-
-            # 3. Crisp white/vellum clipboard sheet (#FFFFFF -> #EEF3F9)
-            d_sheet = _sd_round_box(px, py, 0.5, 0.535, 0.242, 0.268, 0.068)
-            a_sheet = _clamp01(0.5 - d_sheet * size)
-            if a_sheet > 0.0:
-                st = _clamp01((py - 0.26) / 0.55)
-                sr = _lerp(255.0, 238.0, st)
-                sg = _lerp(255.0, 243.0, st)
-                sb = _lerp(255.0, 249.0, st)
-                r, g, b, a = _over(r, g, b, a, sr, sg, sb, a_sheet)
-
-            # 4. Ledger lines (optical-size adapted for 16px/24px vs larger icons)
-            if compact:
-                d_l1 = _sd_round_box(px, py, 0.50, 0.49, 0.155, 0.038, 0.036)
-                a_l1 = _clamp01(0.5 - d_l1 * size)
-                if a_l1 > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 24.0, 84.0, 180.0, a_l1)
-
-                d_l2 = _sd_round_box(px, py, 0.455, 0.64, 0.110, 0.036, 0.034)
-                a_l2 = _clamp01(0.5 - d_l2 * size)
-                if a_l2 > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 92.0, 110.0, 138.0, a_l2)
-            else:
-                d_l1 = _sd_round_box(px, py, 0.50, 0.455, 0.160, 0.028, 0.028)
-                a_l1 = _clamp01(0.5 - d_l1 * size)
-                if a_l1 > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 24.0, 84.0, 180.0, a_l1)
-
-                d_l2 = _sd_round_box(px, py, 0.482, 0.570, 0.142, 0.025, 0.025)
-                a_l2 = _clamp01(0.5 - d_l2 * size)
-                if a_l2 > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 71.0, 85.0, 105.0, a_l2)
-
-                d_l3 = _sd_round_box(px, py, 0.438, 0.682, 0.098, 0.025, 0.025)
-                a_l3 = _clamp01(0.5 - d_l3 * size)
-                if a_l3 > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 148.0, 163.0, 184.0, a_l3)
-
-            # 5. Top clipboard clasp (cobalt collar + bright ice cap + precision detent)
-            d_collar = _sd_round_box(px, py, 0.5, 0.262, 0.142, 0.062, 0.048)
-            a_collar = _clamp01(0.5 - d_collar * size)
-            if a_collar > 0.0:
-                r, g, b, a = _over(r, g, b, a, 22.0, 72.0, 158.0, a_collar)
-
-            d_clasp = _sd_round_box(px, py, 0.5, 0.258, 0.114, 0.042, 0.034)
-            a_clasp = _clamp01(0.5 - d_clasp * size)
-            if a_clasp > 0.0:
-                ct = _clamp01((py - 0.215) / 0.085)
-                cr = _lerp(255.0, 226.0, ct)
-                cg = _lerp(255.0, 234.0, ct)
-                cb = _lerp(255.0, 246.0, ct)
-                r, g, b, a = _over(r, g, b, a, cr, cg, cb, a_clasp)
-
-            if show_detent:
-                d_det = _sd_round_box(px, py, 0.5, 0.258, 0.042, 0.013, 0.013)
-                a_det = _clamp01(0.5 - d_det * size)
-                if a_det > 0.0:
-                    r, g, b, a = _over(r, g, b, a, 24.0, 84.0, 180.0, a_det)
-
-            raw.extend(
-                (
-                    int(round(_clamp01(r / 255.0) * 255.0)),
-                    int(round(_clamp01(g / 255.0) * 255.0)),
-                    int(round(_clamp01(b / 255.0) * 255.0)),
-                    int(round(_clamp01(a) * 255.0)),
-                )
+    pos = 8
+    width = height = 0
+    bit_depth = color_type = interlace = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(
+                ">IIBBBBB", chunk
             )
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
 
-    def _chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+    if bit_depth != 8 or color_type != 6 or interlace != 0:
+        raise ValueError(
+            f"unsupported PNG format in {path}: bit_depth={bit_depth}, color_type={color_type}, interlace={interlace}"
+        )
 
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    raw = zlib.decompress(bytes(idat))
+    bpp = 4
+    stride = width * bpp
+    out = bytearray(width * height * bpp)
+
+    src_pos = 0
+    for y in range(height):
+        flt = raw[src_pos]
+        src_pos += 1
+        row_start = y * stride
+        prev_start = (y - 1) * stride
+        for x in range(stride):
+            v = raw[src_pos + x]
+            a = out[row_start + x - bpp] if x >= bpp else 0
+            b = out[prev_start + x] if y > 0 else 0
+            c = out[prev_start + x - bpp] if (y > 0 and x >= bpp) else 0
+            if flt == 0:
+                recon = v
+            elif flt == 1:
+                recon = (v + a) & 0xFF
+            elif flt == 2:
+                recon = (v + b) & 0xFF
+            elif flt == 3:
+                recon = (v + ((a + b) >> 1)) & 0xFF
+            elif flt == 4:
+                recon = (v + _paeth(a, b, c)) & 0xFF
+            else:
+                raise ValueError(f"unsupported PNG filter {flt}")
+            out[row_start + x] = recon
+        src_pos += stride
+
+    return width, height, out
+
+
+def encode_rgba_png(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """Encode an 8-bit RGBA buffer into a standard PNG byte string."""
+    stride = width * 4
+    raw = bytearray((stride + 1) * height)
+    dst = 0
+    for y in range(height):
+        raw[dst] = 0
+        dst += 1
+        src = y * stride
+        raw[dst : dst + stride] = rgba[src : src + stride]
+        dst += stride
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _chunk(b"IHDR", ihdr)
@@ -195,7 +125,91 @@ def render_png_bytes(size: int) -> bytes:
     )
 
 
-def write_ico(path: str, cache: dict[int, bytes]) -> None:
+def crop_rgba(
+    rgba: bytearray, w: int, h: int, inset: int
+) -> tuple[int, int, bytearray]:
+    """Symmetrically trims `inset` pixels from all 4 sides of an RGBA image."""
+    if inset <= 0 or inset * 2 >= min(w, h):
+        return w, h, rgba
+    nw = w - inset * 2
+    nh = h - inset * 2
+    out = bytearray(nw * nh * 4)
+    for y in range(nh):
+        s_off = ((y + inset) * w + inset) * 4
+        d_off = y * nw * 4
+        out[d_off : d_off + nw * 4] = rgba[s_off : s_off + nw * 4]
+    return nw, nh, out
+
+
+def resize_area_rgba(
+    src: bytearray, sw: int, sh: int, dw: int, dh: int
+) -> bytearray:
+    """Premultiplied-alpha area-box downsampler for ultra-clean anti-aliased icons."""
+    if sw == dw and sh == dh:
+        return bytearray(src)
+
+    out = bytearray(dw * dh * 4)
+    scale_x = sw / dw
+    scale_y = sh / dh
+
+    for dy in range(dh):
+        sy0 = dy * scale_y
+        sy1 = (dy + 1) * scale_y
+        iy0 = int(sy0)
+        iy1 = min(sh - 1, int(sy1))
+        for dx in range(dw):
+            sx0 = dx * scale_x
+            sx1 = (dx + 1) * scale_x
+            ix0 = int(sx0)
+            ix1 = min(sw - 1, int(sx1))
+
+            acc_r = acc_g = acc_b = acc_a = acc_w = 0.0
+            for sy in range(iy0, iy1 + 1):
+                wy = min(sy + 1.0, sy1) - max(float(sy), sy0)
+                if wy <= 0.0:
+                    continue
+                row_off = sy * sw * 4
+                for sx in range(ix0, ix1 + 1):
+                    wx = min(sx + 1.0, sx1) - max(float(sx), sx0)
+                    if wx <= 0.0:
+                        continue
+                    w = wx * wy
+                    idx = row_off + sx * 4
+                    a = src[idx + 3] / 255.0
+                    wa = w * a
+                    acc_r += src[idx] * wa
+                    acc_g += src[idx + 1] * wa
+                    acc_b += src[idx + 2] * wa
+                    acc_a += wa
+                    acc_w += w
+
+            d_idx = (dy * dw + dx) * 4
+            if acc_w > 0.0 and acc_a > 1e-6:
+                out_a = acc_a / acc_w
+                inv_a = 1.0 / acc_a
+                out[d_idx] = min(255, max(0, int(round(acc_r * inv_a))))
+                out[d_idx + 1] = min(255, max(0, int(round(acc_g * inv_a))))
+                out[d_idx + 2] = min(255, max(0, int(round(acc_b * inv_a))))
+                out[d_idx + 3] = min(255, max(0, int(round(out_a * 255.0))))
+
+    return out
+
+
+def render_size_png(
+    src_rgba: bytearray, sw: int, sh: int, target_size: int, tight_margin: bool = False
+) -> bytes:
+    """Resizes master RGBA icon to `target_size x target_size` PNG bytes."""
+    if tight_margin and target_size <= 48:
+        # Trim ~4.5% outer margin on tiny Windows ICO frames so 16-48px taskbar/Explorer icons fill boldly.
+        inset = int(round(min(sw, sh) * 0.045))
+        cw, ch, cropped = crop_rgba(src_rgba, sw, sh, inset)
+        resized = resize_area_rgba(cropped, cw, ch, target_size, target_size)
+    else:
+        resized = resize_area_rgba(src_rgba, sw, sh, target_size, target_size)
+    return encode_rgba_png(target_size, target_size, resized)
+
+
+def write_ico(path: str, src_rgba: bytearray, sw: int, sh: int) -> None:
     """Write a multi-resolution Windows .ico file (PNG-in-ICO, 32-bit RGBA)."""
     parent = os.path.dirname(path)
     if parent:
@@ -203,9 +217,8 @@ def write_ico(path: str, cache: dict[int, bytes]) -> None:
 
     frames = []
     for sz in ICO_SIZES:
-        if sz not in cache:
-            cache[sz] = render_png_bytes(sz)
-        frames.append((sz, cache[sz]))
+        png = render_size_png(src_rgba, sw, sh, sz, tight_margin=True)
+        frames.append((sz, png))
 
     header = struct.pack("<HHH", 0, 1, len(frames))
     directory = bytearray()
@@ -222,20 +235,22 @@ def write_ico(path: str, cache: dict[int, bytes]) -> None:
             f.write(png)
 
 
-def write_iconset(out_dir: str, cache: dict[int, bytes]) -> None:
+def write_iconset(out_dir: str, src_rgba: bytearray, sw: int, sh: int) -> None:
     """Write a macOS .iconset directory suitable for `iconutil -c icns`."""
     os.makedirs(out_dir, exist_ok=True)
+    cache: dict[int, bytes] = {}
     for filename, sz in ICONSET_SPECS:
         if sz not in cache:
-            cache[sz] = render_png_bytes(sz)
+            cache[sz] = render_size_png(src_rgba, sw, sh, sz, tight_margin=False)
         with open(os.path.join(out_dir, filename), "wb") as f:
             f.write(cache[sz])
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate Snipark Windows .ico and/or macOS .iconset icons."
+        description="Generate Snipark Windows .ico and/or macOS .iconset icons from assets/Snipark.png."
     )
+    parser.add_argument("--source", default=DEFAULT_SOURCE, help="Path to 1024x1024 master RGBA PNG")
     parser.add_argument("--ico", help="Output path for multi-size Windows .ico file")
     parser.add_argument("--iconset", help="Output directory for macOS .iconset PNGs")
     args = parser.parse_args()
@@ -243,11 +258,11 @@ def main() -> None:
     if not args.ico and not args.iconset:
         parser.error("specify at least one of --ico or --iconset")
 
-    cache: dict[int, bytes] = {}
+    sw, sh, src_rgba = decode_rgba_png(args.source)
     if args.ico:
-        write_ico(args.ico, cache)
+        write_ico(args.ico, src_rgba, sw, sh)
     if args.iconset:
-        write_iconset(args.iconset, cache)
+        write_iconset(args.iconset, src_rgba, sw, sh)
 
 
 if __name__ == "__main__":

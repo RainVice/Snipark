@@ -426,6 +426,9 @@ impl AppConfigStore {
             AppError::Storage(StorageError::EntryLocked(_)) => {
                 t(self.locale, TextKey::ErrEntryLockedDelete).to_string()
             }
+            AppError::Translation(te) => {
+                crate::shared::translation::format_translation_error(te, self.locale).0
+            }
             other => t_args(
                 self.locale,
                 TextKey::ErrActionFailed,

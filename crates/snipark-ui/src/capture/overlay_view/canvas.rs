@@ -5,7 +5,7 @@ use gpui::{
     ObjectFit, PathBuilder, Render, SharedString, Window, canvas, div, img, point, prelude::*, px,
     rgb, rgba,
 };
-use snipark_capture::{AnnotationHandle, AnnotationKind, AnnotationTool, MosaicMode};
+use snipark_capture::{AnnotationHandle, AnnotationKind};
 use snipark_domain::{GlassEngine, Rect, ThemeMode};
 use snipark_i18n::{TextKey, t};
 
@@ -131,15 +131,15 @@ impl Render for CaptureOverlayView {
         let shape_filled = s.shape_filled;
         let spotlight_ellipse = s.spotlight_ellipse;
         let mosaic_mode = s.mosaic_mode;
+        let blur_smart_mode = s.blur_smart_mode;
+        let redact_smart_mode = s.redact_smart_mode;
+        let smart_redact_active = s.is_smart_redact_active();
         let smart_mosaic_loading = s.smart_mosaic_loading;
         let smart_mosaic_total = s.smart_mosaic_boxes.len();
         let smart_mosaic_sensitive_total = s.total_sensitive_count();
         let smart_mosaic_sensitive_unredacted = s.unredacted_sensitive_count();
         let hovered_smart_box = s.hovered_smart_box;
-        let show_smart_boxes = annot_mode
-            && active_tool == AnnotationTool::Mosaic
-            && mosaic_mode == MosaicMode::Smart
-            && !is_dragging;
+        let show_smart_boxes = smart_redact_active && !is_dragging;
         let smart_boxes_for_paint: Vec<(Rect, bool, bool, bool)> = if show_smart_boxes {
             s.smart_mosaic_boxes
                 .iter()
@@ -1128,6 +1128,9 @@ impl Render for CaptureOverlayView {
             shape_filled,
             spotlight_ellipse,
             mosaic_mode,
+            blur_smart_mode,
+            redact_smart_mode,
+            smart_redact_active,
             smart_mosaic_loading,
             smart_mosaic_total,
             smart_mosaic_sensitive_total,

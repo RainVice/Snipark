@@ -19,8 +19,8 @@ use snipark_i18n::{TextKey, t, t_args};
 
 use crate::clipboard::workspace::{
     BubbleAnimPhase, JsonPreviewMode, WorkspaceModel, clear_bubble_state,
-    close_panel_and_preview_from, match_panel_shortcut, request_open_settings_at,
-    schedule_dual_window_blur_check, spawn_idle_memory_trim,
+    close_panel_and_preview_from, match_panel_shortcut, request_open_ocr_window,
+    request_open_settings_at, schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
@@ -38,7 +38,8 @@ use crate::shared::translation::{
     localized_provider_name, render_provider_switcher_bar, render_target_lang_switcher_bar,
 };
 use crate::shared::ui_kit::{
-    SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
+    SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, simple_tooltip,
+    solid_button, subtle_button,
 };
 
 const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
@@ -604,7 +605,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
             let prov_name = localized_provider_name(provider, locale);
             let domain = provider.display_domain();
             div()
+                .id("preview-trans-consent-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -687,7 +691,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
             let ws_go = workspace.clone();
             let ws_cancel = workspace.clone();
             div()
+                .id("preview-trans-sensitive-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -756,7 +763,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
             let ws_cancel = workspace.clone();
             let lang_label = localized_lang_name(&target_lang_code, locale);
             div()
+                .id("preview-trans-loading-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -1028,7 +1038,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
             let needs_settings =
                 !retryable && message == t(locale, TextKey::PreviewTranslateNotConfigured);
             div()
+                .id("preview-trans-error-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -1121,32 +1134,44 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
                 )
                 .into_any_element()
         }
-        TranslationViewState::Idle => render_original_entry_content(
-            &entry,
-            &PreviewBodyProps {
-                workspace,
-                theme,
-                glass,
-                capture_excluded,
-                shadow_pad_logical,
-                locale,
-                hide_preview,
-                selected: None,
-                translation_state: TranslationViewState::Idle,
-                target_language,
-                seg_drag: switcher_ctx.drag_state,
-                force_load_id,
-                data_dir,
-                scroll_handle,
-                cached_file_exists,
-                cached_image_exists,
-                json_preview_mode,
-            },
-        ),
+        TranslationViewState::Idle => {
+            let has_open_ocr_window = workspace
+                .read(cx)
+                .host_callbacks
+                .on_open_ocr_window_entry
+                .is_some();
+            render_original_entry_content(
+                &entry,
+                has_open_ocr_window,
+                &PreviewBodyProps {
+                    workspace,
+                    theme,
+                    glass,
+                    capture_excluded,
+                    shadow_pad_logical,
+                    locale,
+                    hide_preview,
+                    selected: None,
+                    translation_state: TranslationViewState::Idle,
+                    target_language,
+                    seg_drag: switcher_ctx.drag_state,
+                    force_load_id,
+                    data_dir,
+                    scroll_handle,
+                    cached_file_exists,
+                    cached_image_exists,
+                    json_preview_mode,
+                },
+            )
+        }
     }
 }
 
-fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) -> AnyElement {
+fn render_original_entry_content(
+    entry: &Entry,
+    has_open_ocr_window: bool,
+    props: &PreviewBodyProps<'_>,
+) -> AnyElement {
     let theme = props.theme;
     let locale = props.locale;
     let workspace = props.workspace.clone();
@@ -1242,6 +1267,7 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let has_ocr = ocr_preview.is_some();
 
             let mut container = div()
                 .flex_1()
@@ -1257,7 +1283,8 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                     div()
                         .flex_1()
                         .min_w_0()
-                        .min_h_0()
+                        .min_h(if has_ocr { px(88.0) } else { px(0.0) })
+                        .when(has_ocr, |el| el.max_h(px(192.0)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1279,24 +1306,30 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
             if let Some(ocr_txt) = ocr_preview {
                 let ws_copy = workspace.clone();
                 let ws_trans = workspace.clone();
+                let ws_expand = workspace.clone();
                 let id_copy = entry.id.clone();
                 let id_trans = entry.id.clone();
+                let id_expand = entry.id.clone();
+                let ocr_txt_expand = ocr_txt.clone();
                 container = container.child(
                     div()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_h(px(120.0))
                         .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .rounded(px(RADIUS_IMAGE_INNER))
                         .bg(theme.input_bg)
                         .border_1()
                         .border_color(theme.divider)
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1374,20 +1407,61 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                                                     theme.text_on_accent,
                                                 ))
                                                 .child(t(locale, TextKey::CmdTranslateOcrText)),
-                                        ),
+                                        )
+                                        .when(has_open_ocr_window, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("preview-ocr-expand-btn")
+                                                    .cursor_pointer()
+                                                    .w(px(22.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chip_bg)
+                                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .tooltip(move |_, cx| {
+                                                        simple_tooltip(
+                                                            t(
+                                                                locale,
+                                                                TextKey::PreviewOpenOcrWindow,
+                                                            ),
+                                                            theme,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            request_open_ocr_window(
+                                                                &ws_expand,
+                                                                id_expand.clone(),
+                                                                ocr_txt_expand.clone(),
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )
+                                                    .child(icon(
+                                                        Icon::Maximize,
+                                                        10.5,
+                                                        theme.text_secondary,
+                                                    )),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
                             div()
                                 .id("preview-image-ocr-text")
-                                .flex()
-                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
                                 .min_w_0()
-                                .flex_shrink_0()
-                                .max_h(px(54.0))
                                 .overflow_y_scroll()
-                                .text_size(px(11.5))
-                                .line_height(px(16.5))
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
                                 .text_color(theme.text_secondary)
                                 .child(ocr_txt),
                         ),

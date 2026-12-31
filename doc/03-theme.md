@@ -26,4 +26,6 @@
 
 * **共享液态玻璃控件底层（`shared/glass_controls.rs`）与截图/长截图/贴图/OCR 窗全线 Tahoe 液态玻璃（D33–D35 / D51–D52）：** 所有窄高悬浮工具岛使用设置窗同源 `render_frosted_dock_glass_bgra`（经无泄漏 `CachedDockGlass` / `resolve_dock_glass_surface` 缓存管理），独立 OCR/翻译结果窗采用主面板同源实时穿透 `RealtimeGlassProfile::FloatingPanel`（`RADIUS_PANEL = 22px` + 通透玻璃内卡片）；并统一复用 `GlassControlPalette`、`glass_resting_pill`、`render_glass_segmented_control` + `SegmentedDragController`（用于翻译引擎与目标语言双可拖拽 Snell 光学液态玻璃分段控件，松手才提交防中途重复请求）、`glass_action_button`（`Glass` / `Accent` 液态玻璃胶囊按钮）、`glass_drag_capsule_layer`、`glass_snell_droplet_layer`、`glass_slider_visual` 与 `StripLensSession`。在 Windows 上拖拽截图 8 槽工具轨道、属性分段药丸与粗细滑块时，统一执行 2 帧去药丸实拍（`capture_excluded = false`，0 `DwmFlush` 闪烁），渲染 `center_magnify = false`（中心严格 `1.00×` 零放大镜缩放、外缘保留真实 Snell 弯曲折射 + RGB 色散 + Fresnel 高光弧 + 底部内焦散）的顶层水滴，滑块轨道由上下净磨砂像素重建沟槽底色杜绝向左回拖残影。选区外阴影预览采用严格空心外投 `synthesize_exterior_selection_shadow`（选区内部 `alpha == 0` 绝不内渗）；贴图窗口外扩 `14px` 透明外边距（`PIN_SHADOW_PAD`）绘制双层悬浮阴影与深外框/浅内框双对比细描边，白底黑底均清晰分层且保持选区 1:1 像素对齐。
 
+* **品牌应用图标与托盘徽标（D53）：** 应用主图标（`assets/Snipark.png` → 纯 Python 标准库 `scripts/gen_icons.py` 导出 Windows 16–256px 多尺寸 `assets/Snipark.ico` 与 macOS 16–1024px `AppIcon.icns`）与 32×32 超采样系统托盘图标（`snipark-platform::icon::tray_icon_rgba`）统一升级为「浅冰蓝连续超椭圆底 + 微倾钴蓝圆角卡 + 珊瑚红极简回形针」单主体品牌标（暂停监听自动切换低饱和灰蓝态），兼顾浅深色任务栏与 Dock 全尺寸辨识度。
+
 * 视觉验收保留双主题与双语言（简体中文、英文）截图，包含长分类名、混合中英文、超长链接、图片、译文、窄屏和高缩放。测试只使用合成数据。

@@ -13,7 +13,7 @@ use gpui::{
 };
 use snipark_capture::{
     AnnotationDocument, AnnotationTool, ClickRipple, DEFAULT_PALETTE, DisplaySnapshot,
-    GifStreamEncoder, MIN_FREE_DISK_BYTES, OcrEnginePort, OcrError, OcrModelInstallState,
+    GifStreamEncoder, MIN_FREE_DISK_BYTES, OcrEnginePort, OcrError, OcrLine, OcrModelInstallState,
     OcrModelManagerPort, OcrResult, PermissionState, PinClipboardContent, PinContent, PinId,
     PinItemState, PixelBuffer, PixelRect, RecordingControl, RecordingPhase, RecordingSessionConfig,
     RecordingStopReason, RecordingSummary, RgbaColor, SaveFileDialogPort, ScreenCapturePort,
@@ -960,6 +960,50 @@ impl CaptureCoordinator {
         close_overlays: bool,
         cx: &mut Context<Self>,
     ) {
+        self.open_ocr_window_impl(image, source_ref, None, auto_translate, close_overlays, cx);
+    }
+
+    /// Opens the standalone Liquid Glass OCR Studio window pre-populated with already-recognized
+    /// clipboard `ocr_text` so expanding from the Clipboard Preview Bubble is instant (zero re-OCR).
+    pub fn open_ocr_window_with_cached_text(
+        &mut self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        cached_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = cached_text.trim().to_string();
+        let initial_ocr = if trimmed.is_empty() {
+            None
+        } else {
+            let lines = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| OcrLine {
+                    text: line.to_string(),
+                    bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+                    words: Vec::new(),
+                })
+                .collect();
+            Some(OcrResult {
+                engine_id: "cached".to_string(),
+                lines,
+                full_text: trimmed,
+            })
+        };
+        self.open_ocr_window_impl(image, source_ref, initial_ocr, false, false, cx);
+    }
+
+    fn open_ocr_window_impl(
+        &mut self,
+        image: PixelBuffer,
+        source_ref: Option<(EntryId, u64)>,
+        initial_ocr: Option<OcrResult>,
+        auto_translate: bool,
+        close_overlays: bool,
+        cx: &mut Context<Self>,
+    ) {
         let extra_exclude: Vec<usize> = if close_overlays {
             self.overlays
                 .iter()
@@ -994,6 +1038,7 @@ impl CaptureCoordinator {
 
         self.ocr_window_epoch = self.ocr_window_epoch.wrapping_add(1);
         let expected_epoch = self.ocr_window_epoch;
+        let should_spawn_ocr = initial_ocr.is_none();
         let source_arc = Arc::new(image.clone());
         let win_rect = layout.win_rect;
         let bounds = Bounds {
@@ -1051,6 +1096,7 @@ impl CaptureCoordinator {
                         locale,
                         theme_mode,
                         glass,
+                        initial_ocr,
                     },
                     window,
                     cx,
@@ -1114,7 +1160,9 @@ impl CaptureCoordinator {
         })
         .detach();
 
-        self.spawn_ocr_for_window(image, source_ref, auto_translate, expected_epoch, cx);
+        if should_spawn_ocr {
+            self.spawn_ocr_for_window(image, source_ref, auto_translate, expected_epoch, cx);
+        }
     }
 
     pub(crate) fn rerun_active_ocr_window(

@@ -122,6 +122,7 @@ pub struct OcrWindowConfig {
     pub locale: ResolvedLocale,
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
+    pub initial_ocr: Option<OcrResult>,
 }
 
 /// Standalone real-time Liquid Glass OCR & Translation window matching Snipark's `MainPanelView`
@@ -214,6 +215,7 @@ impl OcrResultWindowView {
             None
         };
 
+        let has_initial_ocr = config.initial_ocr.is_some();
         let mut view = Self {
             coordinator: config.coordinator,
             source_image: config.source_image,
@@ -234,9 +236,9 @@ impl OcrResultWindowView {
             focus_handle: cx.focus_handle(),
             seg_drag,
             img_zoom: 1.0,
-            ocr_loading: true,
-            ocr_revision: 0,
-            ocr_result: None,
+            ocr_loading: !has_initial_ocr,
+            ocr_revision: u64::from(has_initial_ocr),
+            ocr_result: config.initial_ocr,
             ocr_error: None,
             copied_flash: false,
             translation_state: InlineTranslationState::Idle,

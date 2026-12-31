@@ -54,6 +54,9 @@ pub(super) struct OverlayDockSnapshot {
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
     pub mosaic_mode: MosaicMode,
+    pub blur_smart_mode: bool,
+    pub redact_smart_mode: bool,
+    pub smart_redact_active: bool,
     pub smart_mosaic_loading: bool,
     pub smart_mosaic_total: usize,
     pub smart_mosaic_sensitive_total: usize,
@@ -966,9 +969,7 @@ impl CaptureOverlayView {
                             s.selection.toggle_display_or_all(dp);
                             s.invalidate_smart_mosaic();
                             cx.notify();
-                            s.annot_mode
-                                && s.active_tool == AnnotationTool::Mosaic
-                                && s.mosaic_mode == MosaicMode::Smart
+                            s.is_smart_redact_active()
                         });
                         if trigger_smart {
                             v.ensure_smart_mosaic_detected(cx);
@@ -1196,6 +1197,22 @@ impl CaptureOverlayView {
                     ],
                     snap.mosaic_mode.index(),
                 )),
+                AnnotationTool::Blur => Some((
+                    "blur-mode",
+                    vec![
+                        t(locale, TextKey::CaptureMosaicRect),
+                        t(locale, TextKey::CaptureMosaicSmart),
+                    ],
+                    usize::from(snap.blur_smart_mode),
+                )),
+                AnnotationTool::SolidRedact => Some((
+                    "redact-mode",
+                    vec![
+                        t(locale, TextKey::CaptureMosaicRect),
+                        t(locale, TextKey::CaptureMosaicSmart),
+                    ],
+                    usize::from(snap.redact_smart_mode),
+                )),
                 AnnotationTool::Magnifier => Some((
                     "mag-zoom",
                     vec!["2×", "3×", "4×"],
@@ -1209,42 +1226,41 @@ impl CaptureOverlayView {
                 )),
                 _ => None,
             };
-            let smart_pill: Option<(String, bool, bool)> =
-                if active_tool == AnnotationTool::Mosaic && snap.mosaic_mode == MosaicMode::Smart {
-                    if snap.smart_mosaic_loading {
-                        Some((
-                            t(locale, TextKey::CaptureMosaicDetecting).to_string(),
-                            false,
-                            false,
-                        ))
-                    } else if snap.smart_mosaic_sensitive_unredacted > 0 {
-                        Some((
-                            t_args(
-                                locale,
-                                TextKey::CaptureMosaicRedactSensitive,
-                                &[("count", &snap.smart_mosaic_sensitive_unredacted.to_string())],
-                            ),
-                            true,
-                            false,
-                        ))
-                    } else if snap.smart_mosaic_sensitive_total > 0 {
-                        Some((
-                            t(locale, TextKey::CaptureMosaicAllSensitiveDone).to_string(),
-                            false,
-                            true,
-                        ))
-                    } else if snap.smart_mosaic_total == 0 {
-                        Some((
-                            t(locale, TextKey::CaptureMosaicNoText).to_string(),
-                            false,
-                            false,
-                        ))
-                    } else {
-                        None
-                    }
+            let smart_pill: Option<(String, bool, bool)> = if snap.smart_redact_active {
+                if snap.smart_mosaic_loading {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicDetecting).to_string(),
+                        false,
+                        false,
+                    ))
+                } else if snap.smart_mosaic_sensitive_unredacted > 0 {
+                    Some((
+                        t_args(
+                            locale,
+                            TextKey::CaptureMosaicRedactSensitive,
+                            &[("count", &snap.smart_mosaic_sensitive_unredacted.to_string())],
+                        ),
+                        true,
+                        false,
+                    ))
+                } else if snap.smart_mosaic_sensitive_total > 0 {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicAllSensitiveDone).to_string(),
+                        false,
+                        true,
+                    ))
+                } else if snap.smart_mosaic_total == 0 {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicNoText).to_string(),
+                        false,
+                        false,
+                    ))
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
             let smart_pill_w = smart_pill
                 .as_ref()
                 .map(|(txt, _, _)| {
@@ -1504,7 +1520,7 @@ impl CaptureOverlayView {
                     let rects_c = rects.clone();
                     seg_items = seg_items.child(
                         div()
-                            .id(("cap-seg-opt", idx + (seg_id.len() * 16)))
+                            .id(SharedString::from(format!("cap-seg-opt-{seg_id}-{idx}")))
                             .w(px(seg_slot_w))
                             .h(px(24.0))
                             .rounded_full()

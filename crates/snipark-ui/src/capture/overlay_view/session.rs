@@ -14,7 +14,8 @@ use snipark_domain::{CaptureSettings, EntryId, GlassSettings, Rect, ResolvedLoca
 use snipark_i18n::{TextKey, t};
 
 use crate::capture::shared_annotation::{
-    DraftAnnotationParams, build_draft_annotation_item, mosaic_block_size_for_stroke,
+    DraftAnnotationParams, blur_radius_for_stroke, build_draft_annotation_item,
+    mosaic_block_size_for_stroke,
 };
 use crate::shared::glass_controls::StripLensSession;
 
@@ -206,6 +207,8 @@ pub struct CaptureSessionState {
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
     pub mosaic_mode: MosaicMode,
+    pub blur_smart_mode: bool,
+    pub redact_smart_mode: bool,
     pub magnifier_zoom: f32,
     pub group_last_tool: [AnnotationTool; 8],
     pub open_tool_dropdown: Option<AnnotationToolGroup>,
@@ -330,6 +333,8 @@ impl CaptureSessionState {
             shape_filled: false,
             spotlight_ellipse: false,
             mosaic_mode: MosaicMode::Rect,
+            blur_smart_mode: false,
+            redact_smart_mode: false,
             magnifier_zoom: 2.0,
             group_last_tool,
             open_tool_dropdown: None,
@@ -762,8 +767,68 @@ impl CaptureSessionState {
             .count()
     }
 
-    /// Toggles a Smart Mosaic candidate box: clicking an unredacted box adds a standard
-    /// `AnnotationKind::Mosaic` with crisp padding; clicking a redacted box removes it.
+    pub fn is_smart_redact_active(&self) -> bool {
+        self.annot_mode
+            && matches!(
+                (
+                    self.active_tool,
+                    self.mosaic_mode,
+                    self.blur_smart_mode,
+                    self.redact_smart_mode,
+                ),
+                (AnnotationTool::Mosaic, MosaicMode::Smart, _, _)
+                    | (AnnotationTool::Blur, _, true, _)
+                    | (AnnotationTool::SolidRedact, _, _, true)
+            )
+    }
+
+    fn build_smart_redact_kind(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        sx: f32,
+    ) -> (f32, AnnotationKind) {
+        match self.active_tool {
+            AnnotationTool::Blur => {
+                let stroke = self.tool_sizes.get(AnnotationTool::Blur);
+                let radius = blur_radius_for_stroke(stroke, sx);
+                (
+                    stroke * sx,
+                    AnnotationKind::Blur {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        radius,
+                    },
+                )
+            }
+            AnnotationTool::SolidRedact => {
+                let stroke = self.tool_sizes.get(AnnotationTool::SolidRedact);
+                (stroke * sx, AnnotationKind::SolidRedact { x0, y0, x1, y1 })
+            }
+            _ => {
+                let stroke = self.tool_sizes.get(AnnotationTool::Mosaic);
+                let block_size = mosaic_block_size_for_stroke(stroke, sx);
+                (
+                    stroke * sx,
+                    AnnotationKind::Mosaic {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        block_size,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Toggles a Smart Redact candidate box: clicking an unredacted box adds the active redaction
+    /// annotation (`Mosaic`, `Blur`, or `SolidRedact`) with crisp padding; clicking a redacted box
+    /// removes it.
     pub fn toggle_smart_mosaic_box(&mut self, box_idx: usize, scale_px: f32) -> bool {
         let Some(sel) = self.selection.rect else {
             return false;
@@ -786,24 +851,16 @@ impl CaptureSessionState {
             sel.height as f32,
             3.0 * sx,
         );
-        let stroke = self.tool_sizes.get(AnnotationTool::Mosaic);
-        let block_size = mosaic_block_size_for_stroke(stroke, sx);
-        let id = self.annotations.add_item(
-            self.active_color,
-            stroke * sx,
-            AnnotationKind::Mosaic {
-                x0,
-                y0,
-                x1,
-                y1,
-                block_size,
-            },
-        );
+        let (stroke_px, kind) = self.build_smart_redact_kind(x0, y0, x1, y1, sx);
+        let id = self
+            .annotations
+            .add_item(self.active_color, stroke_px, kind);
         self.smart_mosaic_links.insert(box_idx, id);
         true
     }
 
-    /// Batch-redacts every unredacted sensitive candidate box under a single Undo checkpoint.
+    /// Batch-redacts every unredacted sensitive candidate box using the active redaction tool
+    /// (`Mosaic`, `Blur`, or `SolidRedact`) under a single Undo checkpoint.
     pub fn redact_all_sensitive_boxes(&mut self, scale_px: f32) -> usize {
         let Some(sel) = self.selection.rect else {
             return 0;
@@ -820,8 +877,6 @@ impl CaptureSessionState {
         }
         self.annotations.checkpoint();
         let sx = scale_px.max(1.0);
-        let stroke = self.tool_sizes.get(AnnotationTool::Mosaic);
-        let block_size = mosaic_block_size_for_stroke(stroke, sx);
         let mut count = 0usize;
         for (idx, bounds_local) in targets {
             let (x0, y0, x1, y1) = padded_mosaic_rect_virtual(
@@ -832,17 +887,10 @@ impl CaptureSessionState {
                 sel.height as f32,
                 3.0 * sx,
             );
-            let id = self.annotations.add_item_without_checkpoint(
-                self.active_color,
-                stroke * sx,
-                AnnotationKind::Mosaic {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    block_size,
-                },
-            );
+            let (stroke_px, kind) = self.build_smart_redact_kind(x0, y0, x1, y1, sx);
+            let id =
+                self.annotations
+                    .add_item_without_checkpoint(self.active_color, stroke_px, kind);
             self.smart_mosaic_links.insert(idx, id);
             count += 1;
         }

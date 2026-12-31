@@ -384,7 +384,23 @@ impl CaptureOverlayView {
                         "spot-shape" => s.spotlight_ellipse = idx == 1,
                         "mosaic-mode" => {
                             s.mosaic_mode = MosaicMode::from_index(idx);
-                            if s.mosaic_mode != MosaicMode::Smart {
+                            if !s.is_smart_redact_active() {
+                                s.hovered_smart_box = None;
+                            } else {
+                                start_smart = true;
+                            }
+                        }
+                        "blur-mode" => {
+                            s.blur_smart_mode = idx == 1;
+                            if !s.is_smart_redact_active() {
+                                s.hovered_smart_box = None;
+                            } else {
+                                start_smart = true;
+                            }
+                        }
+                        "redact-mode" => {
+                            s.redact_smart_mode = idx == 1;
+                            if !s.is_smart_redact_active() {
                                 s.hovered_smart_box = None;
                             } else {
                                 start_smart = true;
@@ -689,8 +705,8 @@ impl CaptureOverlayView {
                             Some(String::new())
                         }
                     }
-                    AnnotationTool::Mosaic => {
-                        if s.mosaic_mode == MosaicMode::Smart
+                    AnnotationTool::Mosaic | AnnotationTool::Blur | AnnotationTool::SolidRedact => {
+                        if s.is_smart_redact_active()
                             && let Some(sel) = s.selection.rect
                         {
                             let lx = px_x - sel.x as f32;
@@ -795,9 +811,7 @@ impl CaptureOverlayView {
                         s.last_wheel_checkpoint_id = None;
                         changed = true;
                     }
-                    let next_smart_hover = if s.annot_mode
-                        && s.active_tool == AnnotationTool::Mosaic
-                        && s.mosaic_mode == MosaicMode::Smart
+                    let next_smart_hover = if s.is_smart_redact_active()
                         && let Some(sel) = s.selection.rect
                     {
                         hit_test_smart_box(
@@ -976,9 +990,7 @@ impl CaptureOverlayView {
                     if s.selection.rect != s.smart_mosaic_rect {
                         s.invalidate_smart_mosaic();
                     }
-                    let want_smart = s.annot_mode
-                        && s.active_tool == AnnotationTool::Mosaic
-                        && s.mosaic_mode == MosaicMode::Smart
+                    let want_smart = s.is_smart_redact_active()
                         && s.selection.rect.is_some_and(|r| !r.is_empty());
                     cx.notify();
                     (
@@ -1087,9 +1099,7 @@ impl CaptureOverlayView {
                     s.selection.toggle_display_or_all(disp_phys);
                     s.invalidate_smart_mosaic();
                     cx.notify();
-                    s.annot_mode
-                        && s.active_tool == AnnotationTool::Mosaic
-                        && s.mosaic_mode == MosaicMode::Smart
+                    s.is_smart_redact_active()
                 });
                 if trigger_smart {
                     self.ensure_smart_mosaic_detected(cx);
@@ -1338,10 +1348,7 @@ impl CaptureOverlayView {
 
     pub(super) fn ensure_smart_mosaic_detected(&mut self, cx: &mut Context<Self>) {
         let req = self.session.update(cx, |s, cx| {
-            if !s.annot_mode
-                || s.active_tool != AnnotationTool::Mosaic
-                || s.mosaic_mode != MosaicMode::Smart
-            {
+            if !s.is_smart_redact_active() {
                 return None;
             }
             let (sel_rect, raw_img) = s.build_raw_selection_image()?;
@@ -1421,11 +1428,12 @@ impl CaptureOverlayView {
             s.group_last_tool[tool.group().index()] = tool;
             s.sync_active_tool_size_from_memory();
             s.open_tool_dropdown = None;
-            if tool != AnnotationTool::Mosaic {
+            let want_smart = s.is_smart_redact_active();
+            if !want_smart {
                 s.hovered_smart_box = None;
             }
             cx.notify();
-            tool == AnnotationTool::Mosaic && s.mosaic_mode == MosaicMode::Smart
+            want_smart
         });
         self.coordinator.update(cx, |c, _| {
             c.last_tool = tool;
@@ -1456,8 +1464,7 @@ impl CaptureOverlayView {
                 } else {
                     Some(group)
                 };
-                let want_smart =
-                    s.active_tool == AnnotationTool::Mosaic && s.mosaic_mode == MosaicMode::Smart;
+                let want_smart = s.is_smart_redact_active();
                 cx.notify();
                 return (Some(s.active_tool), want_smart);
             }
@@ -1468,11 +1475,10 @@ impl CaptureOverlayView {
             s.active_tool = remembered;
             s.sync_active_tool_size_from_memory();
             s.open_tool_dropdown = None;
-            if remembered != AnnotationTool::Mosaic {
+            let want_smart = s.is_smart_redact_active();
+            if !want_smart {
                 s.hovered_smart_box = None;
             }
-            let want_smart =
-                remembered == AnnotationTool::Mosaic && s.mosaic_mode == MosaicMode::Smart;
             cx.notify();
             (Some(remembered), want_smart)
         });

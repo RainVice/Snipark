@@ -231,11 +231,60 @@ pub fn format_translation_error(
             true,
             false,
         ),
-        TranslationError::Timeout
-        | TranslationError::Network(_)
-        | TranslationError::RateLimited
-        | TranslationError::ProviderError { .. }
-        | TranslationError::EmptyResponse => (err.to_string(), false, true),
+        TranslationError::RateLimited => (
+            t(locale, TextKey::PreviewTranslateErrRateLimited).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::Timeout => (
+            t(locale, TextKey::PreviewTranslateErrTimeout).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::EmptyResponse => (
+            t(locale, TextKey::PreviewTranslateErrEmpty).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::Network(detail) => (
+            t_args(
+                locale,
+                TextKey::PreviewTranslateErrNetwork,
+                &[("detail", detail.as_str())],
+            ),
+            false,
+            true,
+        ),
+        TranslationError::ProviderError { status, detail } => {
+            let status_s = status.to_string();
+            let detail_s = if detail.trim().is_empty() {
+                status_s.as_str()
+            } else {
+                detail.as_str()
+            };
+            (
+                t_args(
+                    locale,
+                    TextKey::PreviewTranslateErrProvider,
+                    &[("status", status_s.as_str()), ("detail", detail_s)],
+                ),
+                false,
+                true,
+            )
+        }
+        TranslationError::TextTooLong { actual, limit } => {
+            let actual_s = actual.to_string();
+            let limit_s = limit.to_string();
+            (
+                t_args(
+                    locale,
+                    TextKey::PreviewTranslateErrTooLong,
+                    &[("actual", actual_s.as_str()), ("limit", limit_s.as_str())],
+                ),
+                false,
+                false,
+            )
+        }
         other => (other.to_string(), false, false),
     }
 }
