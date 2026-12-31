@@ -39,6 +39,67 @@ use crate::shared::ui_kit::{
 
 const PIN_DOCK_GLASS_PAD: f32 = 12.0;
 
+/// Transparent outer margin around every Pin Window reserved for floating elevation shadows,
+/// ensuring the pinned content aligns 1:1 with the captured selection rect with zero shadow clipping.
+pub(crate) const PIN_SHADOW_PAD: f32 = 14.0;
+
+/// Expands a logical pin content rect outward by [`PIN_SHADOW_PAD`] on all four sides to form
+/// the outer transparent OS window rect.
+pub(crate) fn pin_outer_window_rect(content: Rect) -> Rect {
+    Rect::new(
+        content.origin.x - PIN_SHADOW_PAD,
+        content.origin.y - PIN_SHADOW_PAD,
+        content.size.width + PIN_SHADOW_PAD * 2.0,
+        content.size.height + PIN_SHADOW_PAD * 2.0,
+    )
+}
+
+/// Resolves the initial logical `(width, height)` for a Pin Window.
+/// When `anchor` is supplied for an image pin whose aspect ratio matches the exported image
+/// (e.g., direct screenshot selection pinning on 1x/1.5x/2x HiDPI monitors), preserves the exact
+/// 1:1 logical selection dimensions instead of inflating by physical DPI or clamping to 720×540.
+pub(crate) fn resolve_pin_base_size(content: &PinContent, anchor: Option<Rect>) -> (f32, f32) {
+    match content {
+        PinContent::Image(buf) => {
+            if let Some(a) = anchor
+                && a.size.width >= 8.0
+                && a.size.height >= 8.0
+                && buf.width > 0
+                && buf.height > 0
+            {
+                let buf_aspect = buf.width as f32 / buf.height as f32;
+                let anchor_aspect = a.size.width / a.size.height;
+                let rel_diff = (buf_aspect - anchor_aspect).abs() / buf_aspect.max(0.01);
+                if rel_diff <= 0.06 {
+                    return (
+                        a.size.width.round().max(48.0),
+                        a.size.height.round().max(36.0),
+                    );
+                }
+            }
+            let max_w = 720.0f32;
+            let max_h = 540.0f32;
+            let mut w = buf.width as f32;
+            let mut h = buf.height as f32;
+            if w > max_w || h > max_h {
+                let s = (max_w / w.max(1.0)).min(max_h / h.max(1.0));
+                w = (w * s).round();
+                h = (h * s).round();
+            }
+            (w.max(64.0), h.max(48.0))
+        }
+        PinContent::Text(t) => {
+            let lines = t.lines().count().clamp(1, 14) as f32;
+            let longest = t.lines().map(|l| l.chars().count()).max().unwrap_or(10) as f32;
+            (
+                (longest * 8.5 + 32.0).clamp(180.0, 440.0),
+                (lines * 21.0 + 28.0).clamp(72.0, 340.0),
+            )
+        }
+        PinContent::Color { .. } => (188.0, 128.0),
+    }
+}
+
 /// Configuration bundle for constructing [`PinWindowView`] without `too_many_arguments`.
 pub struct PinWindowConfig {
     pub coordinator: Entity<CaptureCoordinator>,
@@ -234,27 +295,33 @@ impl PinWindowView {
     }
 
     fn apply_pin_bounds_to_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Read live top-left logical origin so zooming on macOS anchors top-left cleanly instead
-        // of shifting downward via AppKit's bottom-left `NSWindow::resize`!
-        let (cur_x, cur_y) = raw_window_handle_of(window)
+        // Read live top-left logical origin of the outer padded OS window, then recover the
+        // logical content origin by adding `PIN_SHADOW_PAD` so zooming stays anchored 1:1.
+        let (outer_x, outer_y) = raw_window_handle_of(window)
             .and_then(native_window_logical_origin)
             .unwrap_or_else(|| {
                 let wb = window.bounds();
                 (wb.origin.x.as_f32(), wb.origin.y.as_f32())
             });
-        self.item.bounds.origin.x = cur_x;
-        self.item.bounds.origin.y = cur_y;
+        self.item.bounds.origin.x = outer_x + PIN_SHADOW_PAD;
+        self.item.bounds.origin.y = outer_y + PIN_SHADOW_PAD;
+        let outer = pin_outer_window_rect(self.item.bounds);
         if is_windows() || is_macos() {
             if let Some(raw) = raw_window_handle_of(window) {
-                position_floating_window(raw, self.item.bounds, window.scale_factor());
+                position_floating_window(raw, outer, window.scale_factor());
             }
         } else {
-            window.resize(gpui::size(
-                px(self.item.bounds.size.width),
-                px(self.item.bounds.size.height),
-            ));
+            window.resize(gpui::size(px(outer.size.width), px(outer.size.height)));
         }
         window.bounds_changed(cx);
+    }
+
+    #[inline]
+    fn event_to_card_local(&self, pos: gpui::Point<gpui::Pixels>) -> (f32, f32) {
+        (
+            pos.x.as_f32() - PIN_SHADOW_PAD,
+            pos.y.as_f32() - PIN_SHADOW_PAD,
+        )
     }
 
     fn adjust_zoom_factor(&mut self, factor: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -432,8 +499,9 @@ impl PinWindowView {
             cx.notify();
         } else if self.annot_mode && matches!(self.item.content, PinContent::Image(_)) {
             let (sx, sy) = self.scale_xy();
-            let px_x = ev.position.x.as_f32() * sx;
-            let px_y = ev.position.y.as_f32() * sy;
+            let (lx, ly) = self.event_to_card_local(ev.position);
+            let px_x = lx * sx;
+            let px_y = ly * sy;
             if let Some(hit_id) = self.item.annotations.hit_test_topmost(px_x, px_y, 8.0 * sx) {
                 self.hovered_ann_id = Some(hit_id);
                 if self.last_wheel_checkpoint_id != Some(hit_id) {
@@ -468,7 +536,7 @@ impl PinWindowView {
                 self.commit_text_annotation(existing, window, cx);
                 return;
             }
-            self.menu_anchor = (ev.position.x.as_f32(), ev.position.y.as_f32());
+            self.menu_anchor = self.event_to_card_local(ev.position);
             self.show_menu = !self.show_menu;
             cx.notify();
             return;
@@ -499,8 +567,9 @@ impl PinWindowView {
                 }
             }
             let (sx, sy) = self.scale_xy();
-            let px_x = ev.position.x.as_f32() * sx;
-            let px_y = ev.position.y.as_f32() * sy;
+            let (lx, ly) = self.event_to_card_local(ev.position);
+            let px_x = lx * sx;
+            let px_y = ly * sy;
 
             if ev.click_count >= 2
                 && let Some((id, tx, ty, existing, col, fs)) =
@@ -625,8 +694,9 @@ impl PinWindowView {
         cx: &mut Context<Self>,
     ) {
         let (sx, sy) = self.scale_xy();
-        let cx_px = ev.position.x.as_f32() * sx;
-        let cy_px = ev.position.y.as_f32() * sy;
+        let (lx, ly) = self.event_to_card_local(ev.position);
+        let cx_px = lx * sx;
+        let cy_px = ly * sy;
         if matches!(self.drag, PinDrag::None) {
             let mut changed = false;
             let mut next_cursor = CursorStyle::Crosshair;
@@ -941,18 +1011,22 @@ impl Render for PinWindowView {
             && self.pending_text_pos.is_none()
             && !self.editing_pin_text;
 
+        let pin_shadows = vec![
+            gpui::BoxShadow::new(px(0.0), px(3.0), rgba(0x0000003D).into()).blur_radius(px(9.0)),
+            gpui::BoxShadow::new(px(0.0), px(0.5), rgba(0x0000002E).into()).blur_radius(px(2.5)),
+        ];
         let base_root = div()
             .id(("pin-root", self.item.id.0 as usize))
             .relative()
             .size_full()
-            .opacity(self.item.opacity)
             .rounded(px(8.0))
             .overflow_hidden()
+            .shadow(pin_shadows)
             .border_1()
             .border_color(if self.annot_mode || self.editing_pin_text {
                 theme.accent
             } else {
-                rgba(0xFFFFFF44).into()
+                rgba(0x0F172A58).into()
             });
         let mut root = if can_drag {
             attach_window_drag(base_root)
@@ -960,15 +1034,12 @@ impl Render for PinWindowView {
             base_root
         }
         .when(self.annot_mode, |el| el.cursor(self.hover_cursor))
-        .track_focus(&self.focus_handle)
-        .on_action(cx.listener(Self::handle_dismiss_action))
         .on_scroll(cx.listener(Self::handle_scroll))
         .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
         .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_move(cx.listener(Self::handle_mouse_move))
-        .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-        .on_key_down(cx.listener(Self::handle_key_down));
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up));
 
         match &self.item.content {
             PinContent::Image(_) => {
@@ -989,7 +1060,7 @@ impl Render for PinWindowView {
                 root = root.child(
                     canvas(
                         |_, _, _| (),
-                        move |_, _, window, _| {
+                        move |bounds, _, window, _| {
                             paint_annotation_items(
                                 window,
                                 AnnotationPaintSpec {
@@ -998,13 +1069,18 @@ impl Render for PinWindowView {
                                     selected_id: sel_id,
                                     hovered_id: hov_id,
                                     viewport: AnnotationViewport {
-                                        origin_x: 0.0,
-                                        origin_y: 0.0,
+                                        origin_x: bounds.origin.x.as_f32(),
+                                        origin_y: bounds.origin.y.as_f32(),
                                         scale_x: inv_sx,
                                         scale_y: inv_sy,
                                         source_origin_x: 0.0,
                                         source_origin_y: 0.0,
-                                        clip_bounds: None,
+                                        clip_bounds: Some((
+                                            bounds.left().as_f32(),
+                                            bounds.top().as_f32(),
+                                            bounds.right().as_f32(),
+                                            bounds.bottom().as_f32(),
+                                        )),
                                     },
                                     source_image: pin_pixels_for_canvas.as_deref(),
                                 },
@@ -1948,6 +2024,74 @@ impl Render for PinWindowView {
             root = root.child(menu);
         }
 
-        root
+        if !(self.annot_mode || self.editing_pin_text) {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset(px(1.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF45)),
+            );
+        }
+
+        div()
+            .id(("pin-window-shell", self.item.id.0 as usize))
+            .size_full()
+            .p(px(PIN_SHADOW_PAD))
+            .bg(gpui::transparent_black())
+            .opacity(self.item.opacity)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_dismiss_action))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_image(w: u32, h: u32) -> PinContent {
+        PinContent::Image(PixelBuffer {
+            width: w,
+            height: h,
+            rgba: vec![0u8; (w * h * 4) as usize],
+        })
+    }
+
+    #[test]
+    fn outer_window_rect_expands_symmetrically_by_shadow_pad() {
+        let content = Rect::new(100.0, 200.0, 320.0, 180.0);
+        let outer = pin_outer_window_rect(content);
+        assert_eq!(outer.origin.x, 100.0 - PIN_SHADOW_PAD);
+        assert_eq!(outer.origin.y, 200.0 - PIN_SHADOW_PAD);
+        assert_eq!(outer.size.width, 320.0 + PIN_SHADOW_PAD * 2.0);
+        assert_eq!(outer.size.height, 180.0 + PIN_SHADOW_PAD * 2.0);
+    }
+
+    #[test]
+    fn anchored_hidpi_image_preserves_exact_logical_selection_size() {
+        // 2x Retina capture of a 900×600 logical region (1800×1200 physical) must stay 900×600
+        // rather than shrinking to 720×540 or inflating to 1800×1200.
+        let img = dummy_image(1800, 1200);
+        let anchor = Rect::new(120.0, 80.0, 900.0, 600.0);
+        assert_eq!(resolve_pin_base_size(&img, Some(anchor)), (900.0, 600.0));
+    }
+
+    #[test]
+    fn scroll_capture_mismatched_aspect_anchor_falls_back_without_squashing() {
+        // Tall stitched capture (800×3200) pinned with viewport anchor (400×600) must preserve
+        // its 1:4 aspect ratio inside the 720×540 cap instead of squashing into 400×600.
+        let img = dummy_image(800, 3200);
+        let anchor = Rect::new(100.0, 100.0, 400.0, 600.0);
+        let (w, h) = resolve_pin_base_size(&img, Some(anchor));
+        assert_eq!((w, h), (135.0, 540.0));
+    }
+
+    #[test]
+    fn unanchored_clipboard_image_respects_720x540_cap() {
+        let img = dummy_image(1440, 1080);
+        assert_eq!(resolve_pin_base_size(&img, None), (720.0, 540.0));
     }
 }

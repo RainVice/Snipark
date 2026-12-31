@@ -5,11 +5,11 @@ use gpui::{
     RenderImage, SharedString, SpringAnimation, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{
-    AnnotationTool, AnnotationToolGroup, DEFAULT_PALETTE, PixelBuffer, PixelRect, RgbaColor,
-    ToolSizeMemory,
+    AnnotationTool, AnnotationToolGroup, DEFAULT_PALETTE, MosaicMode, PixelBuffer, PixelRect,
+    RgbaColor, ToolSizeMemory,
 };
-use snipark_domain::{EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
-use snipark_i18n::{TextKey, t};
+use snipark_domain::{GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
+use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{is_macos, prefers_reduced_motion};
 
 use super::CaptureOverlayView;
@@ -53,7 +53,14 @@ pub(super) struct OverlayDockSnapshot {
     pub tool_sizes: ToolSizeMemory,
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
-    pub mosaic_brush_mode: bool,
+    pub mosaic_mode: MosaicMode,
+    pub blur_smart_mode: bool,
+    pub redact_smart_mode: bool,
+    pub smart_redact_active: bool,
+    pub smart_mosaic_loading: bool,
+    pub smart_mosaic_total: usize,
+    pub smart_mosaic_sensitive_total: usize,
+    pub smart_mosaic_sensitive_unredacted: usize,
     pub magnifier_zoom: f32,
     pub group_last_tool: [AnnotationTool; 8],
     pub open_tool_dropdown: Option<AnnotationToolGroup>,
@@ -66,7 +73,7 @@ pub(super) struct OverlayDockSnapshot {
     pub can_redo: bool,
     pub has_selected_ann: bool,
     pub pending_text_pos: Option<(f32, f32)>,
-    pub src_entry_ref: Option<(EntryId, u64)>,
+    pub pin_shortcut: Option<SharedString>,
 }
 
 impl OverlayDockSnapshot {
@@ -684,6 +691,7 @@ impl CaptureOverlayView {
             let (slot_x, slot_w) = tool_rects[gidx];
             let remembered = snap.group_last_tool[gidx];
             let is_open = snap.open_tool_dropdown == Some(group);
+            let show_main_tips = snap.open_tool_dropdown.is_none();
             let is_highlighted = match tool_drag_render.as_ref() {
                 Some(td) => td.hover_idx == gidx,
                 None => snap.annot_mode && active_group_idx == gidx,
@@ -728,8 +736,10 @@ impl CaptureOverlayView {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .tooltip(move |_w, cx| {
-                                    simple_tooltip(t(locale, label_key), main_theme, cx)
+                                .when(show_main_tips, |el| {
+                                    el.tooltip(move |_w, cx| {
+                                        simple_tooltip(t(locale, label_key), main_theme, cx)
+                                    })
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -768,12 +778,14 @@ impl CaptureOverlayView {
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .tooltip(move |_w, cx| {
-                                    simple_tooltip(
-                                        t(locale, TextKey::CaptureToolMore),
-                                        main_theme,
-                                        cx,
-                                    )
+                                .when(show_main_tips, |el| {
+                                    el.tooltip(move |_w, cx| {
+                                        simple_tooltip(
+                                            t(locale, TextKey::CaptureToolMore),
+                                            main_theme,
+                                            cx,
+                                        )
+                                    })
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -834,7 +846,11 @@ impl CaptureOverlayView {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .tooltip(move |_w, cx| simple_tooltip(t(locale, label_key), main_theme, cx))
+                        .when(show_main_tips, |el| {
+                            el.tooltip(move |_w, cx| {
+                                simple_tooltip(t(locale, label_key), main_theme, cx)
+                            })
+                        })
                         .on_scroll(cx.listener(move |v, ev, window, cx| {
                             v.handle_tool_wheel(remembered, ev, window, cx);
                         }))
@@ -902,12 +918,13 @@ impl CaptureOverlayView {
         let undo_sc = if is_macos() { "Cmd+Z" } else { "Ctrl+Z" };
         let redo_sc = if is_macos() { "Cmd+Shift+Z" } else { "Ctrl+Y" };
         let del_sc = if is_macos() { "Backspace" } else { "Delete" };
+        let show_main_tips = snap.open_tool_dropdown.is_none();
 
         let action_btn = |id: &'static str,
                           ic: Icon,
                           tint: Hsla,
                           tip: TextKey,
-                          shortcut: Option<&'static str>,
+                          shortcut: Option<SharedString>,
                           enabled: bool| {
             div()
                 .id(id)
@@ -920,13 +937,15 @@ impl CaptureOverlayView {
                 .when(enabled, |el| {
                     el.cursor_pointer().hover(move |st| st.bg(hover_pill_bg))
                 })
-                .tooltip(move |_w, cx| {
-                    let lbl = t(locale, tip);
-                    if let Some(sc) = shortcut {
-                        simple_tooltip_with_shortcut(lbl, sc, main_theme, cx)
-                    } else {
-                        simple_tooltip(lbl, main_theme, cx)
-                    }
+                .when(show_main_tips, |el| {
+                    el.tooltip(move |_w, cx| {
+                        let lbl = t(locale, tip);
+                        if let Some(ref sc) = shortcut {
+                            simple_tooltip_with_shortcut(lbl, sc.as_ref(), main_theme, cx)
+                        } else {
+                            simple_tooltip(lbl, main_theme, cx)
+                        }
+                    })
                 })
                 .child(icon(ic, 14.5, tint))
         };
@@ -940,16 +959,21 @@ impl CaptureOverlayView {
                         Icon::Maximize,
                         ink_primary,
                         TextKey::CaptureActionFullscreen,
-                        Some(full_sc),
+                        Some(SharedString::from(full_sc)),
                         true,
                     )
                     .on_click(cx.listener(|v, _, _, cx| {
                         let dp = v.display_physical_bounds;
-                        v.session.update(cx, |s, cx| {
+                        let trigger_smart = v.session.update(cx, |s, cx| {
                             s.open_tool_dropdown = None;
                             s.selection.toggle_display_or_all(dp);
+                            s.invalidate_smart_mosaic();
                             cx.notify();
+                            s.is_smart_redact_active()
                         });
+                        if trigger_smart {
+                            v.ensure_smart_mosaic_detected(cx);
+                        }
                     })),
                 )
                 .child(
@@ -958,7 +982,7 @@ impl CaptureOverlayView {
                         Icon::ScrollVertical,
                         ink_primary,
                         TextKey::CaptureActionScroll,
-                        Some("L"),
+                        Some(SharedString::from("L")),
                         true,
                     )
                     .on_click(cx.listener(|v, _, _, cx| v.trigger_scroll_mode(cx))),
@@ -996,7 +1020,6 @@ impl CaptureOverlayView {
         } else {
             rgb(0xDC2626).into()
         };
-        let src_entry_ref = snap.src_entry_ref.clone();
 
         action_group = action_group
             .child(
@@ -1027,25 +1050,14 @@ impl CaptureOverlayView {
                     Icon::Pin,
                     ink_primary,
                     TextKey::CaptureActionPin,
-                    None,
+                    snap.pin_shortcut.clone(),
                     true,
                 )
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    let exported = v.session.read(cx).build_exported_image();
-                    if let Some(exported) = exported {
-                        let anchor = Some(Rect::new(
-                            v.display_logical_bounds.origin.x + sel_l,
-                            v.display_logical_bounds.origin.y + sel_t,
-                            (sel_r - sel_l).max(64.0),
-                            (sel_b - sel_t).max(48.0),
-                        ));
-                        let src = src_entry_ref.clone();
-                        let coord = v.coordinator.clone();
-                        coord.update(cx, |c, cx| {
-                            c.pin_image(exported, anchor, src, cx);
-                            c.close_all_overlays(cx);
-                        });
-                    }
+                    let coord = v.coordinator.clone();
+                    coord.update(cx, |c, cx| {
+                        c.pin_active_overlay_selection(true, cx);
+                    });
                 })),
             )
             .child(
@@ -1054,7 +1066,7 @@ impl CaptureOverlayView {
                     Icon::Save,
                     ink_primary,
                     TextKey::CaptureActionSave,
-                    Some(save_sc),
+                    Some(SharedString::from(save_sc)),
                     true,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1070,7 +1082,7 @@ impl CaptureOverlayView {
                     Icon::Close,
                     cancel_tint,
                     TextKey::CaptureActionCancel,
-                    Some("Esc"),
+                    Some(SharedString::from("Esc")),
                     true,
                 )
                 .on_click(cx.listener(|v, _, _, cx| {
@@ -1092,13 +1104,15 @@ impl CaptureOverlayView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .tooltip(move |_w, cx| {
-                        simple_tooltip_with_shortcut(
-                            t(locale, TextKey::CaptureActionCopy),
-                            "Enter",
-                            main_theme,
-                            cx,
-                        )
+                    .when(show_main_tips, |el| {
+                        el.tooltip(move |_w, cx| {
+                            simple_tooltip_with_shortcut(
+                                t(locale, TextKey::CaptureActionCopy),
+                                "Enter",
+                                main_theme,
+                                cx,
+                            )
+                        })
                     })
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(exported) = v.session.read(cx).build_exported_image() {
@@ -1179,8 +1193,25 @@ impl CaptureOverlayView {
                     vec![
                         t(locale, TextKey::CaptureMosaicRect),
                         t(locale, TextKey::CaptureMosaicBrush),
+                        t(locale, TextKey::CaptureMosaicSmart),
                     ],
-                    usize::from(snap.mosaic_brush_mode),
+                    snap.mosaic_mode.index(),
+                )),
+                AnnotationTool::Blur => Some((
+                    "blur-mode",
+                    vec![
+                        t(locale, TextKey::CaptureMosaicRect),
+                        t(locale, TextKey::CaptureMosaicSmart),
+                    ],
+                    usize::from(snap.blur_smart_mode),
+                )),
+                AnnotationTool::SolidRedact => Some((
+                    "redact-mode",
+                    vec![
+                        t(locale, TextKey::CaptureMosaicRect),
+                        t(locale, TextKey::CaptureMosaicSmart),
+                    ],
+                    usize::from(snap.redact_smart_mode),
                 )),
                 AnnotationTool::Magnifier => Some((
                     "mag-zoom",
@@ -1195,6 +1226,51 @@ impl CaptureOverlayView {
                 )),
                 _ => None,
             };
+            let smart_pill: Option<(String, bool, bool)> = if snap.smart_redact_active {
+                if snap.smart_mosaic_loading {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicDetecting).to_string(),
+                        false,
+                        false,
+                    ))
+                } else if snap.smart_mosaic_sensitive_unredacted > 0 {
+                    Some((
+                        t_args(
+                            locale,
+                            TextKey::CaptureMosaicRedactSensitive,
+                            &[("count", &snap.smart_mosaic_sensitive_unredacted.to_string())],
+                        ),
+                        true,
+                        false,
+                    ))
+                } else if snap.smart_mosaic_sensitive_total > 0 {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicAllSensitiveDone).to_string(),
+                        false,
+                        true,
+                    ))
+                } else if snap.smart_mosaic_total == 0 {
+                    Some((
+                        t(locale, TextKey::CaptureMosaicNoText).to_string(),
+                        false,
+                        false,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let smart_pill_w = smart_pill
+                .as_ref()
+                .map(|(txt, _, _)| {
+                    let text_px: f32 = txt
+                        .chars()
+                        .map(|c| if c.is_ascii() { 6.6 } else { 11.4 })
+                        .sum();
+                    (text_px + 22.0).clamp(64.0, 176.0).ceil()
+                })
+                .unwrap_or(0.0);
             let has_colors = active_tool.uses_color()
                 || (active_tool == AnnotationTool::Select && snap.has_selected_ann);
             let slider_tool = if snap.pending_text_pos.is_some() {
@@ -1235,6 +1311,10 @@ impl CaptureOverlayView {
                     let mut left_groups = 0usize;
                     if seg_count > 0 {
                         left_w += s_slot * seg_count as f32 + 4.0;
+                        left_groups += 1;
+                    }
+                    if smart_pill_w > 0.0 {
+                        left_w += smart_pill_w;
                         left_groups += 1;
                     }
                     if has_colors {
@@ -1440,7 +1520,7 @@ impl CaptureOverlayView {
                     let rects_c = rects.clone();
                     seg_items = seg_items.child(
                         div()
-                            .id(("cap-seg-opt", idx + (seg_id.len() * 16)))
+                            .id(SharedString::from(format!("cap-seg-opt-{seg_id}-{idx}")))
                             .w(px(seg_slot_w))
                             .h(px(24.0))
                             .rounded_full()
@@ -1518,6 +1598,91 @@ impl CaptureOverlayView {
                     }));
                 }
                 prop_left = prop_left.child(seg_track);
+            }
+
+            if let Some((pill_txt, is_action, is_done)) = smart_pill {
+                cursor_x_in_prop += smart_pill_w + prop_gap;
+                if is_action {
+                    let act_bg: Hsla = if prop_dark {
+                        rgba(0xF59E0B33).into()
+                    } else {
+                        rgba(0xF59E0B24).into()
+                    };
+                    let act_hover: Hsla = if prop_dark {
+                        rgba(0xF59E0B4D).into()
+                    } else {
+                        rgba(0xF59E0B38).into()
+                    };
+                    let act_border: Hsla = if prop_dark {
+                        rgba(0xFBBF2488).into()
+                    } else {
+                        rgba(0xD9770688).into()
+                    };
+                    let act_ink: Hsla = if prop_dark {
+                        rgb(0xFDE68A).into()
+                    } else {
+                        rgb(0x92400E).into()
+                    };
+                    prop_left = prop_left.child(
+                        div()
+                            .id("cap-smart-redact-all")
+                            .w(px(smart_pill_w))
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .bg(act_bg)
+                            .border_1()
+                            .border_color(act_border)
+                            .hover(move |st| st.bg(act_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(act_ink)
+                            .whitespace_nowrap()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.redact_all_sensitive_smart_boxes(window, cx);
+                            }))
+                            .child(pill_txt),
+                    );
+                } else {
+                    let (badge_bg, badge_ink): (Hsla, Hsla) = if is_done {
+                        (
+                            if prop_dark {
+                                rgba(0x10B9812A).into()
+                            } else {
+                                rgba(0x10B9811F).into()
+                            },
+                            if prop_dark {
+                                rgb(0x6EE7B7).into()
+                            } else {
+                                rgb(0x047857).into()
+                            },
+                        )
+                    } else {
+                        (prop_pal.track_bg, p_muted)
+                    };
+                    prop_left = prop_left.child(
+                        div()
+                            .id("cap-smart-status")
+                            .w(px(smart_pill_w))
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(badge_ink)
+                            .whitespace_nowrap()
+                            .child(pill_txt),
+                    );
+                }
             }
 
             if has_colors {
@@ -1859,22 +2024,14 @@ impl CaptureOverlayView {
                 outer_margin,
                 (snap.win_w - menu_w - outer_margin).max(outer_margin),
             );
-            let anchor_bottom = if !prop_above && snap.annot_mode {
-                main_y + MAIN_DOCK_H + 8.0 + PROP_DOCK_H + 6.0
-            } else {
-                main_y + MAIN_DOCK_H + 6.0
-            };
-            let anchor_top = if prop_above && snap.annot_mode {
-                main_y - PROP_DOCK_H - 8.0 - menu_h - 6.0
-            } else {
-                main_y - menu_h - 6.0
-            };
+            let anchor_bottom = main_y + MAIN_DOCK_H + 6.0;
+            let anchor_top = main_y - menu_h - 6.0;
             let menu_y = if !prop_above && anchor_bottom + menu_h <= snap.win_h - 6.0 {
                 anchor_bottom
             } else if anchor_top >= 6.0 {
                 anchor_top
             } else {
-                (main_y + MAIN_DOCK_H + 6.0).min((snap.win_h - menu_h - 6.0).max(6.0))
+                anchor_bottom.min((snap.win_h - menu_h - 6.0).max(6.0))
             };
 
             let (dd_glass, dd_dark) = resolve_dock_glass_surface(
@@ -1943,6 +2100,14 @@ impl CaptureOverlayView {
                 .relative()
                 .size_full()
                 .p(px(5.0))
+                .rounded(px(14.0))
+                .when(is_glass, |el| {
+                    el.border_1().border_color(if dd_dark {
+                        rgba(0xFFFFFF2E)
+                    } else {
+                        rgba(0x0F172A1E)
+                    })
+                })
                 .flex()
                 .flex_col()
                 .gap(px(2.0));

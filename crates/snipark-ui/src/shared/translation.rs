@@ -3,7 +3,8 @@ use std::sync::Mutex;
 
 use gpui::{AnyElement, App, Hsla, MouseButton, SharedString, div, prelude::*, px};
 use snipark_domain::{
-    ResolvedLocale, TranslationProvider, TranslationSettings, TranslationTargetLanguage,
+    GlassEngine, GlassSettings, ResolvedLocale, TranslationProvider, TranslationSettings,
+    TranslationTargetLanguage,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_translation::{
@@ -11,14 +12,14 @@ use snipark_translation::{
 };
 
 use crate::shared::glass_controls::{
-    GlassButtonTone, GlassSegmentItem, GlassSegmentedSpec, SegmentRectsMap, glass_action_button,
+    GlassButtonTone, GlassSegmentItem, GlassSegmentedSpec, SegmentedDragState, glass_action_button,
     render_glass_segmented_control,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::theme::{RADIUS_CARD, ThemeTokens};
 use crate::shared::ui_kit::simple_tooltip;
 
-/// Shared preflight gate outcome reused by both Clipboard Preview and Capture/Pin OCR translation.
+/// Shared preflight gate outcome reused by both Clipboard Preview and Capture/OCR translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslationPreflight {
     Ready,
@@ -89,27 +90,36 @@ pub fn localized_target_lang_short(
     }
 }
 
-/// Tahoe Liquid Glass segmented control allowing users to switch free keyless translation
-/// providers in-place with a spring-sliding glass capsule.
+/// Shared optical Liquid Glass and drag context for translation segmented controls.
+#[derive(Clone)]
+pub struct SwitcherGlassContext {
+    pub locale: ResolvedLocale,
+    pub theme: ThemeTokens,
+    pub glass: GlassSettings,
+    pub capture_excluded: bool,
+    pub shadow_pad_logical: f32,
+    pub id_prefix: &'static str,
+    pub drag_state: Option<SegmentedDragState>,
+}
+
+/// Interactive Tahoe Liquid Glass segmented control allowing users to click or drag a Snell
+/// refractive glass droplet across built-in free keyless translation providers.
 pub fn render_provider_switcher_bar(
     active: TranslationProvider,
-    locale: ResolvedLocale,
-    theme: ThemeTokens,
-    is_glass: bool,
-    id_prefix: &'static str,
-    rects_cache: Option<SegmentRectsMap>,
+    ctx: &SwitcherGlassContext,
     on_select: SwitchProviderHandler,
+    cx: &mut App,
 ) -> AnyElement {
-    let control_id = format!("{id_prefix}-prov-seg");
+    let control_id = format!("{}-prov-seg", ctx.id_prefix);
     let items: Vec<GlassSegmentItem> = TranslationProvider::ALL
         .into_iter()
         .map(|provider| {
             let cb = Rc::clone(&on_select);
             GlassSegmentItem {
-                id: SharedString::from(format!("{id_prefix}-prov-{provider:?}")),
-                label: SharedString::from(localized_provider_name(provider, locale)),
+                id: SharedString::from(format!("{}-prov-{provider:?}", ctx.id_prefix)),
+                label: SharedString::from(localized_provider_name(provider, ctx.locale)),
                 active: provider == active,
-                on_select: Box::new(move |cx| cb(provider, cx)),
+                on_select: Rc::new(move |cx| cb(provider, cx)),
             }
         })
         .collect();
@@ -123,36 +133,36 @@ pub fn render_provider_switcher_bar(
                 height: 28.0,
                 font_size: 11.0,
                 item_px: 10.0,
-                is_glass,
-                theme,
-                rects_cache,
+                glass: ctx.glass,
+                theme: ctx.theme,
+                capture_excluded: ctx.capture_excluded,
+                shadow_pad_logical: ctx.shadow_pad_logical,
+                drag_state: ctx.drag_state.clone(),
             },
             items,
+            cx,
         ))
         .into_any_element()
 }
 
-/// Tahoe Liquid Glass segmented control allowing users to switch target translation language
-/// directly inside the Clipboard Preview Bubble or OCR Result Window without opening Settings.
+/// Interactive Tahoe Liquid Glass segmented control allowing users to click or drag a Snell
+/// refractive glass droplet across target translation languages.
 pub fn render_target_lang_switcher_bar(
     active: TranslationTargetLanguage,
-    locale: ResolvedLocale,
-    theme: ThemeTokens,
-    is_glass: bool,
-    id_prefix: &'static str,
-    rects_cache: Option<SegmentRectsMap>,
+    ctx: &SwitcherGlassContext,
     on_select: SwitchTargetLangHandler,
+    cx: &mut App,
 ) -> AnyElement {
-    let control_id = format!("{id_prefix}-lang-seg");
+    let control_id = format!("{}-lang-seg", ctx.id_prefix);
     let items: Vec<GlassSegmentItem> = TranslationTargetLanguage::ALL
         .into_iter()
         .map(|lang| {
             let cb = Rc::clone(&on_select);
             GlassSegmentItem {
-                id: SharedString::from(format!("{id_prefix}-lang-{lang:?}")),
-                label: SharedString::from(localized_target_lang_short(lang, locale)),
+                id: SharedString::from(format!("{}-lang-{lang:?}", ctx.id_prefix)),
+                label: SharedString::from(localized_target_lang_short(lang, ctx.locale)),
                 active: lang == active,
-                on_select: Box::new(move |cx| cb(lang, cx)),
+                on_select: Rc::new(move |cx| cb(lang, cx)),
             }
         })
         .collect();
@@ -161,18 +171,21 @@ pub fn render_target_lang_switcher_bar(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .child(icon(Icon::Globe, 12.0, theme.text_tertiary))
+        .child(icon(Icon::Globe, 12.0, ctx.theme.text_tertiary))
         .child(render_glass_segmented_control(
             GlassSegmentedSpec {
                 control_id: &control_id,
                 height: 26.0,
                 font_size: 10.5,
                 item_px: 8.5,
-                is_glass,
-                theme,
-                rects_cache,
+                glass: ctx.glass,
+                theme: ctx.theme,
+                capture_excluded: ctx.capture_excluded,
+                shadow_pad_logical: ctx.shadow_pad_logical,
+                drag_state: ctx.drag_state.clone(),
             },
             items,
+            cx,
         ))
         .into_any_element()
 }
@@ -218,11 +231,60 @@ pub fn format_translation_error(
             true,
             false,
         ),
-        TranslationError::Timeout
-        | TranslationError::Network(_)
-        | TranslationError::RateLimited
-        | TranslationError::ProviderError { .. }
-        | TranslationError::EmptyResponse => (err.to_string(), false, true),
+        TranslationError::RateLimited => (
+            t(locale, TextKey::PreviewTranslateErrRateLimited).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::Timeout => (
+            t(locale, TextKey::PreviewTranslateErrTimeout).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::EmptyResponse => (
+            t(locale, TextKey::PreviewTranslateErrEmpty).to_string(),
+            false,
+            true,
+        ),
+        TranslationError::Network(detail) => (
+            t_args(
+                locale,
+                TextKey::PreviewTranslateErrNetwork,
+                &[("detail", detail.as_str())],
+            ),
+            false,
+            true,
+        ),
+        TranslationError::ProviderError { status, detail } => {
+            let status_s = status.to_string();
+            let detail_s = if detail.trim().is_empty() {
+                status_s.as_str()
+            } else {
+                detail.as_str()
+            };
+            (
+                t_args(
+                    locale,
+                    TextKey::PreviewTranslateErrProvider,
+                    &[("status", status_s.as_str()), ("detail", detail_s)],
+                ),
+                false,
+                true,
+            )
+        }
+        TranslationError::TextTooLong { actual, limit } => {
+            let actual_s = actual.to_string();
+            let limit_s = limit.to_string();
+            (
+                t_args(
+                    locale,
+                    TextKey::PreviewTranslateErrTooLong,
+                    &[("actual", actual_s.as_str()), ("limit", limit_s.as_str())],
+                ),
+                false,
+                false,
+            )
+        }
         other => (other.to_string(), false, false),
     }
 }
@@ -294,15 +356,18 @@ impl SharedTranslator {
         }
     }
 
-    /// Runs a blocking translation request on a background thread without touching the clipboard.
+    /// Runs a blocking translation request on a background thread without touching the clipboard,
+    /// aborting early if `cancel` is set while switching providers/languages or closing the window.
     pub fn translate_blocking(
         &self,
         text: String,
         locale: ResolvedLocale,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<TranslationResponse, TranslationError> {
         let settings = self.settings();
         let req = TranslationRequest::new(text, &settings, locale, false, true);
-        self.translator.translate(&settings, &req)
+        self.translator
+            .translate_cancellable(&settings, &req, cancel)
     }
 }
 
@@ -316,11 +381,13 @@ pub struct InlineTranslationCardStyle {
     pub active_target: TranslationTargetLanguage,
     pub locale: ResolvedLocale,
     pub theme: ThemeTokens,
-    pub is_glass: bool,
+    pub glass: GlassSettings,
+    pub capture_excluded: bool,
+    pub shadow_pad_logical: f32,
     pub card_bg: Hsla,
     pub card_border: Hsla,
     pub id_prefix: &'static str,
-    pub segment_rects: Option<SegmentRectsMap>,
+    pub drag_state: Option<SegmentedDragState>,
 }
 
 /// Callback bundle for the side-by-side translation pane inside `OcrResultWindowView`.
@@ -335,22 +402,26 @@ pub struct InlineTranslationActions {
 }
 
 /// Renders a full-height sibling Liquid Glass translation card beside the OCR text card without
-/// touching the clipboard. Uses Tahoe Liquid Glass segmented controls and pill buttons.
+/// touching the clipboard. Uses interactive draggable Tahoe Liquid Glass segmented controls and pill buttons.
 pub fn render_inline_translation_card(
     state: &InlineTranslationState,
     style: InlineTranslationCardStyle,
     actions: InlineTranslationActions,
+    cx: &mut App,
 ) -> Option<AnyElement> {
     let InlineTranslationCardStyle {
         active_target,
         locale,
         theme,
-        is_glass,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
         card_bg,
         card_border,
         id_prefix,
-        segment_rects,
+        drag_state,
     } = style;
+    let is_glass = glass.engine != GlassEngine::Solid;
     let text_primary: Hsla = theme.text_primary;
     let text_muted: Hsla = theme.text_secondary;
 
@@ -466,6 +537,15 @@ pub fn render_inline_translation_card(
         )
         .child(header_right);
 
+    let switcher_ctx = SwitcherGlassContext {
+        locale,
+        theme,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
+        id_prefix,
+        drag_state,
+    };
     let controls = div()
         .flex_shrink_0()
         .flex()
@@ -473,21 +553,15 @@ pub fn render_inline_translation_card(
         .gap(px(6.0))
         .child(render_provider_switcher_bar(
             provider,
-            locale,
-            theme,
-            is_glass,
-            id_prefix,
-            segment_rects.clone(),
+            &switcher_ctx,
             on_switch_provider,
+            cx,
         ))
         .child(render_target_lang_switcher_bar(
             active_target,
-            locale,
-            theme,
-            is_glass,
-            id_prefix,
-            segment_rects,
+            &switcher_ctx,
             on_switch_target_lang,
+            cx,
         ));
 
     let body = match state {

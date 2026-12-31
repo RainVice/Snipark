@@ -174,7 +174,7 @@ impl TranslationProvider {
     pub fn display_domain(self) -> &'static str {
         match self {
             Self::Bing => "bing.com",
-            Self::Google => "translate.googleapis.com",
+            Self::Google => "clients5.google.com / translate.googleapis.com",
             Self::MyMemory => "api.mymemory.translated.net",
         }
     }

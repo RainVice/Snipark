@@ -232,9 +232,14 @@ impl ThemeTokens {
         }
     }
 
-    /// Zero-jitter keyboard focus ring shadow (`2px` accent halo, preserves exact layout box).
+    /// Zero-jitter hollow keyboard focus ring (`1.5px` inset outline, preserves exact layout box
+    /// without painting a solid blue drop-shadow fill behind translucent `input_bg` surfaces).
     pub fn focus_shadow(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow::new(px(0.0), px(0.0), self.focus_ring).spread_radius(px(2.0))]
+        vec![
+            BoxShadow::new(px(0.0), px(0.0), self.focus_ring)
+                .spread_radius(px(1.5))
+                .inset(),
+        ]
     }
 
     /// Subtle tactile lift for active segmented-control pills and switch thumbs.
@@ -315,6 +320,13 @@ mod tests {
             assert!(
                 placeholder_ratio >= 4.5,
                 "text_placeholder contrast over input_bg must be >= 4.5 (dark={}), got {placeholder_ratio:.2}",
+                theme.is_dark
+            );
+            let focus = theme.focus_shadow();
+            assert!(!focus.is_empty(), "focus_shadow must be non-empty");
+            assert!(
+                focus.iter().all(|s| s.inset),
+                "focus_shadow must be inset so translucent input_bg does not fill with focus_ring color (dark={})",
                 theme.is_dark
             );
         }

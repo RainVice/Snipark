@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Point as GpuiPoint, RenderImage,
-    Size as GpuiSize, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
+    Size as GpuiSize, Task, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
     prelude::*, px,
 };
 use snipark_application::{
@@ -57,6 +57,7 @@ pub type EntryCategoryHostCallback = Rc<dyn Fn(EntryId, String, bool, &mut App)>
 pub type StringHostCallback = Rc<dyn Fn(String, &mut App)>;
 pub type UnitHostCallback = Rc<dyn Fn(&mut App)>;
 pub type StartScreenshotHostCallback = Rc<dyn Fn(Option<&mut Window>, &mut App)>;
+pub type OpenOcrWindowHostCallback = Rc<dyn Fn(EntryId, String, Option<&mut Window>, &mut App)>;
 pub type OpenSettingsHostCallback = Rc<dyn Fn(Option<SettingsTab>, &mut App)>;
 pub type PersistSettingsCallback = Rc<dyn Fn(AppSettings, bool, &mut App)>;
 
@@ -71,6 +72,7 @@ pub struct ClipboardHostCallbacks {
     pub on_pin_image_entry: Option<EntryHostCallback>,
     pub on_reannotate_image_entry: Option<EntryHostCallback>,
     pub on_run_ocr_entry: Option<EntryHostCallback>,
+    pub on_open_ocr_window_entry: Option<OpenOcrWindowHostCallback>,
     pub on_start_screenshot: Option<StartScreenshotHostCallback>,
     pub on_entry_flag_changed: Option<EntryFlagHostCallback>,
     pub on_category_upserted: Option<CategoryHostCallback>,
@@ -140,6 +142,8 @@ pub struct WorkspaceModel {
 
     pub target_context: Option<TargetWindowContext>,
     pub translation: TranslationSession,
+    pub translation_cancel: Option<Arc<AtomicBool>>,
+    pub translation_task: Option<Task<()>>,
     pub toast: Option<ToastNotice>,
 
     // Dual-window coordination (P08 / Q05 / D13 / D14 / D15 / D17)
@@ -223,6 +227,8 @@ impl WorkspaceModel {
             force_load_large_image_id: None,
             target_context: None,
             translation: TranslationSession::new_open(),
+            translation_cancel: None,
+            translation_task: None,
             toast: None,
             panel_window: None,
             preview_window: None,
@@ -459,6 +465,9 @@ impl WorkspaceModel {
             AppError::Storage(StorageError::EntryLocked(_)) => {
                 t(locale, TextKey::ErrEntryLockedDelete).to_string()
             }
+            AppError::Translation(te) => {
+                crate::shared::translation::format_translation_error(te, locale).0
+            }
             other => t_args(
                 locale,
                 TextKey::ErrActionFailed,
@@ -510,10 +519,21 @@ impl WorkspaceModel {
         let sel_info = self
             .selected_entry()
             .map(|e| (e.id.clone(), e.content_version));
+        let prev_state = self.translation.state().clone();
         match sel_info {
             Some((id, ver)) => self.translation.on_selection_changed(Some(id), ver),
             None => self.translation.on_selection_changed(None, 0),
         }
+        if prev_state != *self.translation.state() {
+            self.cancel_inflight_translation();
+        }
+    }
+
+    pub fn cancel_inflight_translation(&mut self) {
+        if let Some(flag) = self.translation_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.translation_task = None;
     }
 
     pub fn reload_data(&mut self, preserve_selected_id: bool) {
@@ -540,6 +560,7 @@ impl WorkspaceModel {
         if self.entries.is_empty() {
             self.selected_index = 0;
             self.selected_entry_id = None;
+            self.cancel_inflight_translation();
             self.translation.on_selection_changed(None, 0);
             cx.notify();
             schedule_preview_bubble_sync(cx.entity(), cx);
@@ -548,9 +569,13 @@ impl WorkspaceModel {
         let clamped = idx.min(self.entries.len() - 1);
         self.selected_index = clamped;
         let entry = &self.entries[clamped];
+        let prev_state = self.translation.state().clone();
         self.selected_entry_id = Some(entry.id.clone());
         self.translation
             .on_selection_changed(Some(entry.id.clone()), entry.content_version);
+        if prev_state != *self.translation.state() {
+            self.cancel_inflight_translation();
+        }
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
@@ -905,6 +930,7 @@ impl WorkspaceModel {
     }
 
     pub fn return_translation_to_original(&mut self, cx: &mut Context<Self>) {
+        self.cancel_inflight_translation();
         self.translation.return_to_original();
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
@@ -1066,31 +1092,53 @@ impl WorkspaceModel {
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
 
+        self.cancel_inflight_translation();
         let service = self.service.clone();
-        cx.spawn(async move |this, cx| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let cancel_check = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { service.translate_text(req) })
+                .spawn(async move { service.translate_text_cancellable(req, &cancel_bg) })
                 .await;
 
+            if cancel_check.load(Ordering::Acquire) {
+                return;
+            }
             let mapped = result.map_err(|e| match e {
                 snipark_application::AppError::Translation(te) => te,
                 other => snipark_translation::TranslationError::Network(other.to_string()),
             });
+            if matches!(
+                mapped,
+                Err(snipark_translation::TranslationError::Cancelled)
+            ) {
+                return;
+            }
             let _ = this.update(cx, |model, cx| {
-                if model.translation.apply_response(
+                let locale = model.locale;
+                if model.translation.apply_response_with(
                     &session_id,
                     &entry_id,
                     content_version,
                     &req_id,
                     mapped,
+                    |err| {
+                        let (msg, _, retryable) =
+                            crate::shared::translation::format_translation_error(err, locale);
+                        (msg, retryable)
+                    },
                 ) {
+                    model.translation_task = None;
+                    model.translation_cancel = None;
                     cx.notify();
                     schedule_preview_bubble_sync(cx.entity(), cx);
                 }
             });
-        })
-        .detach();
+        });
+        self.translation_cancel = Some(cancel);
+        self.translation_task = Some(task);
     }
 
     pub fn accept_translation_consent_and_run(&mut self, cx: &mut Context<Self>) {
@@ -1101,7 +1149,8 @@ impl WorkspaceModel {
     }
 
     /// Switches the active free keyless machine translation provider directly from the
-    /// Clipboard Preview Bubble, persists it to settings, and immediately re-runs translation.
+    /// Clipboard Preview Bubble, persists it to settings, cancels any in-flight translation,
+    /// and immediately re-runs translation.
     pub fn switch_translation_provider(
         &mut self,
         provider: TranslationProvider,
@@ -1122,6 +1171,7 @@ impl WorkspaceModel {
                 | TranslationViewState::Loading { .. }
                 | TranslationViewState::Error { .. }
         );
+        self.cancel_inflight_translation();
         if !already_active {
             let mut next = self.settings.clone();
             next.translation.provider = provider;
@@ -1132,7 +1182,7 @@ impl WorkspaceModel {
     }
 
     /// Switches the active translation target language directly from the Clipboard Preview Bubble,
-    /// persists it to settings, and immediately re-runs translation.
+    /// persists it to settings, cancels any in-flight translation, and immediately re-runs translation.
     pub fn switch_translation_target_lang(
         &mut self,
         target: TranslationTargetLanguage,
@@ -1153,6 +1203,7 @@ impl WorkspaceModel {
                 | TranslationViewState::Loading { .. }
                 | TranslationViewState::Error { .. }
         );
+        self.cancel_inflight_translation();
         if !already_active {
             let mut next = self.settings.clone();
             next.translation.target_language = target;
@@ -1511,6 +1562,23 @@ pub fn request_open_settings_at(
     }
 }
 
+pub fn request_open_ocr_window(
+    workspace: &Entity<WorkspaceModel>,
+    entry_id: EntryId,
+    cached_ocr_text: String,
+    current_window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let cb = workspace
+        .read(cx)
+        .host_callbacks
+        .on_open_ocr_window_entry
+        .clone();
+    if let Some(open_cb) = cb {
+        open_cb(entry_id, cached_ocr_text, current_window, cx);
+    }
+}
+
 /// Inflates a logical card rect by `GLASS_SHADOW_PAD` on all 4 sides for the actual OS window
 /// bounds on Windows, leaving non-Windows platforms unchanged (`pad == 0.0`).
 pub fn inflate_for_shadow(rect: Rect) -> Rect {
@@ -1680,6 +1748,7 @@ pub fn close_panel_and_preview_from(
     ws.bubble_displayed_entry_id = None;
     ws.bubble_displayed_content_version = 0;
     ws.force_load_large_image_id = None;
+    ws.cancel_inflight_translation();
     ws.translation.close_session();
     ws.sync_window_open_flag();
 
@@ -1846,39 +1915,60 @@ pub fn compute_adaptive_bubble_size(
     let text_max_h = if large_preview { 440.0 } else { 320.0 };
 
     match translation_state {
-        TranslationViewState::NeedsConsent { .. }
-        | TranslationViewState::NeedsSensitiveConfirm
-        | TranslationViewState::Error { .. } => Size {
-            width: default_w.max(300.0),
-            height: 176.0,
+        TranslationViewState::NeedsConsent { .. } => Size {
+            width: default_w.max(380.0),
+            height: 280.0,
+        },
+        TranslationViewState::NeedsSensitiveConfirm => Size {
+            width: default_w.max(360.0),
+            height: 210.0,
+        },
+        TranslationViewState::Error { .. } => Size {
+            width: default_w.max(380.0),
+            height: 256.0,
         },
         TranslationViewState::Loading { .. } => Size {
-            width: default_w.clamp(240.0, 320.0),
-            height: 120.0,
+            width: default_w.max(380.0),
+            height: 196.0,
         },
         TranslationViewState::Translated { text, .. } => {
-            let est_lines = estimate_weighted_lines(text, text_cols);
-            let h = (52.0 + est_lines as f32 * 20.5).clamp(112.0, text_max_h);
+            let w = default_w.max(380.0);
+            let trans_cols = ((w - 28.0) / 7.4).max(24.0);
+            let est_lines = estimate_weighted_lines(text, trans_cols);
+            let h = (134.0 + est_lines as f32 * 20.5).clamp(192.0, 440.0);
             Size {
-                width: default_w,
+                width: w,
                 height: h,
             }
         }
         TranslationViewState::Idle => match entry.kind {
             ContentKind::Image => {
-                let max_w = if large_preview {
-                    (default_w * 1.35).min(520.0)
-                } else {
-                    default_w.max(360.0)
-                };
-                let max_h = if large_preview { 440.0 } else { 340.0 };
-                let ocr_extra = entry
+                let ocr_text = entry
                     .ocr_text
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or(0.0, |_| 74.0);
+                    .filter(|s| !s.is_empty());
+                let has_ocr = ocr_text.is_some();
+                let max_w = if large_preview {
+                    (default_w * 1.35).min(520.0)
+                } else if has_ocr {
+                    default_w.max(396.0)
+                } else {
+                    default_w.max(360.0)
+                };
+                let max_h = if large_preview || has_ocr {
+                    440.0
+                } else {
+                    340.0
+                };
+                let ocr_h = ocr_text.map_or(0.0, |txt| {
+                    let ocr_cols = ((max_w - 36.0) / 6.8).max(24.0);
+                    let est_lines = estimate_weighted_lines(txt, ocr_cols);
+                    (44.0 + est_lines.min(11) as f32 * 17.5).clamp(138.0, 232.0)
+                });
                 let pad = 16.0;
+                let gap = if has_ocr { 6.0 } else { 0.0 };
+                let min_w = if has_ocr { 388.0 } else { 160.0 };
                 if let Some(att) = entry.image_attachment() {
                     let (mut iw, mut ih) = (att.width, att.height);
                     if (iw == 0 || ih == 0)
@@ -1891,21 +1981,26 @@ pub fn compute_adaptive_bubble_size(
                     }
                     if iw > 0 && ih > 0 {
                         let inner_max_w = (max_w - pad).max(80.0);
-                        let inner_max_h = (max_h - pad - ocr_extra).max(48.0);
+                        let inner_max_h = if has_ocr {
+                            (max_h - pad - gap - ocr_h).clamp(112.0, 196.0)
+                        } else {
+                            (max_h - pad).max(48.0)
+                        };
                         let scale = (inner_max_w / iw as f32)
                             .min(inner_max_h / ih as f32)
                             .min(1.0);
                         let draw_w = (iw as f32 * scale).max(96.0);
                         let draw_h = (ih as f32 * scale).max(24.0);
                         return Size {
-                            width: (draw_w + pad).clamp(160.0, max_w),
-                            height: (draw_h + pad + ocr_extra).clamp(52.0, max_h),
+                            width: (draw_w + pad).clamp(min_w, max_w),
+                            height: (draw_h + pad + gap + ocr_h)
+                                .clamp(if has_ocr { 240.0 } else { 52.0 }, max_h),
                         };
                     }
                 }
                 Size {
-                    width: default_w,
-                    height: (196.0 + ocr_extra).min(max_h),
+                    width: default_w.max(min_w),
+                    height: (196.0 + gap + ocr_h).min(max_h),
                 }
             }
             ContentKind::File => {
@@ -2861,5 +2956,70 @@ mod tests {
             &TranslationViewState::Idle,
             false
         ));
+    }
+
+    #[test]
+    fn translation_and_image_ocr_bubbles_reserve_full_header_and_text_room() {
+        let entry = make_entry(ContentKind::Text, "Hello world");
+        let loading = compute_adaptive_bubble_size(
+            &entry,
+            &TranslationViewState::Loading {
+                request_id: "req-1".into(),
+                provider: TranslationProvider::Bing,
+                target_lang_code: "zh-CN".into(),
+            },
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert!(loading.width >= 380.0 && loading.height >= 190.0);
+
+        let err_sz = compute_adaptive_bubble_size(
+            &entry,
+            &TranslationViewState::Error {
+                message: "rate limited".into(),
+                provider: TranslationProvider::Google,
+                retryable: true,
+            },
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert!(err_sz.width >= 380.0 && err_sz.height >= 248.0);
+
+        let translated = compute_adaptive_bubble_size(
+            &entry,
+            &TranslationViewState::Translated {
+                text: "这是一段翻译测试结果".repeat(12),
+                provider: TranslationProvider::Bing,
+                target_lang_code: "zh-CN".into(),
+            },
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert!(translated.width >= 380.0 && translated.height >= 230.0);
+        assert!(translated.height <= 440.0);
+
+        let mut img = make_entry(ContentKind::Image, "");
+        img.representations = vec![Representation::image_ref(ImageAttachment {
+            attachment_id: "att-ocr".into(),
+            rel_path: "sample.png".into(),
+            mime: "image/png".into(),
+            width: 1200,
+            height: 800,
+            byte_size: 4096,
+            sha256: "abc".into(),
+        })];
+        img.ocr_text = Some("第一行识别文本\n第二行识别文本\n第三行识别文本\n第四行识别文本\n第五行识别文本\n第六行识别文本".into());
+        let img_ocr = compute_adaptive_bubble_size(
+            &img,
+            &TranslationViewState::Idle,
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert!(img_ocr.width >= 388.0);
+        assert!(img_ocr.height >= 360.0 && img_ocr.height <= 440.0);
     }
 }

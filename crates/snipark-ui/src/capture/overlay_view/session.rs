@@ -1,17 +1,22 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use snipark_capture::{
     AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind,
-    AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DisplaySnapshot, PixelBuffer,
-    PixelRect, RgbaColor, SelectionState, ToolSizeMemory, WindowSnapRect, apply_export_style,
-    composite_virtual_pixel_rect, extract_virtual_magnifier_patch, flatten_annotations,
-    hit_test_window_stack,
+    AnnotationTool, AnnotationToolGroup, CaptureExportStyle, DisplaySnapshot, MosaicMode,
+    PixelBuffer, PixelRect, RgbaColor, SelectionState, SmartMosaicBox, ToolSizeMemory,
+    WindowSnapRect, apply_export_style, composite_virtual_pixel_rect,
+    extract_virtual_magnifier_patch, flatten_annotations, hit_test_window_stack,
+    padded_mosaic_rect_virtual,
 };
 use snipark_domain::{CaptureSettings, EntryId, GlassSettings, Rect, ResolvedLocale, ThemeMode};
 use snipark_i18n::{TextKey, t};
 
-use crate::capture::shared_annotation::{DraftAnnotationParams, build_draft_annotation_item};
+use crate::capture::shared_annotation::{
+    DraftAnnotationParams, blur_radius_for_stroke, build_draft_annotation_item,
+    mosaic_block_size_for_stroke,
+};
 use crate::shared::glass_controls::StripLensSession;
 
 /// Transparent outer elevation shadow margin around the standalone Liquid Glass editor window.
@@ -201,7 +206,9 @@ pub struct CaptureSessionState {
     pub tool_sizes: ToolSizeMemory,
     pub shape_filled: bool,
     pub spotlight_ellipse: bool,
-    pub mosaic_brush_mode: bool,
+    pub mosaic_mode: MosaicMode,
+    pub blur_smart_mode: bool,
+    pub redact_smart_mode: bool,
     pub magnifier_zoom: f32,
     pub group_last_tool: [AnnotationTool; 8],
     pub open_tool_dropdown: Option<AnnotationToolGroup>,
@@ -214,6 +221,14 @@ pub struct CaptureSessionState {
     pub draft_item: Option<AnnotationItem>,
     /// Active multi-segment vertices while using `AnnotationTool::Polyline`.
     pub polyline_points: Vec<(f32, f32)>,
+
+    pub smart_mosaic_loading: bool,
+    pub smart_mosaic_rect: Option<PixelRect>,
+    pub smart_mosaic_boxes: Vec<SmartMosaicBox>,
+    pub smart_mosaic_error: Option<String>,
+    pub hovered_smart_box: Option<usize>,
+    pub smart_mosaic_epoch: u64,
+    pub smart_mosaic_links: HashMap<usize, AnnotationId>,
 
     pub pending_text_pos: Option<(f32, f32)>,
     pub pending_text_display_idx: Option<usize>,
@@ -317,7 +332,9 @@ impl CaptureSessionState {
             tool_sizes,
             shape_filled: false,
             spotlight_ellipse: false,
-            mosaic_brush_mode: false,
+            mosaic_mode: MosaicMode::Rect,
+            blur_smart_mode: false,
+            redact_smart_mode: false,
             magnifier_zoom: 2.0,
             group_last_tool,
             open_tool_dropdown: None,
@@ -329,6 +346,13 @@ impl CaptureSessionState {
             drag: OverlayDrag::None,
             draft_item: None,
             polyline_points: Vec::new(),
+            smart_mosaic_loading: false,
+            smart_mosaic_rect: None,
+            smart_mosaic_boxes: Vec::new(),
+            smart_mosaic_error: None,
+            hovered_smart_box: None,
+            smart_mosaic_epoch: 0,
+            smart_mosaic_links: HashMap::new(),
             pending_text_pos: None,
             pending_text_display_idx: None,
             editing_text_id: None,
@@ -494,20 +518,36 @@ impl CaptureSessionState {
             .unwrap_or(0)
     }
 
-    fn build_flattened_selection(&self) -> Option<(PixelRect, PixelBuffer)> {
-        let pr = self.selection.rect?;
+    fn build_flattened_rect(&self, pr: PixelRect) -> Option<PixelBuffer> {
         if pr.is_empty() {
             return None;
         }
         let cropped = composite_virtual_pixel_rect(&self.display_pairs, pr).ok()?;
         if self.annotations.is_empty() {
-            return Some((pr, cropped));
+            return Some(cropped);
         }
         let mut local_doc = self.annotations.clone();
         for item in &mut local_doc.items {
             item.translate(-(pr.x as f32), -(pr.y as f32));
         }
-        Some((pr, flatten_annotations(&cropped, &local_doc, None)))
+        Some(flatten_annotations(&cropped, &local_doc, None))
+    }
+
+    fn build_flattened_selection(&self) -> Option<(PixelRect, PixelBuffer)> {
+        let pr = self.selection.rect?;
+        let flattened = self.build_flattened_rect(pr)?;
+        Some((pr, flattened))
+    }
+
+    /// Raw unannotated cropped pixels of the active selection for Smart Mosaic OCR scanning,
+    /// ensuring already-placed redactions do not obscure adjacent text on re-scans.
+    pub fn build_raw_selection_image(&self) -> Option<(PixelRect, PixelBuffer)> {
+        let pr = self.selection.rect?;
+        if pr.is_empty() {
+            return None;
+        }
+        let cropped = composite_virtual_pixel_rect(&self.display_pairs, pr).ok()?;
+        Some((pr, cropped))
     }
 
     /// Raw flattened image without outer shadow padding for crisp OCR text recognition.
@@ -515,10 +555,10 @@ impl CaptureSessionState {
         self.build_flattened_selection().map(|(_, buf)| buf)
     }
 
-    /// Final exported/copied/pinned image including annotations, anti-aliased rounded corners,
-    /// and transparent-padded elevation drop shadow when enabled.
-    pub fn build_exported_image(&self) -> Option<PixelBuffer> {
-        let (pr, flattened) = self.build_flattened_selection()?;
+    /// Exports an arbitrary virtual pixel rectangle (active selection or hover-snapped window)
+    /// with annotations, rounded corners, and drop shadow style applied.
+    pub fn build_exported_image_for_rect(&self, pr: PixelRect) -> Option<PixelBuffer> {
+        let flattened = self.build_flattened_rect(pr)?;
         let owner_scale = self
             .displays
             .get(self.hud_owner_display_index(pr))
@@ -530,6 +570,31 @@ impl CaptureSessionState {
             shadow_blur_px: self.shadow_blur as f32 * owner_scale.max(1.0),
         };
         Some(apply_export_style(&flattened, style))
+    }
+
+    /// Final exported/copied/pinned image including annotations, anti-aliased rounded corners,
+    /// and transparent-padded elevation drop shadow when enabled.
+    pub fn build_exported_image(&self) -> Option<PixelBuffer> {
+        let pr = self.selection.rect?;
+        self.build_exported_image_for_rect(pr)
+    }
+
+    /// Maps a virtual physical pixel rect into display-aware logical screen coordinates (`Rect`)
+    /// so in-place pins land pixel-for-pixel over the captured region across HiDPI monitors.
+    pub fn logical_rect_for_pixel_rect(&self, pr: PixelRect) -> Option<Rect> {
+        if pr.is_empty() {
+            return None;
+        }
+        let owner_idx = self.hud_owner_display_index(pr);
+        let meta = self.displays.get(owner_idx)?;
+        let inv_sx = meta.logical_bounds.size.width / meta.physical_bounds.width.max(1) as f32;
+        let inv_sy = meta.logical_bounds.size.height / meta.physical_bounds.height.max(1) as f32;
+        Some(Rect::new(
+            meta.logical_bounds.origin.x + (pr.x - meta.physical_bounds.x) as f32 * inv_sx,
+            meta.logical_bounds.origin.y + (pr.y - meta.physical_bounds.y) as f32 * inv_sy,
+            (pr.width as f32 * inv_sx).max(1.0),
+            (pr.height as f32 * inv_sy).max(1.0),
+        ))
     }
 
     pub fn update_magnifier_at(&mut self, virt_pt: (i32, i32)) -> bool {
@@ -668,6 +733,170 @@ impl CaptureSessionState {
         self.draft_item = None;
     }
 
+    pub fn invalidate_smart_mosaic(&mut self) {
+        self.smart_mosaic_epoch = self.smart_mosaic_epoch.wrapping_add(1);
+        self.smart_mosaic_loading = false;
+        self.smart_mosaic_rect = None;
+        self.smart_mosaic_boxes.clear();
+        self.smart_mosaic_error = None;
+        self.hovered_smart_box = None;
+        self.smart_mosaic_links.clear();
+    }
+
+    /// Returns true if the smart candidate box at `box_idx` currently has a live mosaic annotation
+    /// in `self.annotations` (automatically flips back to false after Undo or Eraser removal).
+    pub fn is_smart_box_redacted(&self, box_idx: usize) -> bool {
+        let Some(&ann_id) = self.smart_mosaic_links.get(&box_idx) else {
+            return false;
+        };
+        self.annotations.items.iter().any(|it| it.id == ann_id)
+    }
+
+    pub fn total_sensitive_count(&self) -> usize {
+        self.smart_mosaic_boxes
+            .iter()
+            .filter(|b| b.sensitive.is_some())
+            .count()
+    }
+
+    pub fn unredacted_sensitive_count(&self) -> usize {
+        self.smart_mosaic_boxes
+            .iter()
+            .enumerate()
+            .filter(|(idx, b)| b.sensitive.is_some() && !self.is_smart_box_redacted(*idx))
+            .count()
+    }
+
+    pub fn is_smart_redact_active(&self) -> bool {
+        self.annot_mode
+            && matches!(
+                (
+                    self.active_tool,
+                    self.mosaic_mode,
+                    self.blur_smart_mode,
+                    self.redact_smart_mode,
+                ),
+                (AnnotationTool::Mosaic, MosaicMode::Smart, _, _)
+                    | (AnnotationTool::Blur, _, true, _)
+                    | (AnnotationTool::SolidRedact, _, _, true)
+            )
+    }
+
+    fn build_smart_redact_kind(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        sx: f32,
+    ) -> (f32, AnnotationKind) {
+        match self.active_tool {
+            AnnotationTool::Blur => {
+                let stroke = self.tool_sizes.get(AnnotationTool::Blur);
+                let radius = blur_radius_for_stroke(stroke, sx);
+                (
+                    stroke * sx,
+                    AnnotationKind::Blur {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        radius,
+                    },
+                )
+            }
+            AnnotationTool::SolidRedact => {
+                let stroke = self.tool_sizes.get(AnnotationTool::SolidRedact);
+                (stroke * sx, AnnotationKind::SolidRedact { x0, y0, x1, y1 })
+            }
+            _ => {
+                let stroke = self.tool_sizes.get(AnnotationTool::Mosaic);
+                let block_size = mosaic_block_size_for_stroke(stroke, sx);
+                (
+                    stroke * sx,
+                    AnnotationKind::Mosaic {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        block_size,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Toggles a Smart Redact candidate box: clicking an unredacted box adds the active redaction
+    /// annotation (`Mosaic`, `Blur`, or `SolidRedact`) with crisp padding; clicking a redacted box
+    /// removes it.
+    pub fn toggle_smart_mosaic_box(&mut self, box_idx: usize, scale_px: f32) -> bool {
+        let Some(sel) = self.selection.rect else {
+            return false;
+        };
+        let Some(bounds_local) = self.smart_mosaic_boxes.get(box_idx).map(|b| b.bounds) else {
+            return false;
+        };
+        if self.is_smart_box_redacted(box_idx) {
+            if let Some(ann_id) = self.smart_mosaic_links.remove(&box_idx) {
+                return self.annotations.remove_by_id(ann_id);
+            }
+            return false;
+        }
+        let sx = scale_px.max(1.0);
+        let (x0, y0, x1, y1) = padded_mosaic_rect_virtual(
+            bounds_local,
+            sel.x as f32,
+            sel.y as f32,
+            sel.width as f32,
+            sel.height as f32,
+            3.0 * sx,
+        );
+        let (stroke_px, kind) = self.build_smart_redact_kind(x0, y0, x1, y1, sx);
+        let id = self
+            .annotations
+            .add_item(self.active_color, stroke_px, kind);
+        self.smart_mosaic_links.insert(box_idx, id);
+        true
+    }
+
+    /// Batch-redacts every unredacted sensitive candidate box using the active redaction tool
+    /// (`Mosaic`, `Blur`, or `SolidRedact`) under a single Undo checkpoint.
+    pub fn redact_all_sensitive_boxes(&mut self, scale_px: f32) -> usize {
+        let Some(sel) = self.selection.rect else {
+            return 0;
+        };
+        let targets: Vec<(usize, Rect)> = self
+            .smart_mosaic_boxes
+            .iter()
+            .enumerate()
+            .filter(|(idx, b)| b.sensitive.is_some() && !self.is_smart_box_redacted(*idx))
+            .map(|(idx, b)| (idx, b.bounds))
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        self.annotations.checkpoint();
+        let sx = scale_px.max(1.0);
+        let mut count = 0usize;
+        for (idx, bounds_local) in targets {
+            let (x0, y0, x1, y1) = padded_mosaic_rect_virtual(
+                bounds_local,
+                sel.x as f32,
+                sel.y as f32,
+                sel.width as f32,
+                sel.height as f32,
+                3.0 * sx,
+            );
+            let (stroke_px, kind) = self.build_smart_redact_kind(x0, y0, x1, y1, sx);
+            let id =
+                self.annotations
+                    .add_item_without_checkpoint(self.active_color, stroke_px, kind);
+            self.smart_mosaic_links.insert(idx, id);
+            count += 1;
+        }
+        count
+    }
+
     pub(super) fn update_draft_item(
         &mut self,
         start: (f32, f32),
@@ -684,7 +913,7 @@ impl CaptureSessionState {
                 scale_px,
                 shape_filled: self.shape_filled,
                 spotlight_ellipse: self.spotlight_ellipse,
-                mosaic_brush_mode: self.mosaic_brush_mode,
+                mosaic_brush_mode: self.mosaic_mode == MosaicMode::Brush,
                 magnifier_zoom: self.magnifier_zoom,
                 start,
                 cur,

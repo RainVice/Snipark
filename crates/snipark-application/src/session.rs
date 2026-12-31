@@ -132,14 +132,18 @@ impl TranslationSession {
 
     /// Applies an async response ONLY if session, entry, content_version, and request_id all match.
     /// Returns `true` if applied, `false` if discarded as stale.
-    pub fn apply_response(
+    pub fn apply_response_with<F>(
         &mut self,
         session_id: &str,
         entry_id: &EntryId,
         content_version: u64,
         request_id: &str,
         result: Result<TranslationResponse, TranslationError>,
-    ) -> bool {
+        format_error: F,
+    ) -> bool
+    where
+        F: FnOnce(&TranslationError) -> (String, bool),
+    {
         if self.session_id != session_id
             || self.active_entry_id.as_ref() != Some(entry_id)
             || self.active_content_version != content_version
@@ -167,21 +171,43 @@ impl TranslationSession {
                 };
             }
             Err(err) => {
-                let retryable = matches!(
-                    err,
-                    TranslationError::Timeout
-                        | TranslationError::RateLimited
-                        | TranslationError::Network(_)
-                        | TranslationError::ProviderError { .. }
-                );
+                let (message, retryable) = format_error(&err);
                 self.state = TranslationViewState::Error {
-                    message: err.to_string(),
+                    message,
                     provider: self.active_provider,
                     retryable,
                 };
             }
         }
         true
+    }
+
+    pub fn apply_response(
+        &mut self,
+        session_id: &str,
+        entry_id: &EntryId,
+        content_version: u64,
+        request_id: &str,
+        result: Result<TranslationResponse, TranslationError>,
+    ) -> bool {
+        self.apply_response_with(
+            session_id,
+            entry_id,
+            content_version,
+            request_id,
+            result,
+            |err| {
+                let retryable = matches!(
+                    err,
+                    TranslationError::Timeout
+                        | TranslationError::RateLimited
+                        | TranslationError::Network(_)
+                        | TranslationError::ProviderError { .. }
+                        | TranslationError::EmptyResponse
+                );
+                (err.to_string(), retryable)
+            },
+        )
     }
 }
 

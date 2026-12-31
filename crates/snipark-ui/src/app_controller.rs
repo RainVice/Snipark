@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui::{App, Entity, KeyBinding, QuitMode, Window, prelude::*};
 use snipark_application::ClipboardService;
 use snipark_capture::PixelBuffer;
-use snipark_domain::{CategoryFilter, EntryId, IngestOutcome};
+use snipark_domain::{CategoryFilter, CommandId, EntryId, IngestOutcome};
 use snipark_i18n::{TextKey, resolve_locale, t};
 use snipark_platform::hotkey::GlobalHotkeyAction;
 use snipark_platform::{
@@ -277,8 +277,12 @@ impl SniparkAppController {
             cfg.ocr_model_manager = Some(ocr_model_manager.clone());
         });
 
+        let initial_pin_sc = config_store
+            .read(cx)
+            .keybindings
+            .primary_label(&CommandId::PinClipboard);
         let capture = cx.new(|_| {
-            CaptureCoordinator::new(
+            let mut coord = CaptureCoordinator::new(
                 crate::capture::controller::CapturePorts {
                     capture: capture_port,
                     ocr: ocr_engine.clone(),
@@ -292,13 +296,16 @@ impl SniparkAppController {
                 initial_theme,
                 initial_glass,
                 capture_callbacks,
-            )
+            );
+            coord.pin_shortcut_label = initial_pin_sc;
+            coord
         });
 
         // Wire AppConfigStore upward callbacks -> WorkspaceModel, CaptureCoordinator, SharedTranslator
         let config_callbacks = {
             let ws_settings = workspace.clone();
             let cap_settings = capture.clone();
+            let cap_keys = capture.clone();
             let tr_settings = shared_translator.clone();
             let ocr_settings = ocr_engine.clone();
             let ws_keys = workspace.clone();
@@ -335,6 +342,10 @@ impl SniparkAppController {
                     });
                 })),
                 on_keybindings_changed: Some(Rc::new(move |next, cx| {
+                    let pin_sc = next.primary_label(&CommandId::PinClipboard);
+                    cap_keys.update(cx, |c, cx| {
+                        c.set_pin_shortcut_label(pin_sc, cx);
+                    });
                     ws_keys.update(cx, |ws, cx| {
                         ws.sync_keybindings(next, cx);
                     });
@@ -375,6 +386,9 @@ impl SniparkAppController {
             let svc_edit = service.clone();
             let cap_ocr = capture.clone();
             let svc_ocr_run = service.clone();
+            let cap_ocr_win = capture.clone();
+            let svc_ocr_win = service.clone();
+            let ws_close_for_ocr_win = workspace.clone();
             let cap_shot = capture.clone();
             let ws_close_for_shot = workspace.clone();
             let sync_flag = sync_store.clone();
@@ -442,6 +456,50 @@ impl SniparkAppController {
                         });
                     }
                 })),
+                on_open_ocr_window_entry: Some(Rc::new(
+                    move |entry_id: EntryId, cached_text: String, current_window, cx| {
+                        let Ok(Some(img)) = svc_ocr_win.read_entry_image_bytes(&entry_id) else {
+                            return;
+                        };
+                        let Ok(buf) = PixelBuffer::from_encoded_bytes(&img.bytes) else {
+                            return;
+                        };
+                        let source_ref = Some((entry_id, img.content_version));
+                        let was_open = ws_close_for_ocr_win.update(cx, |ws, cx| {
+                            let open = ws.panel_window.is_some() || ws.preview_window.is_some();
+                            if open || current_window.is_some() {
+                                close_panel_and_preview_from(ws, current_window, false, cx);
+                            }
+                            open
+                        });
+                        if was_open {
+                            let cap_weak = cap_ocr_win.downgrade();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(40))
+                                    .await;
+                                let _ = cap_weak.update(cx, |c, cx| {
+                                    c.open_ocr_window_with_cached_text(
+                                        buf,
+                                        source_ref,
+                                        cached_text,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .detach();
+                        } else {
+                            cap_ocr_win.update(cx, |c, cx| {
+                                c.open_ocr_window_with_cached_text(
+                                    buf,
+                                    source_ref,
+                                    cached_text,
+                                    cx,
+                                );
+                            });
+                        }
+                    },
+                )),
                 on_start_screenshot: Some(Rc::new(move |current_window, cx| {
                     launch_screenshot_after_closing_panel(
                         &ws_close_for_shot,
@@ -821,7 +879,7 @@ impl SniparkAppController {
                                 }
                                 GlobalHotkeyAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
-                                        c.pin_from_os_clipboard(cx);
+                                        c.handle_pin_hotkey(cx);
                                     });
                                 }
                                 GlobalHotkeyAction::OpenCategory(cid) => {

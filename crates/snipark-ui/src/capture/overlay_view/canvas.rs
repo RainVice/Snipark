@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use gpui::{
     Bounds, Context, CursorStyle, DispatchPhase, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Render, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
+    ObjectFit, PathBuilder, Render, SharedString, Window, canvas, div, img, point, prelude::*, px,
+    rgb, rgba,
 };
 use snipark_capture::{AnnotationHandle, AnnotationKind};
 use snipark_domain::{GlassEngine, Rect, ThemeMode};
@@ -129,7 +130,32 @@ impl Render for CaptureOverlayView {
         let tool_sizes = s.tool_sizes.clone();
         let shape_filled = s.shape_filled;
         let spotlight_ellipse = s.spotlight_ellipse;
-        let mosaic_brush_mode = s.mosaic_brush_mode;
+        let mosaic_mode = s.mosaic_mode;
+        let blur_smart_mode = s.blur_smart_mode;
+        let redact_smart_mode = s.redact_smart_mode;
+        let smart_redact_active = s.is_smart_redact_active();
+        let smart_mosaic_loading = s.smart_mosaic_loading;
+        let smart_mosaic_total = s.smart_mosaic_boxes.len();
+        let smart_mosaic_sensitive_total = s.total_sensitive_count();
+        let smart_mosaic_sensitive_unredacted = s.unredacted_sensitive_count();
+        let hovered_smart_box = s.hovered_smart_box;
+        let show_smart_boxes = smart_redact_active && !is_dragging;
+        let smart_boxes_for_paint: Vec<(Rect, bool, bool, bool)> = if show_smart_boxes {
+            s.smart_mosaic_boxes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        b.bounds,
+                        b.sensitive.is_some(),
+                        s.is_smart_box_redacted(i),
+                        hovered_smart_box == Some(i),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let magnifier_zoom = s.magnifier_zoom;
         let group_last_tool = s.group_last_tool;
         let open_tool_dropdown = s.open_tool_dropdown;
@@ -171,8 +197,13 @@ impl Render for CaptureOverlayView {
         } else {
             None
         };
-        let src_entry_ref = s.source_entry_ref.clone();
         let _ = s;
+        let pin_shortcut = self
+            .coordinator
+            .read(cx)
+            .pin_shortcut_label
+            .clone()
+            .map(SharedString::from);
 
         let src_pixels = self.display_image.clone();
         let view_weak_drag = cx.entity().downgrade();
@@ -528,6 +559,115 @@ impl Render for CaptureOverlayView {
                 }
                 _ => {}
             }
+        }
+
+        // 3b. Smart Mosaic clickable OCR candidate boxes (UI overlay only; never exported)
+        if !smart_boxes_for_paint.is_empty()
+            && let Some(sel_phys) = sel_phys_opt
+            && let Some(vis_phys) = sel_phys.intersection(disp_phys)
+        {
+            let clip_l = phys_to_ui_x(vis_phys.x as f32);
+            let clip_t = phys_to_ui_y(vis_phys.y as f32);
+            let clip_r = phys_to_ui_x(vis_phys.right() as f32);
+            let clip_b = phys_to_ui_y(vis_phys.bottom() as f32);
+            let sel_origin_x = sel_phys.x as f32;
+            let sel_origin_y = sel_phys.y as f32;
+            let img_l = img_rect.left();
+            let img_t = img_rect.top();
+            let disp_x = disp_phys.x as f32;
+            let disp_y = disp_phys.y as f32;
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(clip_l))
+                    .top(px(clip_t))
+                    .w(px((clip_r - clip_l).max(1.0)))
+                    .h(px((clip_b - clip_t).max(1.0)))
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let ox = bounds.origin.x.as_f32() - clip_l;
+                                let oy = bounds.origin.y.as_f32() - clip_t;
+                                for &(b, is_sens, is_redacted, is_hovered) in &smart_boxes_for_paint
+                                {
+                                    let bx0 =
+                                        ox + img_l + (sel_origin_x + b.origin.x - disp_x) * inv_sx;
+                                    let by0 =
+                                        oy + img_t + (sel_origin_y + b.origin.y - disp_y) * inv_sy;
+                                    let bw = (b.size.width * inv_sx).max(6.0);
+                                    let bh = (b.size.height * inv_sy).max(6.0);
+                                    let pad = 2.0f32;
+                                    let box_bounds = Bounds::new(
+                                        point(px(bx0 - pad), px(by0 - pad)),
+                                        gpui::size(px(bw + pad * 2.0), px(bh + pad * 2.0)),
+                                    );
+                                    let (fill_col, border_col, border_w, border_style): (
+                                        Hsla,
+                                        Hsla,
+                                        f32,
+                                        gpui::BorderStyle,
+                                    ) = if is_redacted {
+                                        (
+                                            if is_hovered {
+                                                rgba(0x10B9812E).into()
+                                            } else {
+                                                rgba(0x10B98118).into()
+                                            },
+                                            if is_hovered {
+                                                rgba(0x34D399FF).into()
+                                            } else {
+                                                rgba(0x10B981BB).into()
+                                            },
+                                            if is_hovered { 1.75 } else { 1.25 },
+                                            gpui::BorderStyle::Dashed,
+                                        )
+                                    } else if is_sens {
+                                        (
+                                            if is_hovered {
+                                                rgba(0xF59E0B42).into()
+                                            } else {
+                                                rgba(0xF59E0B24).into()
+                                            },
+                                            if is_hovered {
+                                                rgba(0xFBBF24FF).into()
+                                            } else {
+                                                rgba(0xF59E0BD8).into()
+                                            },
+                                            if is_hovered { 2.0 } else { 1.5 },
+                                            gpui::BorderStyle::Solid,
+                                        )
+                                    } else {
+                                        (
+                                            if is_hovered {
+                                                rgba(0x38BDF82C).into()
+                                            } else {
+                                                rgba(0x38BDF812).into()
+                                            },
+                                            if is_hovered {
+                                                rgba(0x7DD3FCFF).into()
+                                            } else {
+                                                rgba(0x38BDF899).into()
+                                            },
+                                            if is_hovered { 1.75 } else { 1.25 },
+                                            gpui::BorderStyle::Solid,
+                                        )
+                                    };
+                                    window.paint_quad(gpui::quad(
+                                        box_bounds,
+                                        px(4.0),
+                                        fill_col,
+                                        gpui::Edges::all(px(border_w)),
+                                        border_col,
+                                        border_style,
+                                    ));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+            );
         }
 
         // 4. Selection border, hollow exterior shadow, 8 always-visible resize handles, Dimensions HUD
@@ -987,7 +1127,14 @@ impl Render for CaptureOverlayView {
             tool_sizes,
             shape_filled,
             spotlight_ellipse,
-            mosaic_brush_mode,
+            mosaic_mode,
+            blur_smart_mode,
+            redact_smart_mode,
+            smart_redact_active,
+            smart_mosaic_loading,
+            smart_mosaic_total,
+            smart_mosaic_sensitive_total,
+            smart_mosaic_sensitive_unredacted,
             magnifier_zoom,
             group_last_tool,
             open_tool_dropdown,
@@ -1000,7 +1147,7 @@ impl Render for CaptureOverlayView {
             can_redo,
             has_selected_ann,
             pending_text_pos,
-            src_entry_ref,
+            pin_shortcut,
         };
 
         let mut dock_avoid_rect: Option<Rect> = None;

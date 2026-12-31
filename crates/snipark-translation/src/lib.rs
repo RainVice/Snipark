@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ const BING_PRIMARY_ORIGIN: &str = "https://cn.bing.com";
 const BING_FALLBACK_ORIGIN: &str = "https://www.bing.com";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const GOOGLE_CLIENTS5_URL: &str = "https://clients5.google.com/translate_a/t";
 const GOOGLE_GTX_URL: &str = "https://translate.googleapis.com/translate_a/single";
 const MYMEMORY_GET_URL: &str = "https://api.mymemory.translated.net/get";
 const MYMEMORY_MAX_CHUNK_BYTES: usize = 450;
@@ -37,12 +39,21 @@ pub enum TranslationError {
     RateLimited,
     #[error("translation request timed out")]
     Timeout,
+    #[error("translation request was cancelled")]
+    Cancelled,
     #[error("network error: {0}")]
     Network(String),
     #[error("provider error ({status}): {detail}")]
     ProviderError { status: u16, detail: String },
     #[error("empty translation response")]
     EmptyResponse,
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), TranslationError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(TranslationError::Cancelled);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +184,16 @@ impl FreeMachineTranslator {
         settings: &TranslationSettings,
         req: &TranslationRequest,
     ) -> Result<TranslationResponse, TranslationError> {
-        self.translate_with_override(settings, req, None)
+        self.translate_with_override(settings, req, None, None)
+    }
+
+    pub fn translate_cancellable(
+        &self,
+        settings: &TranslationSettings,
+        req: &TranslationRequest,
+        cancel: &AtomicBool,
+    ) -> Result<TranslationResponse, TranslationError> {
+        self.translate_with_override(settings, req, None, Some(cancel))
     }
 
     /// Tests connectivity strictly with synthetic text (`"Hello, Snipark!"`), respecting `offline_only`.
@@ -187,7 +207,7 @@ impl FreeMachineTranslator {
         }
         let req = TranslationRequest::new("Hello, Snipark!", settings, ui_locale, false, true);
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        self.dispatch_provider(req.provider, &req, timeout, None)
+        self.dispatch_provider(req.provider, &req, timeout, None, None)
     }
 
     fn translate_with_override(
@@ -195,7 +215,9 @@ impl FreeMachineTranslator {
         settings: &TranslationSettings,
         req: &TranslationRequest,
         endpoint_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<TranslationResponse, TranslationError> {
+        check_cancelled(cancel)?;
         if settings.offline_only {
             return Err(TranslationError::OfflineModeBlocked);
         }
@@ -218,7 +240,7 @@ impl FreeMachineTranslator {
         }
 
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        self.dispatch_provider(req.provider, req, timeout, endpoint_override)
+        self.dispatch_provider(req.provider, req, timeout, endpoint_override, cancel)
     }
 
     fn dispatch_provider(
@@ -227,18 +249,24 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         endpoint_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<TranslationResponse, TranslationError> {
+        check_cancelled(cancel)?;
         let translated = match provider {
-            TranslationProvider::Bing => self.translate_bing(req, timeout, endpoint_override)?,
+            TranslationProvider::Bing => {
+                self.translate_bing(req, timeout, endpoint_override, cancel)?
+            }
             TranslationProvider::Google => {
-                self.translate_google(req, timeout, endpoint_override.unwrap_or(GOOGLE_GTX_URL))?
+                self.translate_google(req, timeout, endpoint_override, cancel)?
             }
             TranslationProvider::MyMemory => self.translate_mymemory(
                 req,
                 timeout,
                 endpoint_override.unwrap_or(MYMEMORY_GET_URL),
+                cancel,
             )?,
         };
+        check_cancelled(cancel)?;
 
         Ok(TranslationResponse {
             request_id: req.request_id.clone(),
@@ -253,11 +281,14 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         origin_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
         let target = bing_lang_code(&req.target_lang_code);
 
         for attempt in 0..2 {
-            let token = self.resolve_bing_token(timeout, origin_override, attempt > 0)?;
+            check_cancelled(cancel)?;
+            let token = self.resolve_bing_token(timeout, origin_override, attempt > 0, cancel)?;
+            check_cancelled(cancel)?;
             let iid_param = if token.iid.matches('.').count() >= 2 {
                 token.iid.clone()
             } else {
@@ -290,6 +321,7 @@ impl FreeMachineTranslator {
                 req_builder = req_builder.header("Cookie", &token.cookie_header);
             }
             let mut resp = req_builder.send(form_body).map_err(map_ureq_err)?;
+            check_cancelled(cancel)?;
 
             let status = resp.status().as_u16();
             if (status == 401 || status == 403) && attempt == 0 {
@@ -328,7 +360,9 @@ impl FreeMachineTranslator {
         timeout: Duration,
         origin_override: Option<&str>,
         force_refresh: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<BingSessionToken, TranslationError> {
+        check_cancelled(cancel)?;
         if !force_refresh
             && let Ok(slot) = self.bing_token.lock()
             && let Some(cached) = slot.as_ref()
@@ -345,6 +379,7 @@ impl FreeMachineTranslator {
 
         let mut last_err = TranslationError::Network("failed to fetch Bing translator page".into());
         for origin in candidates {
+            check_cancelled(cancel)?;
             match self.fetch_bing_token_from(origin, timeout) {
                 Ok(tok) => {
                     if let Ok(mut slot) = self.bing_token.lock() {
@@ -412,31 +447,116 @@ impl FreeMachineTranslator {
         &self,
         req: &TranslationRequest,
         timeout: Duration,
-        base_url: &str,
+        endpoint_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
         let tl = google_lang_code(&req.target_lang_code);
-        let url = format!("{base_url}?client=gtx&sl=auto&tl={tl}&dt=t&ie=UTF-8&oe=UTF-8");
+        let endpoints: Vec<(String, bool)> = match endpoint_override {
+            Some(base_url) => vec![(
+                format!("{base_url}?client=gtx&sl=auto&tl={tl}&dt=t&ie=UTF-8&oe=UTF-8"),
+                false,
+            )],
+            None => vec![
+                (
+                    format!(
+                        "{GOOGLE_CLIENTS5_URL}?client=dict-chrome-ex&sl=auto&tl={tl}&ie=UTF-8&oe=UTF-8"
+                    ),
+                    true,
+                ),
+                (
+                    format!(
+                        "{GOOGLE_GTX_URL}?client=dict-chrome-ex&sl=auto&tl={tl}&dt=t&ie=UTF-8&oe=UTF-8"
+                    ),
+                    false,
+                ),
+                (
+                    format!("{GOOGLE_GTX_URL}?client=gtx&sl=auto&tl={tl}&dt=t&ie=UTF-8&oe=UTF-8"),
+                    false,
+                ),
+            ],
+        };
+        self.translate_google_endpoints(req, timeout, &endpoints, cancel)
+    }
+
+    fn translate_google_endpoints(
+        &self,
+        req: &TranslationRequest,
+        timeout: Duration,
+        endpoints: &[(String, bool)],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, TranslationError> {
         let form_body = form_urlencoded::Serializer::new(String::new())
             .append_pair("q", &req.text)
             .finish();
+        let deadline = Instant::now() + timeout;
+        let mut saw_rate_limit = false;
+        let mut last_err = TranslationError::EmptyResponse;
 
-        let mut resp = self
-            .agent()
-            .post(&url)
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send(form_body)
-            .map_err(map_ureq_err)?;
+        for (idx, (url, is_clients5)) in endpoints.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if saw_rate_limit {
+                    TranslationError::RateLimited
+                } else {
+                    TranslationError::Timeout
+                });
+            }
+            let attempt_timeout = if idx + 1 < endpoints.len() {
+                remaining.min(Duration::from_secs(8))
+            } else {
+                remaining
+            };
 
-        check_http_status(&mut resp)?;
-        let raw = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| TranslationError::Network(e.to_string()))?;
+            let resp_res = self
+                .agent()
+                .post(url)
+                .config()
+                .timeout_global(Some(attempt_timeout))
+                .build()
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send(form_body.as_str())
+                .map_err(map_ureq_err);
+            check_cancelled(cancel)?;
 
-        parse_google_gtx_json(&raw).ok_or(TranslationError::EmptyResponse)
+            let mut resp = match resp_res {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = err;
+                    continue;
+                }
+            };
+
+            if let Err(err) = check_http_status(&mut resp) {
+                if matches!(err, TranslationError::RateLimited) {
+                    saw_rate_limit = true;
+                }
+                last_err = err;
+                continue;
+            }
+            let raw = match resp.body_mut().read_to_string() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = TranslationError::Network(e.to_string());
+                    continue;
+                }
+            };
+            let parsed = if *is_clients5 {
+                parse_google_clients5_json(&raw).or_else(|| parse_google_gtx_json(&raw))
+            } else {
+                parse_google_gtx_json(&raw).or_else(|| parse_google_clients5_json(&raw))
+            };
+            if let Some(text) = parsed {
+                return Ok(text);
+            }
+            last_err = TranslationError::EmptyResponse;
+        }
+
+        if saw_rate_limit {
+            Err(TranslationError::RateLimited)
+        } else {
+            Err(last_err)
+        }
     }
 
     fn translate_mymemory(
@@ -444,6 +564,7 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         base_url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
         let dst = mymemory_lang_code(&req.target_lang_code);
         let src = detect_source_lang_for_mymemory(&req.text, dst);
@@ -452,6 +573,7 @@ impl FreeMachineTranslator {
         let chunks = split_mymemory_chunks(&req.text, MYMEMORY_MAX_CHUNK_BYTES);
         let mut out = String::new();
         for (idx, chunk) in chunks.iter().enumerate() {
+            check_cancelled(cancel)?;
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 if idx > 0 {
@@ -473,6 +595,7 @@ impl FreeMachineTranslator {
                 .build()
                 .call()
                 .map_err(map_ureq_err)?;
+            check_cancelled(cancel)?;
 
             check_http_status(&mut resp)?;
             let parsed: MyMemoryResponse = resp
@@ -668,6 +791,56 @@ pub fn parse_google_gtx_json(raw: &str) -> Option<String> {
         {
             out.push_str(piece);
         }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Parses Google `clients5.google.com/translate_a/t?client=dict-chrome-ex` JSON responses:
+/// - `sl=auto`: `[["translated", "src"], ...]`
+/// - explicit `sl`: `["translated", ...]`
+/// - object fallback: `{"sentences": [{"trans": "..."}]}`
+pub fn parse_google_clients5_json(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let mut out = String::new();
+    match &v {
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::String(s) => out.push_str(s),
+                    Value::Array(inner) => {
+                        if let Some(s) = inner.first().and_then(Value::as_str) {
+                            out.push_str(s);
+                        } else {
+                            for nested in inner {
+                                if let Some(s) = nested
+                                    .as_array()
+                                    .and_then(|pair| pair.first())
+                                    .and_then(Value::as_str)
+                                {
+                                    out.push_str(s);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(sentences) = obj.get("sentences").and_then(Value::as_array) {
+                for sentence in sentences {
+                    if let Some(trans) = sentence.get("trans").and_then(Value::as_str) {
+                        out.push_str(trans);
+                    }
+                }
+            }
+        }
+        _ => return None,
     }
     let trimmed = out.trim().to_string();
     if trimmed.is_empty() {
@@ -908,7 +1081,7 @@ mod tests {
             );
             let origin = format!("http://{addr}");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&origin))
+                .translate_with_override(&settings, &req, Some(&origin), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::Bing);
             assert_eq!(res.translated_text, "世界你好");
@@ -943,7 +1116,7 @@ mod tests {
             );
             let url = format!("http://{addr}/translate_a/single");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&url))
+                .translate_with_override(&settings, &req, Some(&url), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::Google);
             assert_eq!(res.translated_text, "第一句。第二句。");
@@ -971,7 +1144,7 @@ mod tests {
             );
             let url = format!("http://{addr}/get");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&url))
+                .translate_with_override(&settings, &req, Some(&url), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::MyMemory);
             assert_eq!(res.translated_text, "你好世界");
@@ -998,7 +1171,7 @@ mod tests {
         let req = TranslationRequest::new("hello", &settings, ResolvedLocale::EnUs, false, false);
         let url = format!("http://{addr}/translate_a/single");
         assert_eq!(
-            tr.translate_with_override(&settings, &req, Some(&url)),
+            tr.translate_with_override(&settings, &req, Some(&url), None),
             Err(TranslationError::RateLimited)
         );
         let _ = srv.join().unwrap();
@@ -1014,5 +1187,80 @@ mod tests {
         let chunks = split_mymemory_chunks(&long_text, 450);
         assert!(chunks.len() >= 2);
         assert!(chunks.iter().all(|c| c.len() <= 450));
+    }
+
+    #[test]
+    fn cancelled_flag_aborts_translation_immediately() {
+        let tr = FreeMachineTranslator::new();
+        let settings = TranslationSettings {
+            enabled: true,
+            provider: TranslationProvider::Bing,
+            consent_accepted: true,
+            ..Default::default()
+        };
+        let req = TranslationRequest::new("hello", &settings, ResolvedLocale::ZhCn, false, false);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            tr.translate_cancellable(&settings, &req, &cancel),
+            Err(TranslationError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn google_multi_endpoint_fallback_recovers_from_429_and_parses_clients5() {
+        assert_eq!(
+            parse_google_clients5_json(r#"[["你好，世界","en"]]"#).as_deref(),
+            Some("你好，世界")
+        );
+        assert_eq!(
+            parse_google_clients5_json(r#"["第一句。","第二句。"]"#).as_deref(),
+            Some("第一句。第二句。")
+        );
+        assert_eq!(
+            parse_google_clients5_json(r#"{"sentences":[{"trans":"你好"}]}"#).as_deref(),
+            Some("你好")
+        );
+
+        let (addr, srv) = spawn_mock_http_sequence(vec![
+            ("429 Too Many Requests", "text/plain", "", "rate limited"),
+            (
+                "200 OK",
+                "application/json",
+                "",
+                r#"[["备用通道成功","en"]]"#,
+            ),
+        ]);
+        let tr = FreeMachineTranslator::new();
+        let settings = TranslationSettings {
+            enabled: true,
+            provider: TranslationProvider::Google,
+            consent_accepted: true,
+            ..Default::default()
+        };
+        let req = TranslationRequest::new(
+            "Fallback works",
+            &settings,
+            ResolvedLocale::ZhCn,
+            false,
+            false,
+        );
+        let endpoints = vec![
+            (
+                format!("http://{addr}/translate_a/t?client=dict-chrome-ex"),
+                true,
+            ),
+            (
+                format!("http://{addr}/translate_a/single?client=dict-chrome-ex"),
+                false,
+            ),
+        ];
+        let translated = tr
+            .translate_google_endpoints(&req, Duration::from_secs(5), &endpoints, None)
+            .unwrap();
+        assert_eq!(translated, "备用通道成功");
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("/translate_a/t"));
+        assert!(seen[1].contains("/translate_a/single"));
     }
 }

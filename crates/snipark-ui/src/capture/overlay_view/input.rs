@@ -4,7 +4,7 @@ use gpui::{
 };
 use snipark_capture::{
     AnnotationHandle, AnnotationItem, AnnotationKind, AnnotationTool, AnnotationToolGroup,
-    ResizeHandle, hit_test_window_stack,
+    MosaicMode, ResizeHandle, build_smart_mosaic_boxes, hit_test_smart_box, hit_test_window_stack,
 };
 use snipark_domain::Rect;
 use snipark_i18n::{TextKey, t};
@@ -377,11 +377,35 @@ impl CaptureOverlayView {
                 ..
             } => {
                 let idx = if moved { hover_idx } else { initial_idx };
-                self.session.update(cx, |s, cx| {
+                let trigger_smart_mosaic = self.session.update(cx, |s, cx| {
+                    let mut start_smart = false;
                     match control_id {
                         "shape-fill" => s.shape_filled = idx == 1,
                         "spot-shape" => s.spotlight_ellipse = idx == 1,
-                        "mosaic-mode" => s.mosaic_brush_mode = idx == 1,
+                        "mosaic-mode" => {
+                            s.mosaic_mode = MosaicMode::from_index(idx);
+                            if !s.is_smart_redact_active() {
+                                s.hovered_smart_box = None;
+                            } else {
+                                start_smart = true;
+                            }
+                        }
+                        "blur-mode" => {
+                            s.blur_smart_mode = idx == 1;
+                            if !s.is_smart_redact_active() {
+                                s.hovered_smart_box = None;
+                            } else {
+                                start_smart = true;
+                            }
+                        }
+                        "redact-mode" => {
+                            s.redact_smart_mode = idx == 1;
+                            if !s.is_smart_redact_active() {
+                                s.hovered_smart_box = None;
+                            } else {
+                                start_smart = true;
+                            }
+                        }
                         "mag-zoom" => {
                             let z = match idx {
                                 1 => 3.0,
@@ -393,7 +417,11 @@ impl CaptureOverlayView {
                         _ => {}
                     }
                     cx.notify();
+                    start_smart
                 });
+                if trigger_smart_mosaic {
+                    self.ensure_smart_mosaic_detected(cx);
+                }
                 cx.notify();
             }
             CaptureUiDrag::SizeSlider {
@@ -464,6 +492,7 @@ impl CaptureOverlayView {
                 if s.selection.rect.is_some() && !s.editor_only {
                     if s.annotations.is_empty() {
                         s.selection.rect = None;
+                        s.invalidate_smart_mosaic();
                         s.selection.hover_snap =
                             s.hover_snap_stack.get(s.hover_snap_level).copied();
                         cx.notify();
@@ -676,6 +705,28 @@ impl CaptureOverlayView {
                             Some(String::new())
                         }
                     }
+                    AnnotationTool::Mosaic | AnnotationTool::Blur | AnnotationTool::SolidRedact => {
+                        if s.is_smart_redact_active()
+                            && let Some(sel) = s.selection.rect
+                        {
+                            let lx = px_x - sel.x as f32;
+                            let ly = px_y - sel.y as f32;
+                            if let Some(box_idx) =
+                                hit_test_smart_box(&s.smart_mosaic_boxes, lx, ly, 3.0 * sx.max(1.0))
+                            {
+                                s.toggle_smart_mosaic_box(box_idx, sx);
+                                cx.notify();
+                                return None;
+                            }
+                        }
+                        s.drag = OverlayDrag::Drawing {
+                            start_px: (px_x, px_y),
+                            points: vec![(px_x, px_y)],
+                        };
+                        s.update_draft_item((px_x, px_y), (px_x, px_y), &[(px_x, px_y)], sx);
+                        cx.notify();
+                        None
+                    }
                     _ => {
                         s.drag = OverlayDrag::Drawing {
                             start_px: (px_x, px_y),
@@ -760,6 +811,22 @@ impl CaptureOverlayView {
                         s.last_wheel_checkpoint_id = None;
                         changed = true;
                     }
+                    let next_smart_hover = if s.is_smart_redact_active()
+                        && let Some(sel) = s.selection.rect
+                    {
+                        hit_test_smart_box(
+                            &s.smart_mosaic_boxes,
+                            virt.0 as f32 - sel.x as f32,
+                            virt.1 as f32 - sel.y as f32,
+                            3.0 * sx.max(1.0),
+                        )
+                    } else {
+                        None
+                    };
+                    if next_smart_hover != s.hovered_smart_box {
+                        s.hovered_smart_box = next_smart_hover;
+                        changed = true;
+                    }
                     if !s.editor_only && !s.annot_mode && s.selection.rect.is_none() {
                         probe_uia = true;
                         let next_stack = hit_test_window_stack(
@@ -807,8 +874,11 @@ impl CaptureOverlayView {
                             {
                                 CursorStyle::OpenHand
                             }
+                            _ if s.hovered_smart_box.is_some() => CursorStyle::PointingHand,
                             _ => CursorStyle::Crosshair,
                         };
+                    } else if s.hovered_smart_box.is_some() {
+                        cursor_style = CursorStyle::PointingHand;
                     }
                     if s.annot_mode
                         && s.active_tool == AnnotationTool::Polyline
@@ -913,12 +983,20 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.stop_refresh_hold(cx);
-        let auto_enter_recording = self.session.update(cx, |s, cx| {
+        let (auto_enter_recording, trigger_smart_mosaic) = self.session.update(cx, |s, cx| {
             match std::mem::replace(&mut s.drag, OverlayDrag::None) {
                 OverlayDrag::Selection => {
                     s.selection.end_drag();
+                    if s.selection.rect != s.smart_mosaic_rect {
+                        s.invalidate_smart_mosaic();
+                    }
+                    let want_smart = s.is_smart_redact_active()
+                        && s.selection.rect.is_some_and(|r| !r.is_empty());
                     cx.notify();
-                    s.recording_mode && s.selection.rect.is_some_and(|r| !r.is_empty())
+                    (
+                        s.recording_mode && s.selection.rect.is_some_and(|r| !r.is_empty()),
+                        want_smart,
+                    )
                 }
                 OverlayDrag::Drawing { .. } => {
                     if let Some(item) = s.draft_item.take() {
@@ -926,16 +1004,18 @@ impl CaptureOverlayView {
                             .add_item(item.color, item.stroke_width, item.kind);
                     }
                     cx.notify();
-                    false
+                    (false, false)
                 }
                 OverlayDrag::MovingAnnotation { .. }
                 | OverlayDrag::ResizingAnnotation { .. }
                 | OverlayDrag::Erasing { .. }
-                | OverlayDrag::None => false,
+                | OverlayDrag::None => (false, false),
             }
         });
         if auto_enter_recording {
             self.trigger_record_mode(cx);
+        } else if trigger_smart_mosaic {
+            self.ensure_smart_mosaic_detected(cx);
         }
     }
 
@@ -1015,10 +1095,15 @@ impl CaptureOverlayView {
             "a" if ctrl_or_cmd && !self.editor_only => {
                 cx.stop_propagation();
                 let disp_phys = self.display_physical_bounds;
-                self.session.update(cx, |s, cx| {
+                let trigger_smart = self.session.update(cx, |s, cx| {
                     s.selection.toggle_display_or_all(disp_phys);
+                    s.invalidate_smart_mosaic();
                     cx.notify();
+                    s.is_smart_redact_active()
                 });
+                if trigger_smart {
+                    self.ensure_smart_mosaic_detected(cx);
+                }
             }
             "enter" | "return" => {
                 cx.stop_propagation();
@@ -1120,6 +1205,9 @@ impl CaptureOverlayView {
                 let step = if ks.modifiers.shift { -10 } else { -1 };
                 self.session.update(cx, |s, cx| {
                     s.selection.nudge(0, step);
+                    if s.selection.rect != s.smart_mosaic_rect {
+                        s.invalidate_smart_mosaic();
+                    }
                     cx.notify();
                 });
             }
@@ -1128,6 +1216,9 @@ impl CaptureOverlayView {
                 let step = if ks.modifiers.shift { 10 } else { 1 };
                 self.session.update(cx, |s, cx| {
                     s.selection.nudge(0, step);
+                    if s.selection.rect != s.smart_mosaic_rect {
+                        s.invalidate_smart_mosaic();
+                    }
                     cx.notify();
                 });
             }
@@ -1136,6 +1227,9 @@ impl CaptureOverlayView {
                 let step = if ks.modifiers.shift { -10 } else { -1 };
                 self.session.update(cx, |s, cx| {
                     s.selection.nudge(step, 0);
+                    if s.selection.rect != s.smart_mosaic_rect {
+                        s.invalidate_smart_mosaic();
+                    }
                     cx.notify();
                 });
             }
@@ -1144,6 +1238,9 @@ impl CaptureOverlayView {
                 let step = if ks.modifiers.shift { 10 } else { 1 };
                 self.session.update(cx, |s, cx| {
                     s.selection.nudge(step, 0);
+                    if s.selection.rect != s.smart_mosaic_rect {
+                        s.invalidate_smart_mosaic();
+                    }
                     cx.notify();
                 });
             }
@@ -1249,9 +1346,80 @@ impl CaptureOverlayView {
         });
     }
 
+    pub(super) fn ensure_smart_mosaic_detected(&mut self, cx: &mut Context<Self>) {
+        let req = self.session.update(cx, |s, cx| {
+            if !s.is_smart_redact_active() {
+                return None;
+            }
+            let (sel_rect, raw_img) = s.build_raw_selection_image()?;
+            if s.smart_mosaic_rect == Some(sel_rect)
+                && (s.smart_mosaic_loading || s.smart_mosaic_error.is_none())
+            {
+                return None;
+            }
+            s.smart_mosaic_epoch = s.smart_mosaic_epoch.wrapping_add(1);
+            let epoch = s.smart_mosaic_epoch;
+            s.smart_mosaic_loading = true;
+            s.smart_mosaic_rect = Some(sel_rect);
+            s.smart_mosaic_boxes.clear();
+            s.smart_mosaic_error = None;
+            s.hovered_smart_box = None;
+            s.smart_mosaic_links.clear();
+            cx.notify();
+            Some((epoch, sel_rect, raw_img))
+        });
+        let Some((req_epoch, sel_rect, raw_img)) = req else {
+            return;
+        };
+        let img_w = raw_img.width;
+        let img_h = raw_img.height;
+        let session_weak = self.session.downgrade();
+        let coord = self.coordinator.clone();
+        coord.update(cx, |c, cx| {
+            c.run_ocr_for_smart_mosaic(
+                raw_img,
+                move |outcome, cx| {
+                    let _ = session_weak.update(cx, |s, cx| {
+                        if s.smart_mosaic_epoch != req_epoch || s.selection.rect != Some(sel_rect) {
+                            return;
+                        }
+                        s.smart_mosaic_loading = false;
+                        match outcome {
+                            Ok(ocr) => {
+                                s.smart_mosaic_boxes = build_smart_mosaic_boxes(&ocr, img_w, img_h);
+                                s.smart_mosaic_error = None;
+                            }
+                            Err(err) => {
+                                s.smart_mosaic_boxes.clear();
+                                s.smart_mosaic_error = Some(err.clone());
+                                s.show_status_toast(err, true);
+                            }
+                        }
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+        });
+    }
+
+    pub(super) fn redact_all_sensitive_smart_boxes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
+        self.session.update(cx, |s, cx| {
+            if s.redact_all_sensitive_boxes(sx) > 0 {
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn select_tool(&mut self, tool: AnnotationTool, cx: &mut Context<Self>) {
         let scale = self.display_scale_factor;
-        self.session.update(cx, |s, cx| {
+        let trigger_smart = self.session.update(cx, |s, cx| {
             if !s.polyline_points.is_empty() && tool != AnnotationTool::Polyline {
                 s.commit_polyline(scale);
             }
@@ -1260,11 +1428,19 @@ impl CaptureOverlayView {
             s.group_last_tool[tool.group().index()] = tool;
             s.sync_active_tool_size_from_memory();
             s.open_tool_dropdown = None;
+            let want_smart = s.is_smart_redact_active();
+            if !want_smart {
+                s.hovered_smart_box = None;
+            }
             cx.notify();
+            want_smart
         });
         self.coordinator.update(cx, |c, _| {
             c.last_tool = tool;
         });
+        if trigger_smart {
+            self.ensure_smart_mosaic_detected(cx);
+        }
     }
 
     pub(super) fn click_tool_group(
@@ -1274,7 +1450,7 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) {
         let scale = self.display_scale_factor;
-        let selected_tool = self.session.update(cx, |s, cx| {
+        let (selected_tool, trigger_smart) = self.session.update(cx, |s, cx| {
             let remembered = s.group_last_tool[group.index()];
             let already_active = s.annot_mode && s.active_tool.group() == group;
             if group.has_dropdown() && (toggle_dropdown_only || already_active) {
@@ -1288,8 +1464,9 @@ impl CaptureOverlayView {
                 } else {
                     Some(group)
                 };
+                let want_smart = s.is_smart_redact_active();
                 cx.notify();
-                return Some(s.active_tool);
+                return (Some(s.active_tool), want_smart);
             }
             if !s.polyline_points.is_empty() && remembered != AnnotationTool::Polyline {
                 s.commit_polyline(scale);
@@ -1298,13 +1475,20 @@ impl CaptureOverlayView {
             s.active_tool = remembered;
             s.sync_active_tool_size_from_memory();
             s.open_tool_dropdown = None;
+            let want_smart = s.is_smart_redact_active();
+            if !want_smart {
+                s.hovered_smart_box = None;
+            }
             cx.notify();
-            Some(remembered)
+            (Some(remembered), want_smart)
         });
         if let Some(tool) = selected_tool {
             self.coordinator.update(cx, |c, _| {
                 c.last_tool = tool;
             });
+        }
+        if trigger_smart {
+            self.ensure_smart_mosaic_detected(cx);
         }
     }
 }

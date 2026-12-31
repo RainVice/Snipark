@@ -102,6 +102,13 @@ pub enum TextKey {
     PreviewTranslateSensitiveTitle,
     PreviewTranslateSensitiveBody,
     PreviewTranslateSensitiveConfirm,
+    PreviewTranslateErrRateLimited,
+    PreviewTranslateErrTimeout,
+    PreviewTranslateErrEmpty,
+    PreviewTranslateErrNetwork,
+    PreviewTranslateErrProvider,
+    PreviewTranslateErrTooLong,
+    PreviewOpenOcrWindow,
     PreviewCancel,
 
     // Localized Language Names
@@ -355,6 +362,12 @@ pub enum TextKey {
     CaptureStyleHollow,
     CaptureMosaicRect,
     CaptureMosaicBrush,
+    CaptureMosaicSmart,
+    CaptureMosaicDetecting,
+    CaptureMosaicRedactSensitive,
+    CaptureMosaicAllSensitiveDone,
+    CaptureMosaicNoText,
+    ToastPinCopiedCreated,
     CaptureActionUndo,
     CaptureActionRedo,
     CaptureActionDelete,
@@ -749,6 +762,13 @@ impl TextKey {
         Self::PreviewTranslateSensitiveTitle,
         Self::PreviewTranslateSensitiveBody,
         Self::PreviewTranslateSensitiveConfirm,
+        Self::PreviewTranslateErrRateLimited,
+        Self::PreviewTranslateErrTimeout,
+        Self::PreviewTranslateErrEmpty,
+        Self::PreviewTranslateErrNetwork,
+        Self::PreviewTranslateErrProvider,
+        Self::PreviewTranslateErrTooLong,
+        Self::PreviewOpenOcrWindow,
         Self::PreviewCancel,
         Self::LangZhCn,
         Self::LangEnUs,
@@ -974,6 +994,12 @@ impl TextKey {
         Self::CaptureStyleHollow,
         Self::CaptureMosaicRect,
         Self::CaptureMosaicBrush,
+        Self::CaptureMosaicSmart,
+        Self::CaptureMosaicDetecting,
+        Self::CaptureMosaicRedactSensitive,
+        Self::CaptureMosaicAllSensitiveDone,
+        Self::CaptureMosaicNoText,
+        Self::ToastPinCopiedCreated,
         Self::CaptureActionUndo,
         Self::CaptureActionRedo,
         Self::CaptureActionDelete,
@@ -1395,6 +1421,17 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
             "该记录带有系统敏感标记（如密码管理器内容）。确认要将其发送到外部翻译接口吗？"
         }
         TextKey::PreviewTranslateSensitiveConfirm => "仍然发送翻译",
+        TextKey::PreviewTranslateErrRateLimited => {
+            "当前翻译服务请求过于频繁，请稍后重试或切换其他引擎。"
+        }
+        TextKey::PreviewTranslateErrTimeout => "翻译请求超时，请检查网络后重试或切换其他引擎。",
+        TextKey::PreviewTranslateErrEmpty => "翻译服务返回了空结果，请重试或切换其他引擎。",
+        TextKey::PreviewTranslateErrNetwork => "网络连接失败：{detail}",
+        TextKey::PreviewTranslateErrProvider => "翻译服务异常（HTTP {status}）：{detail}",
+        TextKey::PreviewTranslateErrTooLong => {
+            "文本超出单次翻译字数上限（{actual} / {limit} 字）。"
+        }
+        TextKey::PreviewOpenOcrWindow => "在独立大窗查看",
         TextKey::PreviewCancel => "取消",
         TextKey::LangZhCn => "简体中文",
         TextKey::LangEnUs => "英语",
@@ -1638,6 +1675,12 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::CaptureStyleHollow => "描边",
         TextKey::CaptureMosaicRect => "框选",
         TextKey::CaptureMosaicBrush => "涂抹",
+        TextKey::CaptureMosaicSmart => "智能",
+        TextKey::CaptureMosaicDetecting => "识别中…",
+        TextKey::CaptureMosaicRedactSensitive => "打码敏感项 ({count})",
+        TextKey::CaptureMosaicAllSensitiveDone => "敏感项已打码",
+        TextKey::CaptureMosaicNoText => "未识别到文字",
+        TextKey::ToastPinCopiedCreated => "已贴图并复制到剪贴板",
         TextKey::CaptureActionUndo => "撤销",
         TextKey::CaptureActionRedo => "重做",
         TextKey::CaptureActionDelete => "删除选中",
@@ -2083,6 +2126,23 @@ fn lookup_en_us(key: TextKey) -> &'static str {
             "This entry carries an OS sensitive marker (e.g. password manager). Send it to the external translation endpoint anyway?"
         }
         TextKey::PreviewTranslateSensitiveConfirm => "Send Anyway",
+        TextKey::PreviewTranslateErrRateLimited => {
+            "Translation service is rate-limited. Retry later or switch provider."
+        }
+        TextKey::PreviewTranslateErrTimeout => {
+            "Translation request timed out. Retry or switch provider."
+        }
+        TextKey::PreviewTranslateErrEmpty => {
+            "Translation provider returned an empty response. Retry or switch provider."
+        }
+        TextKey::PreviewTranslateErrNetwork => "Network error: {detail}",
+        TextKey::PreviewTranslateErrProvider => {
+            "Translation provider error (HTTP {status}): {detail}"
+        }
+        TextKey::PreviewTranslateErrTooLong => {
+            "Text exceeds single-request limit ({actual} / {limit} chars)."
+        }
+        TextKey::PreviewOpenOcrWindow => "Open in OCR Window",
         TextKey::PreviewCancel => "Cancel",
         TextKey::LangZhCn => "Simplified Chinese",
         TextKey::LangEnUs => "English",
@@ -2340,6 +2400,12 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::CaptureStyleHollow => "Outline",
         TextKey::CaptureMosaicRect => "Box",
         TextKey::CaptureMosaicBrush => "Brush",
+        TextKey::CaptureMosaicSmart => "Smart",
+        TextKey::CaptureMosaicDetecting => "Detecting…",
+        TextKey::CaptureMosaicRedactSensitive => "Redact Sensitive ({count})",
+        TextKey::CaptureMosaicAllSensitiveDone => "Sensitive Redacted",
+        TextKey::CaptureMosaicNoText => "No text found",
+        TextKey::ToastPinCopiedCreated => "Pinned & copied to clipboard",
         TextKey::CaptureActionUndo => "Undo",
         TextKey::CaptureActionRedo => "Redo",
         TextKey::CaptureActionDelete => "Delete",

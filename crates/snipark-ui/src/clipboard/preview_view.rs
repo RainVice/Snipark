@@ -1,19 +1,17 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, ScrollHandle, Subscription, Window, div, img, prelude::*, px, rgba,
-    sampled_easing,
+    Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollHandle, Subscription,
+    Window, div, img, prelude::*, px, rgba, sampled_easing,
 };
 use snipark_application::TranslationViewState;
 use snipark_domain::{
-    CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, ParsedColor, PlacementSide,
-    ResolvedLocale, TextTransform, TranslationTargetLanguage, detect_code_language,
+    CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, GlassSettings, ParsedColor,
+    PlacementSide, ResolvedLocale, TextTransform, TranslationTargetLanguage, detect_code_language,
     format_json_folded, parse_color, parse_structured_json, preview_unix_timestamp_hint,
     preview_url_decode_hint,
 };
@@ -21,12 +19,12 @@ use snipark_i18n::{TextKey, t, t_args};
 
 use crate::clipboard::workspace::{
     BubbleAnimPhase, JsonPreviewMode, WorkspaceModel, clear_bubble_state,
-    close_panel_and_preview_from, match_panel_shortcut, request_open_settings_at,
-    schedule_dual_window_blur_check, spawn_idle_memory_trim,
+    close_panel_and_preview_from, match_panel_shortcut, request_open_ocr_window,
+    request_open_settings_at, schedule_dual_window_blur_check, spawn_idle_memory_trim,
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
-use crate::shared::glass_controls::SegmentRectsMap;
+use crate::shared::glass_controls::{SegmentedDragState, new_segmented_drag_state};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP, motion_duration_ms, spring_for_motion,
@@ -36,11 +34,12 @@ use crate::shared::theme::{
     RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
 };
 use crate::shared::translation::{
-    SwitchProviderHandler, SwitchTargetLangHandler, localized_lang_name, localized_provider_name,
-    render_provider_switcher_bar, render_target_lang_switcher_bar,
+    SwitchProviderHandler, SwitchTargetLangHandler, SwitcherGlassContext, localized_lang_name,
+    localized_provider_name, render_provider_switcher_bar, render_target_lang_switcher_bar,
 };
 use crate::shared::ui_kit::{
-    SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
+    SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, simple_tooltip,
+    solid_button, subtle_button,
 };
 
 const AUTO_DECODE_IMAGE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
@@ -57,7 +56,7 @@ pub struct PreviewBubbleView {
     cached_entry_key: Option<(EntryId, u64)>,
     cached_file_exists: Vec<bool>,
     cached_image_exists: Option<bool>,
-    segment_rects: SegmentRectsMap,
+    seg_drag: SegmentedDragState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,6 +68,7 @@ impl PreviewBubbleView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let scroll_handle = ScrollHandle::new();
+        let seg_drag = new_segmented_drag_state();
 
         let ws_obs = cx.observe(&workspace, |this, _, cx| {
             this.sync_fs_caches(cx);
@@ -76,8 +76,12 @@ impl PreviewBubbleView {
         });
 
         let ws_act = workspace.clone();
+        let drag_act = seg_drag.clone();
         let act_obs = cx.observe_window_activation(window, move |_, window, cx| {
             let active = window.is_window_active();
+            if !active {
+                drag_act.borrow_mut().cancel_and_release(Some(window), cx);
+            }
             let ws_for_blur = ws_act.clone();
             ws_act.update(cx, |ws, _| {
                 ws.preview_active = active;
@@ -97,8 +101,10 @@ impl PreviewBubbleView {
         });
 
         let ws_close = workspace.clone();
+        let drag_close = seg_drag.clone();
         let bubble_handle = window.window_handle();
         window.on_window_should_close(cx, move |window, cx| {
+            drag_close.borrow_mut().cancel_and_release(Some(window), cx);
             let trim_gen = ws_close.update(cx, |ws, cx| {
                 if ws.preview_window == Some(bubble_handle) {
                     let _ = clear_bubble_state(ws, Some(window), cx);
@@ -122,7 +128,7 @@ impl PreviewBubbleView {
             cached_entry_key: None,
             cached_file_exists: Vec::new(),
             cached_image_exists: None,
-            segment_rects: Rc::new(RefCell::new(HashMap::new())),
+            seg_drag,
             _subscriptions: vec![ws_obs, act_obs, app_obs],
         };
         view.sync_fs_caches(cx);
@@ -249,6 +255,33 @@ impl PreviewBubbleView {
             }
         }
     }
+    fn handle_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.seg_drag.borrow().is_dragging() {
+            return;
+        }
+        if !event.dragging() {
+            self.finish_seg_drag(window, cx);
+            return;
+        }
+        if self
+            .seg_drag
+            .borrow_mut()
+            .update_pointer_x(event.position.x.as_f32())
+        {
+            window.refresh();
+        }
+    }
+
+    fn finish_seg_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seg_drag.borrow_mut().finish_drag(Some(window), cx) {
+            window.refresh();
+        }
+    }
 }
 
 impl Focusable for PreviewBubbleView {
@@ -273,6 +306,7 @@ impl Render for PreviewBubbleView {
             glass_image,
             resolved_dark,
             has_backdrop,
+            capture_excluded,
             anim_phase,
             sync_epoch,
             close_anim_epoch,
@@ -293,6 +327,7 @@ impl Render for PreviewBubbleView {
                 ws.bubble_glass_image.clone(),
                 ws.resolved_dark,
                 ws.has_panel_backdrop(),
+                ws.preview_capture_excluded,
                 ws.bubble_anim_phase,
                 ws.bubble_sync_epoch,
                 ws.bubble_close_anim_epoch,
@@ -322,6 +357,29 @@ impl Render for PreviewBubbleView {
             -1.0
         };
 
+        let body = render_preview_body(
+            PreviewBodyProps {
+                workspace: self.workspace.clone(),
+                theme,
+                glass: glass_settings,
+                capture_excluded,
+                shadow_pad_logical: GLASS_SHADOW_PAD,
+                locale,
+                hide_preview,
+                selected,
+                translation_state,
+                target_language,
+                seg_drag: Some(self.seg_drag.clone()),
+                force_load_id,
+                data_dir: &data_dir,
+                scroll_handle: Some(&self.scroll_handle),
+                cached_file_exists: Some(&self.cached_file_exists),
+                cached_image_exists: self.cached_image_exists,
+                json_preview_mode,
+            },
+            cx,
+        );
+
         let card = div()
             .id("preview-bubble-root")
             .track_focus(&self.focus_handle)
@@ -336,23 +394,7 @@ impl Render for PreviewBubbleView {
             .overflow_hidden()
             .bg(surface_bg)
             .when(is_solid, |el| el.border_1().border_color(theme.border))
-            .child(render_preview_body(PreviewBodyProps {
-                workspace: self.workspace.clone(),
-                theme,
-                is_glass: !is_solid,
-                locale,
-                hide_preview,
-                selected,
-                translation_state,
-                target_language,
-                segment_rects: Some(self.segment_rects.clone()),
-                force_load_id,
-                data_dir: &data_dir,
-                scroll_handle: Some(&self.scroll_handle),
-                cached_file_exists: Some(&self.cached_file_exists),
-                cached_image_exists: self.cached_image_exists,
-                json_preview_mode,
-            }));
+            .child(body);
 
         let glass_shell = div()
             .relative()
@@ -362,7 +404,23 @@ impl Render for PreviewBubbleView {
             .children(render_glass_backdrop_outset(glass_image, GLASS_SHADOW_PAD))
             .child(card);
 
-        let root = div().relative().size_full().child(glass_shell);
+        let root = div()
+            .relative()
+            .size_full()
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
+            .child(glass_shell);
 
         if anim_phase == BubbleAnimPhase::Closing {
             let close_ms = motion_duration_ms(55, reduce_motion);
@@ -445,13 +503,15 @@ pub fn content_kind_icon(kind: ContentKind) -> Icon {
 pub struct PreviewBodyProps<'a> {
     pub workspace: Entity<WorkspaceModel>,
     pub theme: ThemeTokens,
-    pub is_glass: bool,
+    pub glass: GlassSettings,
+    pub capture_excluded: bool,
+    pub shadow_pad_logical: f32,
     pub locale: ResolvedLocale,
     pub hide_preview: bool,
     pub selected: Option<Entry>,
     pub translation_state: TranslationViewState,
     pub target_language: TranslationTargetLanguage,
-    pub segment_rects: Option<SegmentRectsMap>,
+    pub seg_drag: Option<SegmentedDragState>,
     pub force_load_id: Option<EntryId>,
     pub data_dir: &'a Path,
     pub scroll_handle: Option<&'a ScrollHandle>,
@@ -462,17 +522,19 @@ pub struct PreviewBodyProps<'a> {
 
 /// Pure content-only preview body shared between the floating Liquid Glass bubble and the
 /// narrow-screen `Embedded` fallback inside `MainPanelView`.
-pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
+pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElement {
     let PreviewBodyProps {
         workspace,
         theme,
-        is_glass,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
         locale,
         hide_preview,
         selected,
         translation_state,
         target_language,
-        segment_rects,
+        seg_drag,
         force_load_id,
         data_dir,
         scroll_handle,
@@ -480,6 +542,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
         cached_image_exists,
         json_preview_mode,
     } = props;
+    let is_glass = glass.engine != GlassEngine::Solid;
 
     let Some(entry) = selected else {
         return div().flex_1().into_any_element();
@@ -525,6 +588,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             ws.switch_translation_target_lang(lang, cx);
         });
     });
+    let switcher_ctx = SwitcherGlassContext {
+        locale,
+        theme,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
+        id_prefix: "preview-trans",
+        drag_state: seg_drag,
+    };
 
     match translation_state {
         TranslationViewState::NeedsConsent { provider } => {
@@ -533,28 +605,25 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             let prov_name = localized_provider_name(provider, locale);
             let domain = provider.display_domain();
             div()
+                .id("preview-trans-consent-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-consent",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-consent",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -622,7 +691,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             let ws_go = workspace.clone();
             let ws_cancel = workspace.clone();
             div()
+                .id("preview-trans-sensitive-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -691,28 +763,25 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             let ws_cancel = workspace.clone();
             let lang_label = localized_lang_name(&target_lang_code, locale);
             div()
+                .id("preview-trans-loading-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-loading",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-loading",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -944,21 +1013,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                         .pb(px(6.0))
                         .child(render_provider_switcher_bar(
                             provider,
-                            locale,
-                            theme,
-                            is_glass,
-                            "preview-tr",
-                            segment_rects.clone(),
+                            &switcher_ctx,
                             on_switch_provider,
+                            cx,
                         ))
                         .child(render_target_lang_switcher_bar(
                             target_language,
-                            locale,
-                            theme,
-                            is_glass,
-                            "preview-tr",
-                            segment_rects,
+                            &switcher_ctx,
                             on_switch_target_lang,
+                            cx,
                         )),
                 )
                 .child(scroll_box)
@@ -975,28 +1038,25 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             let needs_settings =
                 !retryable && message == t(locale, TextKey::PreviewTranslateNotConfigured);
             div()
+                .id("preview-trans-error-scroll")
                 .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-err",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-err",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -1074,30 +1134,44 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 )
                 .into_any_element()
         }
-        TranslationViewState::Idle => render_original_entry_content(
-            &entry,
-            &PreviewBodyProps {
-                workspace,
-                theme,
-                is_glass,
-                locale,
-                hide_preview,
-                selected: None,
-                translation_state: TranslationViewState::Idle,
-                target_language,
-                segment_rects,
-                force_load_id,
-                data_dir,
-                scroll_handle,
-                cached_file_exists,
-                cached_image_exists,
-                json_preview_mode,
-            },
-        ),
+        TranslationViewState::Idle => {
+            let has_open_ocr_window = workspace
+                .read(cx)
+                .host_callbacks
+                .on_open_ocr_window_entry
+                .is_some();
+            render_original_entry_content(
+                &entry,
+                has_open_ocr_window,
+                &PreviewBodyProps {
+                    workspace,
+                    theme,
+                    glass,
+                    capture_excluded,
+                    shadow_pad_logical,
+                    locale,
+                    hide_preview,
+                    selected: None,
+                    translation_state: TranslationViewState::Idle,
+                    target_language,
+                    seg_drag: switcher_ctx.drag_state,
+                    force_load_id,
+                    data_dir,
+                    scroll_handle,
+                    cached_file_exists,
+                    cached_image_exists,
+                    json_preview_mode,
+                },
+            )
+        }
     }
 }
 
-fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) -> AnyElement {
+fn render_original_entry_content(
+    entry: &Entry,
+    has_open_ocr_window: bool,
+    props: &PreviewBodyProps<'_>,
+) -> AnyElement {
     let theme = props.theme;
     let locale = props.locale;
     let workspace = props.workspace.clone();
@@ -1193,6 +1267,7 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let has_ocr = ocr_preview.is_some();
 
             let mut container = div()
                 .flex_1()
@@ -1208,7 +1283,8 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                     div()
                         .flex_1()
                         .min_w_0()
-                        .min_h_0()
+                        .min_h(if has_ocr { px(88.0) } else { px(0.0) })
+                        .when(has_ocr, |el| el.max_h(px(192.0)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1230,24 +1306,30 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
             if let Some(ocr_txt) = ocr_preview {
                 let ws_copy = workspace.clone();
                 let ws_trans = workspace.clone();
+                let ws_expand = workspace.clone();
                 let id_copy = entry.id.clone();
                 let id_trans = entry.id.clone();
+                let id_expand = entry.id.clone();
+                let ocr_txt_expand = ocr_txt.clone();
                 container = container.child(
                     div()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_h(px(120.0))
                         .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .rounded(px(RADIUS_IMAGE_INNER))
                         .bg(theme.input_bg)
                         .border_1()
                         .border_color(theme.divider)
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(px(9.0))
+                        .py(px(7.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1325,20 +1407,61 @@ fn render_original_entry_content(entry: &Entry, props: &PreviewBodyProps<'_>) ->
                                                     theme.text_on_accent,
                                                 ))
                                                 .child(t(locale, TextKey::CmdTranslateOcrText)),
-                                        ),
+                                        )
+                                        .when(has_open_ocr_window, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("preview-ocr-expand-btn")
+                                                    .cursor_pointer()
+                                                    .w(px(22.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(theme.chip_bg)
+                                                    .hover(|s| s.bg(theme.row_hover_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .tooltip(move |_, cx| {
+                                                        simple_tooltip(
+                                                            t(
+                                                                locale,
+                                                                TextKey::PreviewOpenOcrWindow,
+                                                            ),
+                                                            theme,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            request_open_ocr_window(
+                                                                &ws_expand,
+                                                                id_expand.clone(),
+                                                                ocr_txt_expand.clone(),
+                                                                Some(window),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )
+                                                    .child(icon(
+                                                        Icon::Maximize,
+                                                        10.5,
+                                                        theme.text_secondary,
+                                                    )),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(
                             div()
                                 .id("preview-image-ocr-text")
-                                .flex()
-                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
                                 .min_w_0()
-                                .flex_shrink_0()
-                                .max_h(px(54.0))
                                 .overflow_y_scroll()
-                                .text_size(px(11.5))
-                                .line_height(px(16.5))
+                                .text_size(px(12.0))
+                                .line_height(px(17.5))
                                 .text_color(theme.text_secondary)
                                 .child(ocr_txt),
                         ),
