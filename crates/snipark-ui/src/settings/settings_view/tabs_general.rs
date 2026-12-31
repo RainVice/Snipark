@@ -29,9 +29,9 @@ use crate::shared::theme::{RADIUS_CHIP, RADIUS_MENU_ITEM};
 use crate::shared::ui_kit::{BannerTone, SolidButtonTone, solid_button, subtle_button};
 
 use super::controls::{
-    SegmentChoice, SettingsVisualStyle, SliderRowSpec, card_control_row, form_field_row,
-    glass_param_row, radio_card_row, section_label, segmented_control, setting_card,
-    toggle_card_row,
+    SegmentChoice, SettingsVisualStyle, SliderRowSpec, card_body_row, card_control_row,
+    card_notice_row, form_field_row, glass_param_row, radio_card_row, section_label,
+    segmented_control, setting_card, toggle_card_row,
 };
 use super::{SettingsWindowView, UpdateUiState};
 
@@ -328,17 +328,11 @@ impl SettingsWindowView {
         ];
 
         if !uses_custom_glass_backdrop() && is_glass_mode {
-            glass_rows.push(
-                div()
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .text_size(px(11.5))
-                    .line_height(px(16.0))
-                    .text_color(theme.text_tertiary)
-                    .child(t(locale, TextKey::SettingGlassMacNativeNote))
-                    .into_any_element(),
-            );
+            glass_rows.push(card_notice_row(
+                t(locale, TextKey::SettingGlassMacNativeNote),
+                theme.text_tertiary,
+                None,
+            ));
         }
 
         if is_glass_mode {
@@ -615,15 +609,15 @@ impl SettingsWindowView {
             _ => GITHUB_RELEASES_WEB_URL.to_string(),
         };
 
-        let top_row = div()
-            .w_full()
+        let top_row = card_body_row()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -644,6 +638,7 @@ impl SettingsWindowView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -698,31 +693,29 @@ impl SettingsWindowView {
         let mut rows: Vec<AnyElement> = vec![top_row];
 
         if offline_only {
-            rows.push(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_tertiary)
-                    .child(t(locale, TextKey::SettingUpdateOfflineNotice))
-                    .into_any_element(),
-            );
+            rows.push(card_notice_row(
+                t(locale, TextKey::SettingUpdateOfflineNotice),
+                theme.text_tertiary,
+                None,
+            ));
         }
 
         match state {
             UpdateUiState::Idle | UpdateUiState::Checking => {}
             UpdateUiState::UpToDate { latest } => {
                 rows.push(
-                    div()
+                    card_body_row()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .text_size(px(12.0))
                         .text_color(theme.success)
                         .child(icon(Icon::Check, 13.0, theme.success))
-                        .child(t_args(
+                        .child(div().flex_1().min_w_0().child(t_args(
                             locale,
                             TextKey::SettingUpdateUpToDate,
                             &[("version", &latest)],
-                        ))
+                        )))
                         .into_any_element(),
                 );
             }
@@ -735,14 +728,17 @@ impl SettingsWindowView {
                     .as_ref()
                     .map(|a| format_bytes_human(a.byte_size));
 
-                let mut box_el = div().w_full().flex().flex_col().gap(px(8.0)).child(
+                let mut box_el = card_body_row().flex().flex_col().gap(px(8.0)).child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -750,15 +746,16 @@ impl SettingsWindowView {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme.accent)
                                 .child(icon(Icon::Download, 13.0, theme.accent))
-                                .child(t_args(
+                                .child(div().min_w_0().child(t_args(
                                     locale,
                                     TextKey::SettingUpdateAvailableTitle,
                                     &[("version", &release.version)],
-                                )),
+                                ))),
                         )
                         .when_some(asset_size, |el, sz| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family("monospace")
                                     .text_size(px(11.0))
                                     .text_color(theme.text_tertiary)
@@ -771,7 +768,9 @@ impl SettingsWindowView {
                     box_el = box_el.child(
                         div()
                             .w_full()
-                            .p(px(8.0))
+                            .min_w_0()
+                            .px(px(10.0))
+                            .py(px(8.0))
                             .rounded(px(RADIUS_CHIP))
                             .bg(theme.input_bg)
                             .text_size(px(11.5))
@@ -801,6 +800,7 @@ impl SettingsWindowView {
                     box_el = box_el.child(
                         div()
                             .text_size(px(11.5))
+                            .line_height(px(16.5))
                             .text_color(theme.text_tertiary)
                             .child(t(locale, TextKey::SettingUpdateNoAsset)),
                     );
@@ -832,19 +832,21 @@ impl SettingsWindowView {
                     "—".into()
                 };
                 rows.push(
-                    div()
-                        .w_full()
+                    card_body_row()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(12.0))
                                         .text_color(theme.text_primary)
                                         .child(t_args(
@@ -893,13 +895,14 @@ impl SettingsWindowView {
                 let view_rev = cx.entity();
 
                 rows.push(
-                    div()
-                        .w_full()
+                    card_body_row()
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -907,11 +910,11 @@ impl SettingsWindowView {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(theme.success)
                                 .child(icon(Icon::Check, 13.0, theme.success))
-                                .child(t_args(
+                                .child(div().flex_1().min_w_0().child(t_args(
                                     locale,
                                     TextKey::SettingUpdateReadyTitle,
                                     &[("sha", &sha_short)],
-                                )),
+                                ))),
                         )
                         .child(
                             div()
@@ -979,20 +982,21 @@ impl SettingsWindowView {
             UpdateUiState::Error { message, release } => {
                 let view_retry = cx.entity();
                 rows.push(
-                    div()
-                        .w_full()
+                    card_body_row()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_start()
                                 .gap(px(6.0))
                                 .text_size(px(11.5))
                                 .line_height(px(16.5))
                                 .text_color(theme.danger)
-                                .child(div().pt(px(2.0)).child(icon(
+                                .child(div().flex_shrink_0().pt(px(2.0)).child(icon(
                                     Icon::AlertTriangle,
                                     13.0,
                                     theme.danger,
@@ -1000,7 +1004,7 @@ impl SettingsWindowView {
                                 .child(div().flex_1().min_w_0().child(message)),
                         )
                         .when_some(release, |el, rel| {
-                            el.child(subtle_button(
+                            el.child(div().flex().items_center().child(subtle_button(
                                 "btn-retry-update-download",
                                 t(locale, TextKey::SettingUpdateDownloadBtn),
                                 !offline_only,
@@ -1013,7 +1017,7 @@ impl SettingsWindowView {
                                         this.start_update_download(r, cx);
                                     });
                                 },
-                            ))
+                            )))
                         })
                         .into_any_element(),
                 );
@@ -1672,16 +1676,15 @@ impl SettingsWindowView {
                 || matches!(install_state, OcrModelInstallState::Installed { .. });
             let is_selected = selected_engine == choice;
 
-            let view_sel = cx.entity();
             let view_act = cx.entity();
             let view_rm = cx.entity();
             let cfg_sel = self.config.clone();
             let cfg_rm = self.config.clone();
 
-            let trailing: AnyElement = if !choice.is_downloadable() {
-                div().into_any_element()
+            let trailing: Option<AnyElement> = if !choice.is_downloadable() {
+                None
             } else {
-                match install_state {
+                Some(match install_state {
                     OcrModelInstallState::NotInstalled => solid_button(
                         act_id,
                         t(locale, TextKey::SettingOcrModelDownloadBtn),
@@ -1694,8 +1697,7 @@ impl SettingsWindowView {
                                 this.start_ocr_model_download(choice, cx);
                             });
                         },
-                    )
-                    .into_any_element(),
+                    ),
                     OcrModelInstallState::Downloading {
                         downloaded_bytes,
                         total_bytes,
@@ -1826,35 +1828,41 @@ impl SettingsWindowView {
                             },
                         ))
                         .into_any_element(),
-                }
+                })
             };
 
             let row = div()
                 .id(row_id)
-                .w_full()
+                .mx(px(4.0))
+                .my(px(2.0))
+                .min_w_0()
                 .min_h(px(48.0))
-                .px(px(14.0))
-                .py(px(8.0))
+                .rounded(px(RADIUS_MENU_ITEM))
+                .px(px(12.0))
+                .py(px(10.0))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .when(is_installed, |el| {
-                    el.cursor_pointer().on_click(move |_, _, cx| {
-                        let _ = view_sel;
-                        cfg_sel.update(cx, |cfg, cx| {
-                            cfg.update_setting(|s| s.capture.ocr_engine = choice, false, cx);
-                        });
-                    })
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(theme.row_hover_bg))
+                        .on_click(move |_, _, cx| {
+                            cfg_sel.update(cx, |cfg, cx| {
+                                cfg.update_setting(|s| s.capture.ocr_engine = choice, false, cx);
+                            });
+                        })
                 })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .min_w_0()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .w(px(16.0))
                                 .h(px(16.0))
                                 .rounded_full()
@@ -1884,9 +1892,11 @@ impl SettingsWindowView {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .min_w_0()
+                                .gap(px(2.0))
                                 .child(
                                     div()
                                         .text_size(px(13.0))
@@ -1897,12 +1907,13 @@ impl SettingsWindowView {
                                 .child(
                                     div()
                                         .text_size(px(11.5))
+                                        .line_height(px(16.0))
                                         .text_color(theme.text_secondary)
                                         .child(t(locale, desc_key)),
                                 ),
                         ),
                 )
-                .child(div().flex_shrink_0().child(trailing));
+                .when_some(trailing, |el, tr| el.child(div().flex_shrink_0().child(tr)));
             rows.push(row.into_any_element());
         }
 

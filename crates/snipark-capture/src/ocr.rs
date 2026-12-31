@@ -5,8 +5,6 @@ use thiserror::Error;
 pub enum OcrError {
     #[error("local OCR engine is unavailable on this platform")]
     Unavailable,
-    #[error("permission denied for OCR engine")]
-    PermissionDenied,
     #[error("OCR recognition failed: {0}")]
     EngineFailed(String),
 }

@@ -244,6 +244,39 @@ pub(super) fn setting_card(style: &SettingsVisualStyle, rows: Vec<AnyElement>) -
     container.into_any_element()
 }
 
+/// Standard inset container (`16px` horizontal, `12px` vertical) for custom rows inside `setting_card`.
+pub(super) fn card_body_row() -> gpui::Div {
+    div().w_full().min_w_0().px(px(16.0)).py(px(12.0))
+}
+
+/// Standard inset muted/secondary notice or empty-state text row inside `setting_card`.
+pub(super) fn card_notice_row(
+    text: &'static str,
+    color: gpui::Hsla,
+    leading_icon: Option<(Icon, gpui::Hsla)>,
+) -> AnyElement {
+    let mut row = card_body_row()
+        .text_size(px(11.5))
+        .line_height(px(16.5))
+        .text_color(color);
+    if let Some((ic, ic_color)) = leading_icon {
+        row = row
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .child(icon(ic, 13.0, ic_color)),
+            )
+            .child(div().flex_1().min_w_0().child(text));
+    } else {
+        row = row.child(text);
+    }
+    row.into_any_element()
+}
+
 pub(super) fn card_control_row(
     theme: ThemeTokens,
     label: &'static str,

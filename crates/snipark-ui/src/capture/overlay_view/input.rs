@@ -458,6 +458,7 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_pending_close_actions();
         self.focus_handle.focus(window, cx);
         let virt = self.event_to_virt_phys(ev.position, window, cx, !self.editor_only);
         let img_rect = self.active_image_rect(window);
@@ -502,8 +503,8 @@ impl CaptureOverlayView {
                 !s.editor_only && s.selection.rect.is_none()
             });
             if should_close_overlay {
-                let coord = self.coordinator.clone();
-                coord.update(cx, |c, cx| c.close_all_overlays(cx));
+                cx.stop_propagation();
+                self.pending_right_click_close = true;
             }
             return;
         }
@@ -560,20 +561,18 @@ impl CaptureOverlayView {
                 return;
             }
 
-            let copy_img = {
+            let can_double_click_copy = {
                 let s = self.session.read(cx);
-                if !s.annot_mode
-                    && let Some(sel) = s.selection.rect
-                    && sel.contains_point(virt.0, virt.1)
-                {
-                    s.build_exported_image()
-                } else {
-                    None
-                }
+                !s.annot_mode
+                    && s.selection
+                        .rect
+                        .is_some_and(|sel| !sel.is_empty() && sel.contains_point(virt.0, virt.1))
             };
-            if let Some(exported) = copy_img {
-                let coord = self.coordinator.clone();
-                coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
+            if can_double_click_copy {
+                cx.stop_propagation();
+                self.pending_double_click_copy = true;
+                self.pending_double_click_origin =
+                    Some((ev.position.x.as_f32(), ev.position.y.as_f32()));
                 return;
             }
         }
@@ -776,6 +775,16 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_double_click_copy
+            && let Some(origin) = self.pending_double_click_origin
+            && Self::exceeds_double_click_copy_drag_cancel(
+                origin,
+                (ev.position.x.as_f32(), ev.position.y.as_f32()),
+            )
+        {
+            self.pending_double_click_copy = false;
+            self.pending_double_click_origin = None;
+        }
         let dragging = self.session.read(cx).is_dragging();
         let virt = self.event_to_virt_phys(ev.position, window, cx, dragging && !self.editor_only);
         let img_rect = self.active_image_rect(window);
@@ -978,10 +987,46 @@ impl CaptureOverlayView {
 
     pub(super) fn handle_mouse_up(
         &mut self,
-        _ev: &MouseUpEvent,
+        ev: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if ev.button == MouseButton::Right {
+            if std::mem::take(&mut self.pending_right_click_close) {
+                let can_close = {
+                    let s = self.session.read(cx);
+                    !s.editor_only && s.selection.rect.is_none()
+                };
+                if can_close {
+                    cx.stop_propagation();
+                    let coord = self.coordinator.clone();
+                    coord.update(cx, |c, cx| c.close_all_overlays(cx));
+                }
+            }
+            return;
+        }
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        if std::mem::take(&mut self.pending_double_click_copy) {
+            self.pending_double_click_origin = None;
+            let copy_img = {
+                let s = self.session.read(cx);
+                if !s.annot_mode {
+                    s.build_exported_image()
+                } else {
+                    None
+                }
+            };
+            if let Some(exported) = copy_img {
+                cx.stop_propagation();
+                let coord = self.coordinator.clone();
+                coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
+                return;
+            }
+        } else {
+            self.pending_double_click_origin = None;
+        }
         self.stop_refresh_hold(cx);
         let (auto_enter_recording, trigger_smart_mosaic) = self.session.update(cx, |s, cx| {
             match std::mem::replace(&mut s.drag, OverlayDrag::None) {
@@ -1020,6 +1065,7 @@ impl CaptureOverlayView {
     }
 
     pub(super) fn dismiss_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_pending_close_actions();
         self.stop_refresh_hold(cx);
         if self.session.read(cx).pending_text_pos.is_some() {
             self.cancel_inline_text_edit(window, cx);
@@ -1069,12 +1115,21 @@ impl CaptureOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.read(cx).pending_text_pos.is_some() {
-            return;
-        }
+        self.clear_pending_close_actions();
         let ks = &ev.keystroke;
         let key = ks.key.to_ascii_lowercase();
         let ctrl_or_cmd = ks.modifiers.control || ks.modifiers.platform;
+        if self.session.read(cx).pending_text_pos.is_some() {
+            if key == "s" && ctrl_or_cmd {
+                cx.stop_propagation();
+                self.commit_pending_annotations_for_export(window, cx);
+                if let Some(exported) = self.session.read(cx).build_exported_image() {
+                    let coord = self.coordinator.clone();
+                    coord.update(cx, |c, cx| c.handle_save_image(exported, true, cx));
+                }
+            }
+            return;
+        }
         let img_rect = self.active_image_rect(window);
         let (sx, _) = self.scale_xy_for(img_rect);
 
@@ -1150,6 +1205,7 @@ impl CaptureOverlayView {
             }
             "c" if ctrl_or_cmd => {
                 cx.stop_propagation();
+                self.commit_pending_annotations_for_export(window, cx);
                 if let Some(exported) = self.session.read(cx).build_exported_image() {
                     let coord = self.coordinator.clone();
                     coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));
@@ -1157,6 +1213,7 @@ impl CaptureOverlayView {
             }
             "s" if ctrl_or_cmd => {
                 cx.stop_propagation();
+                self.commit_pending_annotations_for_export(window, cx);
                 if let Some(exported) = self.session.read(cx).build_exported_image() {
                     let coord = self.coordinator.clone();
                     coord.update(cx, |c, cx| c.handle_save_image(exported, true, cx));

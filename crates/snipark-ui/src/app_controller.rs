@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use gpui::{App, Entity, KeyBinding, QuitMode, Window, prelude::*};
+use gpui::{App, Context, Entity, KeyBinding, QuitMode, Task, Window, prelude::*};
 use snipark_application::ClipboardService;
-use snipark_capture::PixelBuffer;
+use snipark_capture::{OcrModelInstallState, PixelBuffer};
 use snipark_domain::{CategoryFilter, CommandId, EntryId, IngestOutcome};
 use snipark_i18n::{TextKey, resolve_locale, t};
 use snipark_platform::hotkey::GlobalHotkeyAction;
@@ -501,10 +501,11 @@ impl SniparkAppController {
                     },
                 )),
                 on_start_screenshot: Some(Rc::new(move |current_window, cx| {
-                    launch_screenshot_after_closing_panel(
+                    launch_capture_after_closing_panel(
                         &ws_close_for_shot,
                         &cap_shot,
                         current_window,
+                        CaptureCoordinator::start_screenshot,
                         cx,
                     );
                 })),
@@ -566,6 +567,17 @@ impl SniparkAppController {
                     Rc::new(move |entry_id: EntryId, cx: &mut App| {
                         let settings = svc.settings();
                         let locale = resolve_locale(settings.language);
+                        if settings.translation.offline_only {
+                            let _ = ws_weak.update(cx, |ws, cx| {
+                                ws.show_toast(
+                                    t(locale, TextKey::SyncOfflineBanner),
+                                    true,
+                                    false,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
                         if !settings.sync.file_transfer_enabled {
                             let _ = ws_weak.update(cx, |ws, cx| {
                                 ws.show_toast(
@@ -723,10 +735,21 @@ impl SniparkAppController {
         let cfg_poll = config_store.clone();
         let ws_poll = workspace.clone();
         let cap_poll = capture.clone();
+        let ocr_mgr_poll = ocr_model_manager.clone();
         let sync_poll = sync_store.clone();
         let stop_poll = stop_flag.clone();
+        let mut pause_timer = PauseExpiryTimer::new();
+        pause_timer.sync(
+            initial_full_settings.privacy.paused_until,
+            &tray_dirty,
+            &event_wake,
+            &stop_flag,
+            cx,
+        );
         cx.spawn(async move |cx| {
             let mut tray = tray;
+            let mut last_tray_locale = initial_locale;
+            let mut last_tray_status = initial_status;
             let mut outside_fg_ticks: u8 = 0;
             let mut was_mouse_down = false;
 
@@ -777,9 +800,11 @@ impl SniparkAppController {
                         if remote_sync_dirty {
                             refresh_panel_if_open(&ws_poll, cx);
                         }
+                        let mut had_successful_ingest = false;
                         for snap in snapshots {
                             match service.ingest(snap) {
                                 Ok(IngestOutcome::Created(entry_id)) => {
+                                    had_successful_ingest = true;
                                     if let Some(ss) = sync_poll.clone() {
                                         let eid_sync = entry_id.clone();
                                         let s_sync = service.settings();
@@ -791,10 +816,15 @@ impl SniparkAppController {
                                             });
                                         }
                                     }
-                                    let (auto_ocr, img_opt) = {
+                                    let img_opt = {
                                         let s = service.settings();
-                                        let auto = s.capture.auto_ocr_background;
-                                        let img = if auto {
+                                        let engine = s.capture.ocr_engine;
+                                        let engine_ready = !engine.is_downloadable()
+                                            || matches!(
+                                                ocr_mgr_poll.status(engine),
+                                                OcrModelInstallState::Installed { .. }
+                                            );
+                                        if s.capture.auto_ocr_background && engine_ready {
                                             service
                                                 .read_entry_image_bytes(&entry_id)
                                                 .ok()
@@ -806,15 +836,14 @@ impl SniparkAppController {
                                                 })
                                         } else {
                                             None
-                                        };
-                                        (auto, img)
+                                        }
                                     };
-                                    if auto_ocr && let Some((pb, ver)) = img_opt {
+                                    if let Some((pb, ver)) = img_opt {
                                         cap_poll.update(cx, |c, cx| {
                                             c.run_ocr_async(
                                                 pb,
                                                 Some((entry_id, ver)),
-                                                false,
+                                                true,
                                                 |_, _| {},
                                                 cx,
                                             );
@@ -827,6 +856,7 @@ impl SniparkAppController {
                                     }
                                 }
                                 Ok(IngestOutcome::Deduplicated(_)) => {
+                                    had_successful_ingest = true;
                                     if ws_poll.read(cx).has_any_window_open() {
                                         refresh_panel_if_open(&ws_poll, cx);
                                     } else {
@@ -834,6 +864,7 @@ impl SniparkAppController {
                                     }
                                 }
                                 Ok(IngestOutcome::SkippedSizeExceeded { .. }) => {
+                                    had_successful_ingest = true;
                                     ws_poll.update(cx, |ws, cx| {
                                         let msg = t(ws.locale, TextKey::ToastSizeFuseSkipped);
                                         ws.show_toast(msg, false, false, cx);
@@ -842,11 +873,21 @@ impl SniparkAppController {
                                         }
                                     });
                                 }
-                                Ok(_) => {}
+                                Ok(_) => {
+                                    had_successful_ingest = true;
+                                }
                                 Err(err) => {
                                     tracing::warn!("clipboard ingest error: {err}");
                                 }
                             }
+                        }
+
+                        if had_successful_ingest && !had_read_err {
+                            ws_poll.update(cx, |ws, _| {
+                                if ws.last_read_error {
+                                    ws.last_read_error = false;
+                                }
+                            });
                         }
 
                         if ingested_while_hidden && !any_window_open.load(Ordering::Acquire) {
@@ -858,7 +899,6 @@ impl SniparkAppController {
                             service.record_read_failure();
                             ws_poll.update(cx, |ws, _| {
                                 ws.last_read_error = true;
-                                ws.request_tray_refresh();
                             });
                         }
 
@@ -868,13 +908,21 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 GlobalHotkeyAction::StartScreenshot => {
-                                    launch_screenshot_after_closing_panel(
-                                        &ws_poll, &cap_poll, None, cx,
+                                    launch_capture_after_closing_panel(
+                                        &ws_poll,
+                                        &cap_poll,
+                                        None,
+                                        CaptureCoordinator::start_screenshot,
+                                        cx,
                                     );
                                 }
                                 GlobalHotkeyAction::StartRecording => {
-                                    launch_recording_after_closing_panel(
-                                        &ws_poll, &cap_poll, None, cx,
+                                    launch_capture_after_closing_panel(
+                                        &ws_poll,
+                                        &cap_poll,
+                                        None,
+                                        CaptureCoordinator::start_recording,
+                                        cx,
                                     );
                                 }
                                 GlobalHotkeyAction::PinClipboard => {
@@ -898,13 +946,21 @@ impl SniparkAppController {
                                     open_or_toggle_panel(ws_poll.clone(), None, cx);
                                 }
                                 TrayAction::StartScreenshot => {
-                                    launch_screenshot_after_closing_panel(
-                                        &ws_poll, &cap_poll, None, cx,
+                                    launch_capture_after_closing_panel(
+                                        &ws_poll,
+                                        &cap_poll,
+                                        None,
+                                        CaptureCoordinator::start_screenshot,
+                                        cx,
                                     );
                                 }
                                 TrayAction::StartRecording => {
-                                    launch_recording_after_closing_panel(
-                                        &ws_poll, &cap_poll, None, cx,
+                                    launch_capture_after_closing_panel(
+                                        &ws_poll,
+                                        &cap_poll,
+                                        None,
+                                        CaptureCoordinator::start_recording,
+                                        cx,
                                     );
                                 }
                                 TrayAction::PinClipboard => {
@@ -946,9 +1002,13 @@ impl SniparkAppController {
                                     open_settings_window(cfg_poll.clone(), None, cx);
                                 }
                                 TrayAction::Quit => {
+                                    pause_timer.cancel();
                                     cap_poll.update(cx, |c, cx| {
+                                        c.cancel_recording(cx);
                                         c.close_all_overlays(cx);
                                         c.close_all_pins(cx);
+                                        c.close_ocr_window(cx);
+                                        c.close_record_result_window(cx);
                                     });
                                     if let Some(ref ss) = sync_poll {
                                         ss.shutdown();
@@ -963,22 +1023,28 @@ impl SniparkAppController {
                         }
                     }
 
-                    let do_tray_refresh =
-                        refresh_tray_flag || tray_dirty.swap(false, Ordering::AcqRel);
-                    if do_tray_refresh {
-                        let (locale, paused) = {
-                            let cfg = cfg_poll.read(cx);
-                            (cfg.locale, cfg.is_paused())
-                        };
-                        let read_err = ws_poll.read(cx).last_read_error;
-                        let status = if paused {
-                            TrayStatus::Paused
-                        } else if read_err {
-                            TrayStatus::Error
-                        } else {
-                            TrayStatus::Recording
-                        };
+                    let tray_flag = refresh_tray_flag || tray_dirty.swap(false, Ordering::AcqRel);
+                    let (locale, paused, paused_until) = {
+                        let cfg = cfg_poll.read(cx);
+                        (
+                            cfg.locale,
+                            cfg.is_paused(),
+                            cfg.settings.privacy.paused_until,
+                        )
+                    };
+                    pause_timer.sync(paused_until, &tray_dirty, &event_wake, &stop_poll, cx);
+                    let read_err = ws_poll.read(cx).last_read_error;
+                    let status = if paused {
+                        TrayStatus::Paused
+                    } else if read_err {
+                        TrayStatus::Error
+                    } else {
+                        TrayStatus::Recording
+                    };
+                    if tray_flag || status != last_tray_status || locale != last_tray_locale {
                         tray.update(locale, status);
+                        last_tray_status = status;
+                        last_tray_locale = locale;
                     }
 
                     if !any_window_open.load(Ordering::Acquire) {
@@ -1047,37 +1113,67 @@ impl SniparkAppController {
     }
 }
 
-fn launch_screenshot_after_closing_panel(
-    workspace: &Entity<WorkspaceModel>,
-    capture: &Entity<CaptureCoordinator>,
-    current_window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    let was_open = workspace.update(cx, |ws, cx| {
-        let open = ws.panel_window.is_some() || ws.preview_window.is_some();
-        if open || current_window.is_some() {
-            close_panel_and_preview_from(ws, current_window, false, cx);
+struct PauseExpiryTimer {
+    scheduled_until: Option<chrono::DateTime<chrono::Utc>>,
+    _task: Option<Task<()>>,
+}
+
+impl PauseExpiryTimer {
+    fn new() -> Self {
+        Self {
+            scheduled_until: None,
+            _task: None,
         }
-        open
-    });
-    if was_open {
-        let cap_weak = capture.downgrade();
-        cx.spawn(async move |cx| {
+    }
+
+    fn cancel(&mut self) {
+        self.scheduled_until = None;
+        self._task = None;
+    }
+
+    fn sync(
+        &mut self,
+        paused_until: Option<chrono::DateTime<chrono::Utc>>,
+        tray_dirty: &Arc<AtomicBool>,
+        event_wake: &EventWake,
+        stop_flag: &Arc<AtomicBool>,
+        cx: &mut App,
+    ) {
+        if paused_until == self.scheduled_until {
+            return;
+        }
+        self.scheduled_until = paused_until;
+        self._task = None;
+        let Some(until) = paused_until else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        if until <= now {
+            return;
+        }
+        let Ok(delay) = (until - now).to_std() else {
+            return;
+        };
+        let wake = event_wake.clone();
+        let dirty = tray_dirty.clone();
+        let stop = stop_flag.clone();
+        self._task = Some(cx.spawn(async move |cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(45))
+                .timer(delay + Duration::from_millis(150))
                 .await;
-            let _ = cap_weak.update(cx, |c, cx| c.start_screenshot(cx));
-        })
-        .detach();
-    } else {
-        capture.update(cx, |c, cx| c.start_screenshot(cx));
+            if !stop.load(Ordering::Relaxed) {
+                dirty.store(true, Ordering::Release);
+                wake.notify();
+            }
+        }));
     }
 }
 
-fn launch_recording_after_closing_panel(
+fn launch_capture_after_closing_panel(
     workspace: &Entity<WorkspaceModel>,
     capture: &Entity<CaptureCoordinator>,
     current_window: Option<&mut Window>,
+    launch: fn(&mut CaptureCoordinator, &mut Context<CaptureCoordinator>),
     cx: &mut App,
 ) {
     let was_open = workspace.update(cx, |ws, cx| {
@@ -1093,11 +1189,11 @@ fn launch_recording_after_closing_panel(
             cx.background_executor()
                 .timer(Duration::from_millis(45))
                 .await;
-            let _ = cap_weak.update(cx, |c, cx| c.start_recording(cx));
+            let _ = cap_weak.update(cx, launch);
         })
         .detach();
     } else {
-        capture.update(cx, |c, cx| c.start_recording(cx));
+        capture.update(cx, launch);
     }
 }
 

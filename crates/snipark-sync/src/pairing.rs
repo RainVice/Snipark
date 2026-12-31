@@ -40,10 +40,6 @@ impl PairingSession {
             .as_secs()
     }
 
-    pub fn attempts_used(&self) -> u32 {
-        self.attempts
-    }
-
     pub fn is_active(&self) -> bool {
         !self.consumed && self.attempts < PAIRING_MAX_ATTEMPTS && Instant::now() < self.expires_at
     }

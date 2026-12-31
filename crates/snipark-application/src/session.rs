@@ -181,34 +181,6 @@ impl TranslationSession {
         }
         true
     }
-
-    pub fn apply_response(
-        &mut self,
-        session_id: &str,
-        entry_id: &EntryId,
-        content_version: u64,
-        request_id: &str,
-        result: Result<TranslationResponse, TranslationError>,
-    ) -> bool {
-        self.apply_response_with(
-            session_id,
-            entry_id,
-            content_version,
-            request_id,
-            result,
-            |err| {
-                let retryable = matches!(
-                    err,
-                    TranslationError::Timeout
-                        | TranslationError::RateLimited
-                        | TranslationError::Network(_)
-                        | TranslationError::ProviderError { .. }
-                        | TranslationError::EmptyResponse
-                );
-                (err.to_string(), retryable)
-            },
-        )
-    }
 }
 
 #[cfg(test)]
@@ -232,7 +204,7 @@ mod tests {
         // User switches selection to e2 before req-1 arrives
         session.on_selection_changed(Some(e2.clone()), 1);
 
-        let applied = session.apply_response(
+        let applied = session.apply_response_with(
             &sid,
             &e1,
             1,
@@ -243,6 +215,7 @@ mod tests {
                 translated_text: "旧译文".into(),
                 target_lang_code: "zh-CN".into(),
             }),
+            |err| (err.to_string(), false),
         );
         assert!(
             !applied,

@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use gpui::{
     App, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
-    ScrollEvent, Subscription, Task, Window, canvas, div, img, prelude::*, px, rgb, rgba,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render,
+    RenderImage, ScrollEvent, Subscription, Task, Window, canvas, div, img, prelude::*, px, rgb,
+    rgba,
 };
 use snipark_capture::{
     AnnotationHandle, AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool,
@@ -38,6 +39,14 @@ use crate::shared::ui_kit::{
 };
 
 const PIN_DOCK_GLASS_PAD: f32 = 12.0;
+const DOUBLE_CLICK_DRAG_CANCEL_PX: f32 = 8.0;
+
+#[inline]
+fn exceeds_double_click_drag_cancel(origin: (f32, f32), current: (f32, f32)) -> bool {
+    let dx = current.0 - origin.0;
+    let dy = current.1 - origin.1;
+    dx * dx + dy * dy > DOUBLE_CLICK_DRAG_CANCEL_PX * DOUBLE_CLICK_DRAG_CANCEL_PX
+}
 
 /// Transparent outer margin around every Pin Window reserved for floating elevation shadows,
 /// ensuring the pinned content aligns 1:1 with the captured selection rect with zero shadow clipping.
@@ -161,10 +170,13 @@ pub struct PinWindowView {
     editing_text_id: Option<AnnotationId>,
     editing_pin_text: bool,
 
+    pending_double_click_close: bool,
+    pending_double_click_origin: Option<(f32, f32)>,
     wheel_acc: TrackWheelAccumulator,
     dock_wheel_acc: TrackWheelAccumulator,
     hud_toast: Option<String>,
     hud_task: Option<Task<()>>,
+    activation_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -227,10 +239,13 @@ impl PinWindowView {
             pending_text_pos: None,
             editing_text_id: None,
             editing_pin_text: false,
+            pending_double_click_close: false,
+            pending_double_click_origin: None,
             wheel_acc: TrackWheelAccumulator::new(),
             dock_wheel_acc: TrackWheelAccumulator::new(),
             hud_toast: None,
             hud_task: None,
+            activation_sub: None,
             _subs: vec![text_sub],
         }
     }
@@ -420,11 +435,17 @@ impl PinWindowView {
         );
     }
 
+    fn clear_pending_double_click_close(&mut self) {
+        self.pending_double_click_close = false;
+        self.pending_double_click_origin = None;
+    }
+
     fn begin_edit_pin_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let PinContent::Text(existing) = &self.item.content else {
             return;
         };
         let initial = existing.clone();
+        self.clear_pending_double_click_close();
         self.show_menu = false;
         self.editing_pin_text = true;
         self.sync_inline_text_style(cx);
@@ -528,6 +549,7 @@ impl PinWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_pending_double_click_close();
         self.focus_handle.focus(window, cx);
         if ev.button == MouseButton::Right {
             cx.stop_propagation();
@@ -680,9 +702,12 @@ impl PinWindowView {
 
         if ev.click_count >= 2 && self.double_click_closes {
             cx.stop_propagation();
-            let id = self.item.id;
-            self.coordinator.update(cx, |c, cx| c.close_pin(id, cx));
-        } else if is_macos() {
+            self.pending_double_click_close = true;
+            self.pending_double_click_origin =
+                Some((ev.position.x.as_f32(), ev.position.y.as_f32()));
+            return;
+        }
+        if is_macos() {
             window.start_window_move();
         }
     }
@@ -693,6 +718,15 @@ impl PinWindowView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_double_click_close
+            && let Some(origin) = self.pending_double_click_origin
+            && exceeds_double_click_drag_cancel(
+                origin,
+                (ev.position.x.as_f32(), ev.position.y.as_f32()),
+            )
+        {
+            self.clear_pending_double_click_close();
+        }
         let (sx, sy) = self.scale_xy();
         let (lx, ly) = self.event_to_card_local(ev.position);
         let cx_px = lx * sx;
@@ -798,12 +832,22 @@ impl PinWindowView {
         }
     }
 
-    fn handle_mouse_up(
-        &mut self,
-        _ev: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_mouse_up(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if ev.button == MouseButton::Left {
+            let should_close = std::mem::take(&mut self.pending_double_click_close);
+            self.pending_double_click_origin = None;
+            if should_close
+                && !self.annot_mode
+                && !self.editing_pin_text
+                && self.pending_text_pos.is_none()
+                && !self.show_menu
+            {
+                cx.stop_propagation();
+                let id = self.item.id;
+                self.coordinator.update(cx, |c, cx| c.close_pin(id, cx));
+                return;
+            }
+        }
         match std::mem::replace(&mut self.drag, PinDrag::None) {
             PinDrag::Drawing { .. } => {
                 if let Some(item) = self.draft_item.take() {
@@ -843,6 +887,7 @@ impl PinWindowView {
     }
 
     fn dismiss_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_pending_double_click_close();
         if self.editing_pin_text || self.pending_text_pos.is_some() {
             self.cancel_text_editing(window, cx);
         } else if self.show_menu {
@@ -978,6 +1023,13 @@ impl Focusable for PinWindowView {
 
 impl Render for PinWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.activation_sub.is_none() {
+            self.activation_sub = Some(cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.clear_pending_double_click_close();
+                }
+            }));
+        }
         let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
         let locale = self.locale;
         let (sx, sy) = self.scale_xy();
@@ -1039,7 +1091,14 @@ impl Render for PinWindowView {
         .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_move(cx.listener(Self::handle_mouse_move))
-        .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up));
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|v, _: &MouseUpEvent, _, _| v.clear_pending_double_click_close()),
+        )
+        .on_mouse_exit(cx.listener(|v, _: &MouseExitEvent, _, _| {
+            v.clear_pending_double_click_close();
+        }));
 
         match &self.item.content {
             PinContent::Image(_) => {
@@ -1315,9 +1374,13 @@ impl Render for PinWindowView {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(ink)
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                                v.clear_pending_double_click_close();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             let h = hex_copy.clone();
                                             v.coordinator.update(cx, |c, cx| {
@@ -1765,6 +1828,7 @@ impl Render for PinWindowView {
                             )
                         })
                         .on_click(cx.listener(|v, _, _, cx| {
+                            v.clear_pending_double_click_close();
                             v.annot_mode = false;
                             v.hovered_ann_id = None;
                             v.item.annotations.selected_id = None;
@@ -1906,6 +1970,7 @@ impl Render for PinWindowView {
                         row("pm-annot", t(locale, annot_label_key).into(), false).on_click(
                             cx.listener(|v, _, _, cx| {
                                 v.show_menu = false;
+                                v.clear_pending_double_click_close();
                                 v.annot_mode = !v.annot_mode;
                                 cx.notify();
                             }),
@@ -2093,5 +2158,14 @@ mod tests {
     fn unanchored_clipboard_image_respects_720x540_cap() {
         let img = dummy_image(1440, 1080);
         assert_eq!(resolve_pin_base_size(&img, None), (720.0, 540.0));
+    }
+
+    #[test]
+    fn double_click_drag_cancel_tolerates_jitter_and_cancels_drag() {
+        let origin = (120.0, 80.0);
+        assert!(!exceeds_double_click_drag_cancel(origin, (123.0, 84.0)));
+        assert!(!exceeds_double_click_drag_cancel(origin, (128.0, 80.0)));
+        assert!(exceeds_double_click_drag_cancel(origin, (129.0, 80.0)));
+        assert!(exceeds_double_click_drag_cancel(origin, (126.0, 86.0)));
     }
 }

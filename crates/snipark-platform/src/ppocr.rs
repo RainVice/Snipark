@@ -281,12 +281,6 @@ impl SelectableOcrEngine {
         }
     }
 
-    pub fn unload_all(&self) {
-        if let Ok(mut slot) = self.loaded.lock() {
-            *slot = None;
-        }
-    }
-
     fn recognize_with_ppocr(
         &self,
         choice: OcrEngineChoice,
@@ -402,10 +396,6 @@ impl PpOcrModelManager {
 }
 
 impl OcrModelManagerPort for PpOcrModelManager {
-    fn models_root_dir(&self) -> PathBuf {
-        self.models_root.clone()
-    }
-
     fn status(&self, choice: OcrEngineChoice) -> OcrModelInstallState {
         let Some(pack) = pack_for_engine(choice) else {
             return OcrModelInstallState::Installed { bytes: 0 };

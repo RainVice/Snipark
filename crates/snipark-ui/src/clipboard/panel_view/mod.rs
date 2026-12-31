@@ -91,6 +91,7 @@ pub struct MainPanelView {
     cat_scroll: ScrollHandle,
     cat_assign_scroll: ScrollHandle,
     last_scrolled_cat_idx: Option<usize>,
+    last_scrolled_selected_idx: Option<usize>,
     overlay: ActiveOverlay,
     overlay_selected_idx: usize,
     cat_assign_error: Option<String>,
@@ -113,14 +114,18 @@ impl MainPanelView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let (theme_mode, locale) = {
+        let (theme_mode, locale, initial_dark_override) = {
             let ws = workspace.read(cx);
-            (ws.settings.theme, ws.locale)
+            let dark_override = (ws.settings.glass.engine != GlassEngine::Solid
+                && (ws.panel_glass_image.is_some() || ws.has_panel_backdrop()))
+            .then_some(ws.resolved_dark);
+            (ws.settings.theme, ws.locale, dark_override)
         };
 
         let search_input = cx.new(|cx| {
             let mut input =
                 TextInput::new(t(locale, TextKey::SearchPlaceholder), false, theme_mode, cx);
+            input.set_resolved_dark_override(initial_dark_override, cx);
             input.set_frameless(true);
             input.set_allow_empty_arrow_propagation(true);
             input.attach_focus_out(window, cx);
@@ -140,6 +145,7 @@ impl MainPanelView {
                 theme_mode,
                 cx,
             );
+            input.set_resolved_dark_override(initial_dark_override, cx);
             input.attach_focus_out(window, cx);
             input.set_on_change(move |_, _win, cx| {
                 let _ = view_src_change.update(cx, |this, cx| {
@@ -159,6 +165,7 @@ impl MainPanelView {
                 theme_mode,
                 cx,
             );
+            input.set_resolved_dark_override(initial_dark_override, cx);
             input.attach_focus_out(window, cx);
             input.set_on_change(move |_, _win, cx| {
                 let _ = view_new_cat_change.update(cx, |this, cx| {
@@ -182,6 +189,7 @@ impl MainPanelView {
         let view_edit_change = cx.entity().downgrade();
         let edit_input = cx.new(|cx| {
             let mut input = TextInput::new(t(locale, TextKey::CmdEditAsNew), false, theme_mode, cx);
+            input.set_resolved_dark_override(initial_dark_override, cx);
             input.attach_focus_out(window, cx);
             input.set_on_change(move |_, _win, cx| {
                 let _ = view_edit_change.update(cx, |_, cx| cx.notify());
@@ -193,24 +201,31 @@ impl MainPanelView {
         });
 
         let ws_obs = cx.observe(&workspace, |this, ws, cx| {
-            let (tm, loc) = {
+            let (tm, loc, dark_override) = {
                 let r = ws.read(cx);
-                (r.settings.theme, r.locale)
+                let dark_override = (r.settings.glass.engine != GlassEngine::Solid
+                    && (r.panel_glass_image.is_some() || r.has_panel_backdrop()))
+                .then_some(r.resolved_dark);
+                (r.settings.theme, r.locale, dark_override)
             };
             this.search_input.update(cx, |inp, cx| {
                 inp.set_theme_mode(tm, cx);
+                inp.set_resolved_dark_override(dark_override, cx);
                 inp.set_placeholder(t(loc, TextKey::SearchPlaceholder), cx);
             });
             this.source_search_input.update(cx, |inp, cx| {
                 inp.set_theme_mode(tm, cx);
+                inp.set_resolved_dark_override(dark_override, cx);
                 inp.set_placeholder(t(loc, TextKey::FilterSourcesSearchPlaceholder), cx);
             });
             this.new_cat_input.update(cx, |inp, cx| {
                 inp.set_theme_mode(tm, cx);
+                inp.set_resolved_dark_override(dark_override, cx);
                 inp.set_placeholder(t(loc, TextKey::CatNamePlaceholder), cx);
             });
             this.edit_input.update(cx, |inp, cx| {
                 inp.set_theme_mode(tm, cx);
+                inp.set_resolved_dark_override(dark_override, cx);
                 inp.set_placeholder(t(loc, TextKey::CmdEditAsNew), cx);
             });
             cx.notify();
@@ -419,6 +434,7 @@ impl MainPanelView {
             cat_scroll: ScrollHandle::new(),
             cat_assign_scroll: ScrollHandle::new(),
             last_scrolled_cat_idx: None,
+            last_scrolled_selected_idx: None,
             overlay: ActiveOverlay::None,
             overlay_selected_idx: 0,
             cat_assign_error: None,
@@ -839,6 +855,7 @@ impl MainPanelView {
                 let idx = self.workspace.update(cx, |ws, cx| ws.select_next(cx));
                 self.list_scroll
                     .scroll_to_item(idx, ScrollStrategy::Nearest);
+                self.last_scrolled_selected_idx = Some(idx);
                 self.sync_list_scroll_top(cx);
                 cx.stop_propagation();
                 return;
@@ -847,6 +864,7 @@ impl MainPanelView {
                 let idx = self.workspace.update(cx, |ws, cx| ws.select_prev(cx));
                 self.list_scroll
                     .scroll_to_item(idx, ScrollStrategy::Nearest);
+                self.last_scrolled_selected_idx = Some(idx);
                 self.sync_list_scroll_top(cx);
                 cx.stop_propagation();
                 return;
@@ -1154,6 +1172,7 @@ impl MainPanelView {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.search_input.update(cx, |i, cx| i.clear(window, cx));
                                         this.focus_list(window, cx);
                                     }),
@@ -1265,41 +1284,50 @@ impl MainPanelView {
                 let sc_tip = start_shot_sc.clone();
                 el.child(
                     div()
+                        .id("start-screenshot-btn")
+                        .group("start-screenshot-btn-grp")
+                        .cursor_pointer()
                         .flex_shrink_0()
                         .size(px(32.0))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .tooltip(move |_, cx| {
+                            simple_tooltip_with_shortcut(
+                                t(locale, TextKey::CmdStartScreenshot),
+                                sc_tip.clone(),
+                                theme,
+                                cx,
+                            )
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pressed_topbar_btn = Some("start-screenshot-btn");
+                                cx.notify();
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.pressed_topbar_btn = None;
+                            this.release_panel_images(window, cx);
+                            shot_cb(Some(window), cx);
+                        }))
                         .child(
                             div()
-                                .id("start-screenshot-btn")
-                                .cursor_pointer()
+                                .id("start-screenshot-btn-face")
                                 .rounded_full()
                                 .bg(glass_surface_bg)
                                 .border_1()
                                 .border_color(glass_surface_rim)
                                 .when(!is_solid, |el| el.shadow(theme.control_lift_shadow()))
-                                .hover(|s| s.bg(glass_surface_hover))
+                                .group_hover("start-screenshot-btn-grp", |s| {
+                                    s.bg(glass_surface_hover)
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(move |_, cx| {
-                                    simple_tooltip_with_shortcut(
-                                        t(locale, TextKey::CmdStartScreenshot),
-                                        sc_tip.clone(),
-                                        theme,
-                                        cx,
-                                    )
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.pressed_topbar_btn = Some("start-screenshot-btn");
-                                        this.release_panel_images(window, cx);
-                                        shot_cb(Some(window), cx);
-                                    }),
-                                )
                                 .child(icon(Icon::Crop, 14.0, theme.text_secondary))
                                 .with_spring(
                                     "topbar-shot-press",
@@ -1404,40 +1432,48 @@ impl MainPanelView {
             // Settings Icon Button
             .child(
                 div()
+                    .id("open-settings-btn")
+                    .group("open-settings-btn-grp")
+                    .cursor_pointer()
                     .flex_shrink_0()
                     .size(px(32.0))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tooltip(move |_, cx| {
+                        simple_tooltip_with_shortcut(
+                            t(locale, TextKey::CmdOpenSettings),
+                            settings_sc,
+                            theme,
+                            cx,
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pressed_topbar_btn = Some("open-settings-btn");
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pressed_topbar_btn = None;
+                        request_open_settings_at(&ws_set, None, cx);
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .id("open-settings-btn")
-                            .cursor_pointer()
+                            .id("open-settings-btn-face")
                             .rounded_full()
                             .bg(glass_surface_bg)
                             .border_1()
                             .border_color(glass_surface_rim)
                             .when(!is_solid, |el| el.shadow(theme.control_lift_shadow()))
-                            .hover(|s| s.bg(glass_surface_hover))
+                            .group_hover("open-settings-btn-grp", |s| s.bg(glass_surface_hover))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .tooltip(move |_, cx| {
-                                simple_tooltip_with_shortcut(
-                                    t(locale, TextKey::CmdOpenSettings),
-                                    settings_sc,
-                                    theme,
-                                    cx,
-                                )
-                            })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.pressed_topbar_btn = Some("open-settings-btn");
-                                    request_open_settings_at(&ws_set, None, cx);
-                                    cx.notify();
-                                }),
-                            )
                             .child(icon(Icon::Settings, 14.0, theme.text_secondary))
                             .with_spring(
                                 "topbar-settings-press",
@@ -2257,6 +2293,17 @@ impl Focusable for MainPanelView {
 
 impl Render for MainPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sel_idx_opt = {
+            let ws = self.workspace.read(cx);
+            (!ws.entries.is_empty()).then_some(ws.selected_index)
+        };
+        if sel_idx_opt != self.last_scrolled_selected_idx {
+            if let Some(idx) = sel_idx_opt {
+                self.list_scroll
+                    .scroll_to_item(idx, ScrollStrategy::Nearest);
+            }
+            self.last_scrolled_selected_idx = sel_idx_opt;
+        }
         self.sync_list_scroll_top(cx);
 
         let (

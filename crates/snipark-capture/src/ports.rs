@@ -74,8 +74,6 @@ pub trait OcrEnginePort: Send + Sync {
 
 /// Narrow port for managing user-requested downloads/removals of optional PP-OCRv6 ONNX packs.
 pub trait OcrModelManagerPort: Send + Sync {
-    fn models_root_dir(&self) -> PathBuf;
-
     fn status(&self, choice: OcrEngineChoice) -> OcrModelInstallState;
 
     fn download(
@@ -103,8 +101,6 @@ pub trait ScreenRecordingPort: Send + Sync {
     fn mic_permission_state(&self) -> PermissionState;
 
     fn request_mic_permission(&self) -> bool;
-
-    fn open_mic_settings(&self);
 
     fn left_mouse_button_down(&self) -> bool;
 

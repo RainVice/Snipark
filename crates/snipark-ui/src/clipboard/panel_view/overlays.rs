@@ -1305,13 +1305,13 @@ impl MainPanelView {
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.execute_context_action(&entry_c, action_c.clone(), window, cx);
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.execute_context_action(&entry_c, action_c.clone(), window, cx);
+                    }))
                     .child(
                         div()
                             .min_w_0()

@@ -34,7 +34,7 @@ use snipark_storage::{EntryQuery, FrequentPhrase, SourceFacet, StorageError};
 
 use crate::clipboard::panel_view::MainPanelView;
 use crate::clipboard::preview_view::PreviewBubbleView;
-use crate::shared::config_store::{SettingsTab, resolve_adaptive_panel_dark};
+use crate::shared::config_store::SettingsTab;
 use crate::shared::event_wake::{EventWake, ToastNotice};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, MonitorGlassBackdrop, RealtimeGlassProfile, WindowGlassSpec,
@@ -46,6 +46,7 @@ use crate::shared::theme::{RADIUS_BUBBLE, RADIUS_PANEL, ThemeTokens};
 use crate::shared::translation::check_translation_preflight;
 use crate::shared::ui_kit::{
     drop_render_image, floating_window_background, raw_window_handle_of, replace_render_image,
+    resolve_adaptive_dark,
 };
 
 const INLINE_SHORT_TEXT_THRESHOLD_CHARS: usize = 44;
@@ -181,6 +182,7 @@ pub struct WorkspaceModel {
     // Two-phase debounced Bubble Close -> Open transition state
     pub bubble_anim_phase: BubbleAnimPhase,
     pub bubble_sync_epoch: u64,
+    pub bubble_open_anim_epoch: u64,
     pub bubble_close_anim_epoch: u64,
     pub bubble_displayed_entry_id: Option<EntryId>,
     pub bubble_displayed_content_version: u64,
@@ -260,6 +262,7 @@ impl WorkspaceModel {
             bubble_glass_image: None,
             bubble_anim_phase: BubbleAnimPhase::Idle,
             bubble_sync_epoch: 0,
+            bubble_open_anim_epoch: 0,
             bubble_close_anim_epoch: 0,
             bubble_displayed_entry_id: None,
             bubble_displayed_content_version: 0,
@@ -415,7 +418,7 @@ impl WorkspaceModel {
         {
             return;
         }
-        let next_dark = resolve_adaptive_panel_dark(
+        let next_dark = resolve_adaptive_dark(
             self.settings.theme,
             self.panel_backdrop_luminance(),
             os_dark,
@@ -2012,6 +2015,12 @@ pub fn compute_adaptive_bubble_size(
                 }
             }
             ContentKind::Code => {
+                if entry.plain_text().and_then(parse_color).is_some() {
+                    return Size {
+                        width: default_w.clamp(276.0, 340.0),
+                        height: 184.0,
+                    };
+                }
                 let is_json = entry.plain_text().and_then(parse_structured_json).is_some();
                 let header_h = if is_json { 38.0 } else { 30.0 };
                 let est_lines = entry
@@ -2076,7 +2085,66 @@ pub fn schedule_preview_bubble_sync(workspace: Entity<WorkspaceModel>, cx: &mut 
     });
 }
 
-fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, u64, Rect)> {
+#[derive(Debug, Clone, PartialEq)]
+struct BubbleTarget {
+    entry_id: EntryId,
+    content_version: u64,
+    bounds: Rect,
+    side: PlacementSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BubbleSyncAction {
+    Noop,
+    ResizeInPlace(Rect, PlacementSide),
+    Reopen,
+    Close,
+}
+
+/// Decides how [`sync_preview_bubble`] reconciles the preview bubble window with the latest
+/// target bounds without tearing down or replaying the entrance animation when only the
+/// currently displayed entry's bounds/side changed (e.g. translation transitions, provider or
+/// target-language switches, or `Space` large-preview toggles).
+fn decide_bubble_sync_action(
+    has_existing_preview: bool,
+    anim_phase: BubbleAnimPhase,
+    displayed_id: Option<&EntryId>,
+    displayed_ver: u64,
+    prev_bounds: Option<Rect>,
+    target: Option<&BubbleTarget>,
+) -> BubbleSyncAction {
+    if !has_existing_preview {
+        return match target {
+            Some(_) => BubbleSyncAction::Reopen,
+            None => BubbleSyncAction::Noop,
+        };
+    }
+
+    let Some(target) = target else {
+        return BubbleSyncAction::Close;
+    };
+
+    if anim_phase != BubbleAnimPhase::Closing
+        && displayed_id == Some(&target.entry_id)
+        && displayed_ver == target.content_version
+    {
+        let same_bounds = prev_bounds.is_some_and(|old| {
+            (old.origin.x - target.bounds.origin.x).abs() <= 1.0
+                && (old.origin.y - target.bounds.origin.y).abs() <= 1.0
+                && (old.size.width - target.bounds.size.width).abs() <= 1.0
+                && (old.size.height - target.bounds.size.height).abs() <= 1.0
+        });
+        if same_bounds {
+            BubbleSyncAction::Noop
+        } else {
+            BubbleSyncAction::ResizeInPlace(target.bounds, target.side)
+        }
+    } else {
+        BubbleSyncAction::Reopen
+    }
+}
+
+fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<BubbleTarget> {
     let show = should_show_floating_bubble(
         ws.settings.preview_mode,
         ws.preview_side,
@@ -2110,15 +2178,19 @@ fn compute_target_bubble_bounds(ws: &WorkspaceModel) -> Option<(EntryId, u64, Re
         ws.settings.preview_mode,
         &displays,
     );
-    placement
-        .bounds
-        .map(|b| (entry.id.clone(), entry.content_version, b))
+    placement.bounds.map(|bounds| BubbleTarget {
+        entry_id: entry.id.clone(),
+        content_version: entry.content_version,
+        bounds,
+        side: placement.side,
+    })
 }
 
 struct BubbleOpenSpec {
     target_entry_id: EntryId,
     target_content_version: u64,
     bounds: Rect,
+    side: PlacementSide,
     display_id: Option<DisplayId>,
     scale: f32,
     expected_sync_epoch: u64,
@@ -2129,6 +2201,7 @@ fn open_bubble_window_now(workspace: Entity<WorkspaceModel>, spec: BubbleOpenSpe
         target_entry_id,
         target_content_version,
         bounds: pb,
+        side,
         display_id,
         scale,
         expected_sync_epoch,
@@ -2151,9 +2224,11 @@ fn open_bubble_window_now(workspace: Entity<WorkspaceModel>, spec: BubbleOpenSpe
         ws.opening_preview = true;
         ws.pending_preview_resync = false;
         ws.bubble_bounds = Some(pb);
+        ws.preview_side = side;
         ws.bubble_displayed_entry_id = Some(target_entry_id);
         ws.bubble_displayed_content_version = target_content_version;
         ws.bubble_anim_phase = BubbleAnimPhase::Opening;
+        ws.bubble_open_anim_epoch = ws.bubble_open_anim_epoch.wrapping_add(1);
         ws.bubble_backdrop = captured_bg;
         ws.rebuild_bubble_glass_image(cx);
         true
@@ -2249,8 +2324,77 @@ fn open_bubble_window_now(workspace: Entity<WorkspaceModel>, spec: BubbleOpenSpe
     .detach_and_log_err(cx);
 }
 
+/// Resizes and repositions the already-open PreviewBubble OS window in place without closing,
+/// destroying, or restarting the `("bubble-open", bubble_open_anim_epoch)` entrance animation,
+/// and refreshes the custom Liquid Glass backdrop immediately for the new dimensions.
+fn resize_bubble_window_in_place(
+    workspace: &Entity<WorkspaceModel>,
+    handle: AnyWindowHandle,
+    pb: Rect,
+    side: PlacementSide,
+    scale: f32,
+    cx: &mut App,
+) -> bool {
+    let win_pb = inflate_for_shadow(pb);
+    let repositioned = handle
+        .update(cx, |_, window, cx| {
+            if is_windows() || is_macos() {
+                if let Some(raw_handle) = raw_window_handle_of(window) {
+                    position_floating_window(raw_handle, win_pb, scale);
+                }
+            } else {
+                window.resize(GpuiSize::new(px(win_pb.size.width), px(win_pb.size.height)));
+            }
+            window.bounds_changed(cx);
+        })
+        .is_ok();
+    if !repositioned {
+        return false;
+    }
+
+    workspace.update(cx, |ws, cx| {
+        ws.bubble_bounds = Some(pb);
+        ws.preview_side = side;
+
+        if ws.settings.glass.engine != GlassEngine::Solid && uses_custom_glass_backdrop() {
+            let spec = WindowGlassSpec {
+                width: win_pb.size.width,
+                height: win_pb.size.height,
+                corner_radius: RADIUS_BUBBLE,
+                shadow_pad: GLASS_SHADOW_PAD,
+                is_dark: ws.resolved_dark,
+                settings: ws.settings.glass,
+                profile: RealtimeGlassProfile::FloatingPanel,
+            };
+            let live_img = if ws.preview_capture_excluded
+                && let Some(token) = ws.preview_native_token
+                && let Some(live_raw) = capture_window_backdrop_downsampled(token, 320)
+            {
+                synthesize_live_window_glass(live_raw, spec)
+            } else {
+                None
+            };
+
+            if live_img.is_some() {
+                replace_render_image(&mut ws.bubble_glass_image, live_img, None, cx);
+            } else if let Some(ref monitor_bg) = ws.panel_monitor_backdrop {
+                let next_img = synthesize_realtime_window_glass(monitor_bg, win_pb, spec);
+                replace_render_image(&mut ws.bubble_glass_image, next_img, None, cx);
+            } else {
+                ws.rebuild_bubble_glass_image(cx);
+            }
+        }
+
+        cx.notify();
+    });
+    true
+}
+
 /// Synchronizes the pure content-only Liquid Glass side preview bubble with a non-flashing
 /// two-phase transition:
+/// - Same-entry size/position changes (e.g. translation states, provider/target-language switch,
+///   or `Space` large-preview toggle) resize the existing OS window in place without replaying
+///   the entrance spring animation (`bubble_open_anim_epoch`).
 /// - Rapid arrow-key bursts trigger the retract animation ONCE (`bubble_close_anim_epoch`) and
 ///   debounce reopening by ~75ms (`bubble_sync_epoch`) until selection stabilizes.
 /// - Updates arriving mid-open set `pending_preview_resync` so the bubble never stays stale.
@@ -2310,42 +2454,72 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
         return;
     }
 
-    if existing_preview.is_none() {
-        if let Some((target_id, target_ver, pb)) = target {
-            let sync_epoch = workspace.update(cx, |ws, _| {
-                ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
-                ws.bubble_sync_epoch
-            });
-            open_bubble_window_now(
-                workspace,
-                BubbleOpenSpec {
-                    target_entry_id: target_id,
-                    target_content_version: target_ver,
-                    bounds: pb,
-                    display_id,
-                    scale,
-                    expected_sync_epoch: sync_epoch,
-                },
-                cx,
-            );
+    let reopen_after_close = match decide_bubble_sync_action(
+        existing_preview.is_some(),
+        anim_phase,
+        displayed_id.as_ref(),
+        displayed_ver,
+        prev_bounds,
+        target.as_ref(),
+    ) {
+        BubbleSyncAction::Noop => return,
+        BubbleSyncAction::ResizeInPlace(pb, side) => {
+            if let Some(handle) = existing_preview
+                && resize_bubble_window_in_place(&workspace, handle, pb, side, scale, cx)
+            {
+                return;
+            }
+            // Existing preview handle was closed externally; clean up and open fresh.
+            let stale = workspace.update(cx, |ws, cx| clear_bubble_state(ws, None, cx));
+            if let Some(stale_handle) = stale {
+                close_window_handle_safe(stale_handle, cx);
+            }
+            if let Some(tgt) = target {
+                let sync_epoch = workspace.update(cx, |ws, _| {
+                    ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+                    ws.bubble_sync_epoch
+                });
+                open_bubble_window_now(
+                    workspace,
+                    BubbleOpenSpec {
+                        target_entry_id: tgt.entry_id,
+                        target_content_version: tgt.content_version,
+                        bounds: tgt.bounds,
+                        side: tgt.side,
+                        display_id,
+                        scale,
+                        expected_sync_epoch: sync_epoch,
+                    },
+                    cx,
+                );
+            }
+            return;
         }
-        return;
-    }
-
-    let same_target = match (&target, &displayed_id, prev_bounds) {
-        (Some((tid, tver, pb)), Some(did), Some(old)) => {
-            tid == did
-                && *tver == displayed_ver
-                && (old.origin.x - pb.origin.x).abs() <= 1.0
-                && (old.origin.y - pb.origin.y).abs() <= 1.0
-                && (old.size.width - pb.size.width).abs() <= 1.0
-                && (old.size.height - pb.size.height).abs() <= 1.0
+        BubbleSyncAction::Reopen if existing_preview.is_none() => {
+            if let Some(tgt) = target {
+                let sync_epoch = workspace.update(cx, |ws, _| {
+                    ws.bubble_sync_epoch = ws.bubble_sync_epoch.wrapping_add(1);
+                    ws.bubble_sync_epoch
+                });
+                open_bubble_window_now(
+                    workspace,
+                    BubbleOpenSpec {
+                        target_entry_id: tgt.entry_id,
+                        target_content_version: tgt.content_version,
+                        bounds: tgt.bounds,
+                        side: tgt.side,
+                        display_id,
+                        scale,
+                        expected_sync_epoch: sync_epoch,
+                    },
+                    cx,
+                );
+            }
+            return;
         }
-        _ => false,
+        BubbleSyncAction::Close => false,
+        BubbleSyncAction::Reopen => true,
     };
-    if same_target && anim_phase != BubbleAnimPhase::Closing {
-        return;
-    }
 
     let reduce_motion = prefers_reduced_motion();
     let close_ms = motion_duration_ms(55, reduce_motion);
@@ -2384,6 +2558,10 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
             });
         })
         .detach();
+    }
+
+    if !reopen_after_close {
+        return;
     }
 
     let ws_reopen = workspace.clone();
@@ -2428,13 +2606,14 @@ pub fn sync_preview_bubble(workspace: Entity<WorkspaceModel>, cx: &mut App) {
                 };
                 (valid, tgt, ws.target_display_id, ws.target_scale)
             };
-            if still_valid && let Some((tid, tver, pb)) = next_target {
+            if still_valid && let Some(tgt) = next_target {
                 open_bubble_window_now(
                     ws_reopen.clone(),
                     BubbleOpenSpec {
-                        target_entry_id: tid,
-                        target_content_version: tver,
-                        bounds: pb,
+                        target_entry_id: tgt.entry_id,
+                        target_content_version: tgt.content_version,
+                        bounds: tgt.bounds,
+                        side: tgt.side,
                         display_id: disp_id,
                         scale: sc,
                         expected_sync_epoch: sync_epoch,
@@ -2487,7 +2666,7 @@ pub fn handle_panel_window_moved(
                 && let Some(live_raw) = capture_window_backdrop_downsampled(token, 320)
             {
                 let luma = measure_average_luminance(&live_raw);
-                ws.resolved_dark = resolve_adaptive_panel_dark(
+                ws.resolved_dark = resolve_adaptive_dark(
                     ws.settings.theme,
                     Some(luma),
                     ws.resolved_dark,
@@ -2509,7 +2688,7 @@ pub fn handle_panel_window_moved(
                 cx.notify();
             } else if let Some(ref monitor_bg) = ws.panel_monitor_backdrop {
                 let luma = monitor_bg.measure_region_luminance(ws.panel_bounds);
-                ws.resolved_dark = resolve_adaptive_panel_dark(
+                ws.resolved_dark = resolve_adaptive_dark(
                     ws.settings.theme,
                     Some(luma),
                     ws.resolved_dark,
@@ -2590,14 +2769,26 @@ pub fn open_or_toggle_panel(
         return;
     }
 
+    if is_open {
+        workspace.update(cx, |ws, cx| {
+            ws.idle_trim_generation = ws.idle_trim_generation.wrapping_add(1);
+            if let Some(cat) = forced_category {
+                ws.category = cat;
+            }
+            ws.panel_scroll_top = 0.0;
+            ws.reload_data(false);
+            cx.notify();
+        });
+        schedule_preview_bubble_sync(workspace, cx);
+        return;
+    }
+
     let (panel_bounds, win_bounds, target_display_id, target_scale, glass_cfg) =
         workspace.update(cx, |ws, cx| {
             ws.idle_trim_generation = ws.idle_trim_generation.wrapping_add(1);
-            if !is_open {
-                ws.target_context = ws.service.platform().capture_target_context();
-                ws.large_preview = false;
-                ws.panel_scroll_top = 0.0;
-            }
+            ws.target_context = ws.service.platform().capture_target_context();
+            ws.large_preview = false;
+            ws.panel_scroll_top = 0.0;
             if let Some(cat) = forced_category {
                 ws.category = cat;
             }
@@ -2639,34 +2830,29 @@ pub fn open_or_toggle_panel(
             ws.target_display_id = display_id;
             ws.target_scale = scale;
             ws.preview_side = probe_preview_side(panel_rect, &ws.settings, &displays);
-            ws.opening_panel = !is_open;
+            ws.opening_panel = true;
 
             let win_rect = inflate_for_shadow(panel_rect);
-            if !is_open && ws.settings.glass.engine != GlassEngine::Solid {
+            if ws.settings.glass.engine != GlassEngine::Solid {
                 ws.panel_monitor_backdrop = if uses_custom_glass_backdrop() {
                     build_monitor_glass_backdrop(target_disp.work_area, scale)
                 } else {
                     None
                 };
-                ws.resolved_dark = resolve_adaptive_panel_dark(
+                ws.resolved_dark = resolve_adaptive_dark(
                     ws.settings.theme,
                     ws.panel_backdrop_luminance(),
                     ws.resolved_dark,
                     None,
                 );
                 ws.rebuild_panel_glass_image(cx);
-            } else if !is_open {
+            } else {
                 ws.panel_monitor_backdrop = None;
                 drop_render_image(&mut ws.panel_glass_image, None, cx);
             }
 
             (panel_rect, win_rect, display_id, scale, ws.settings.glass)
         });
-
-    if is_open {
-        schedule_preview_bubble_sync(workspace, cx);
-        return;
-    }
 
     let bounds = Bounds::new(
         GpuiPoint::new(px(win_bounds.origin.x), px(win_bounds.origin.y)),
@@ -2948,6 +3134,16 @@ mod tests {
         );
         assert!(color_size.height >= 160.0 && color_size.height <= 200.0);
 
+        let code_color = make_entry(ContentKind::Code, "rgb(37, 99, 235)");
+        let code_color_size = compute_adaptive_bubble_size(
+            &code_color,
+            &TranslationViewState::Idle,
+            false,
+            328.0,
+            Path::new("."),
+        );
+        assert_eq!(code_color_size, color_size);
+
         let ts = make_entry(ContentKind::Text, "1700000000");
         assert!(should_show_floating_bubble(
             PreviewDisplayMode::FloatingBubble,
@@ -3021,5 +3217,232 @@ mod tests {
         );
         assert!(img_ocr.width >= 388.0);
         assert!(img_ocr.height >= 360.0 && img_ocr.height <= 440.0);
+    }
+
+    #[test]
+    fn bubble_sync_action_handles_noop_resize_in_place_reopen_and_close() {
+        let id_a = EntryId("entry-a".into());
+        let id_b = EntryId("entry-b".into());
+        let base_bounds = Rect::new(520.0, 140.0, 328.0, 140.0);
+        let target_a = BubbleTarget {
+            entry_id: id_a.clone(),
+            content_version: 1,
+            bounds: base_bounds,
+            side: PlacementSide::Right,
+        };
+
+        // No existing window
+        assert_eq!(
+            decide_bubble_sync_action(false, BubbleAnimPhase::Idle, None, 0, None, None),
+            BubbleSyncAction::Noop
+        );
+        assert_eq!(
+            decide_bubble_sync_action(false, BubbleAnimPhase::Idle, None, 0, None, Some(&target_a)),
+            BubbleSyncAction::Reopen
+        );
+
+        // Same entry + bounds within 1.0px tolerance -> Noop
+        let jittered = BubbleTarget {
+            bounds: Rect::new(520.5, 139.5, 328.4, 140.8),
+            ..target_a.clone()
+        };
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Opening,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&jittered),
+            ),
+            BubbleSyncAction::Noop
+        );
+
+        // Same entry + changed height/width -> ResizeInPlace (no close/reopen or entrance replay)
+        let taller_bounds = Rect::new(520.0, 140.0, 380.0, 260.0);
+        let taller_target = BubbleTarget {
+            bounds: taller_bounds,
+            ..target_a.clone()
+        };
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Opening,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&taller_target),
+            ),
+            BubbleSyncAction::ResizeInPlace(taller_bounds, PlacementSide::Right)
+        );
+
+        // Same entry + flipped side -> ResizeInPlace carrying updated side
+        let left_bounds = Rect::new(80.0, 140.0, 380.0, 260.0);
+        let left_target = BubbleTarget {
+            bounds: left_bounds,
+            side: PlacementSide::Left,
+            ..target_a.clone()
+        };
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Idle,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&left_target),
+            ),
+            BubbleSyncAction::ResizeInPlace(left_bounds, PlacementSide::Left)
+        );
+
+        // Different entry -> Reopen
+        let target_b = BubbleTarget {
+            entry_id: id_b,
+            content_version: 1,
+            bounds: base_bounds,
+            side: PlacementSide::Right,
+        };
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Opening,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&target_b),
+            ),
+            BubbleSyncAction::Reopen
+        );
+
+        // Same entry with bumped content_version -> Reopen
+        let target_a_v2 = BubbleTarget {
+            content_version: 2,
+            ..target_a.clone()
+        };
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Opening,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&target_a_v2),
+            ),
+            BubbleSyncAction::Reopen
+        );
+
+        // Closing phase -> Reopen even if target matches previous entry
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Closing,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&target_a),
+            ),
+            BubbleSyncAction::Reopen
+        );
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Closing,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                Some(&taller_target),
+            ),
+            BubbleSyncAction::Reopen
+        );
+
+        // No target with existing preview -> Close
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Opening,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                None,
+            ),
+            BubbleSyncAction::Close
+        );
+        assert_eq!(
+            decide_bubble_sync_action(
+                true,
+                BubbleAnimPhase::Closing,
+                Some(&id_a),
+                1,
+                Some(base_bounds),
+                None,
+            ),
+            BubbleSyncAction::Close
+        );
+    }
+
+    #[test]
+    fn translation_and_provider_switch_resize_existing_bubble_in_place() {
+        let entry = make_entry(
+            ContentKind::Text,
+            "This is a long clipboard entry that already opens the floating preview bubble before translation.",
+        );
+        let states = [
+            TranslationViewState::Idle,
+            TranslationViewState::Loading {
+                request_id: "req-1".into(),
+                provider: TranslationProvider::Bing,
+                target_lang_code: "zh-CN".into(),
+            },
+            TranslationViewState::Translated {
+                text: "这是一段较长的翻译结果文本，用于验证翻译完成后的高度变化。".repeat(6),
+                provider: TranslationProvider::Bing,
+                target_lang_code: "zh-CN".into(),
+            },
+            TranslationViewState::Loading {
+                request_id: "req-2".into(),
+                provider: TranslationProvider::Google,
+                target_lang_code: "ja".into(),
+            },
+            TranslationViewState::Translated {
+                text: "翻訳結果".into(),
+                provider: TranslationProvider::Google,
+                target_lang_code: "ja".into(),
+            },
+            TranslationViewState::Error {
+                message: "timeout".into(),
+                provider: TranslationProvider::Google,
+                retryable: true,
+            },
+        ];
+
+        let mut prev_bounds: Option<Rect> = None;
+        for state in &states {
+            let sz = compute_adaptive_bubble_size(&entry, state, false, 328.0, Path::new("."));
+            let next_bounds = Rect::new(540.0, 120.0, sz.width, sz.height);
+            let target = BubbleTarget {
+                entry_id: entry.id.clone(),
+                content_version: entry.content_version,
+                bounds: next_bounds,
+                side: PlacementSide::Right,
+            };
+            if let Some(old) = prev_bounds {
+                let action = decide_bubble_sync_action(
+                    true,
+                    BubbleAnimPhase::Opening,
+                    Some(&entry.id),
+                    entry.content_version,
+                    Some(old),
+                    Some(&target),
+                );
+                assert!(
+                    matches!(
+                        action,
+                        BubbleSyncAction::ResizeInPlace(_, _) | BubbleSyncAction::Noop
+                    ),
+                    "same-entry translation transition must never close/reopen bubble, got {action:?}"
+                );
+            }
+            prev_bounds = Some(next_bounds);
+        }
     }
 }

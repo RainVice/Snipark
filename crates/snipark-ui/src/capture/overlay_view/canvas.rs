@@ -1,9 +1,9 @@
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, CursorStyle, DispatchPhase, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Render, SharedString, Window, canvas, div, img, point, prelude::*, px,
-    rgb, rgba,
+    Bounds, Context, CursorStyle, DispatchPhase, Hsla, MouseButton, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PathBuilder, Render, SharedString, Window, canvas, div, img, point,
+    prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{AnnotationHandle, AnnotationKind};
 use snipark_domain::{GlassEngine, Rect, ThemeMode};
@@ -106,6 +106,13 @@ fn paint_rounded_corner_scrims(window: &mut Window, spec: RoundedCornerScrimSpec
 
 impl Render for CaptureOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.activation_sub.is_none() {
+            self.activation_sub = Some(cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.clear_pending_close_actions();
+                }
+            }));
+        }
         let (win_w, win_h) = self.effective_window_size(window);
         let img_rect = self.active_image_rect(window);
         let (sx, sy) = self.scale_xy_for(img_rect);
@@ -229,6 +236,18 @@ impl Render for CaptureOverlayView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseUpEvent, _, _| v.clear_pending_close_actions()),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|v, _: &MouseUpEvent, _, _| v.clear_pending_close_actions()),
+            )
+            .on_mouse_exit(cx.listener(|v, _: &MouseExitEvent, _, _| {
+                v.clear_pending_close_actions();
+            }))
             .on_key_down(cx.listener(Self::handle_key_down));
 
         // 0. Standalone scrolling-screenshot / image editor Liquid Glass studio frame

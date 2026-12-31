@@ -21,7 +21,7 @@ use crate::shared::event_wake::EventWake;
 use crate::shared::icons::Icon;
 use crate::shared::liquid_glass::{MonitorGlassBackdrop, build_monitor_glass_backdrop};
 use crate::shared::theme::ThemeTokens;
-use crate::shared::ui_kit::{raw_window_handle_of, resolve_adaptive_dark};
+use crate::shared::ui_kit::raw_window_handle_of;
 
 actions!(snipark, [DismissPanel]);
 
@@ -581,17 +581,6 @@ pub fn cleanup_settings_window_closed(
     if let Some(cb) = closed_cb {
         cb(cx);
     }
-}
-
-/// Resolves whether the panel/settings surface should use dark ink or light ink when
-/// `ThemeMode::System` is active under Liquid Glass.
-pub fn resolve_adaptive_panel_dark(
-    theme_mode: snipark_domain::ThemeMode,
-    backdrop_luma: Option<f32>,
-    os_dark: bool,
-    prev_dark: Option<bool>,
-) -> bool {
-    resolve_adaptive_dark(theme_mode, backdrop_luma, os_dark, prev_dark)
 }
 
 pub fn settings_window_background(is_glass: bool) -> WindowBackgroundAppearance {

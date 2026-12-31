@@ -74,8 +74,12 @@ pub struct CaptureOverlayView {
     pub(super) refresh_hold_task: Option<Task<()>>,
     pub(super) uia_probe_task: Option<Task<()>>,
     pub(super) uia_last_probe_pt: Option<(i32, i32)>,
+    pub(super) pending_right_click_close: bool,
+    pub(super) pending_double_click_copy: bool,
+    pub(super) pending_double_click_origin: Option<(f32, f32)>,
     pub(super) focus_handle: FocusHandle,
     pub(super) text_input: Entity<TextInput>,
+    pub(super) activation_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -150,8 +154,12 @@ impl CaptureOverlayView {
             refresh_hold_task: None,
             uia_probe_task: None,
             uia_last_probe_pt: None,
+            pending_right_click_close: false,
+            pending_double_click_copy: false,
+            pending_double_click_origin: None,
             focus_handle: cx.focus_handle(),
             text_input,
+            activation_sub: None,
             _subs: vec![sub, text_sub],
         }
     }
@@ -182,6 +190,7 @@ impl CaptureOverlayView {
     }
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_pending_close_actions();
         self.wheel_hud_task = None;
         self.refresh_hold_task = None;
         self.uia_probe_task = None;
@@ -527,6 +536,52 @@ impl CaptureOverlayView {
         let vx = self.display_physical_bounds.x + (lx * sx).round() as i32;
         let vy = self.display_physical_bounds.y + (ly * sy).round() as i32;
         (vx, vy)
+    }
+
+    pub(super) fn clear_pending_close_actions(&mut self) {
+        self.pending_right_click_close = false;
+        self.pending_double_click_copy = false;
+        self.pending_double_click_origin = None;
+    }
+
+    #[inline]
+    pub(super) fn exceeds_double_click_copy_drag_cancel(
+        origin: (f32, f32),
+        current: (f32, f32),
+    ) -> bool {
+        const DOUBLE_CLICK_COPY_DRAG_CANCEL_PX: f32 = 8.0;
+        let dx = current.0 - origin.0;
+        let dy = current.1 - origin.1;
+        dx * dx + dy * dy > DOUBLE_CLICK_COPY_DRAG_CANCEL_PX * DOUBLE_CLICK_COPY_DRAG_CANCEL_PX
+    }
+
+    pub(crate) fn pending_text_for_display(&self, target_idx: usize, cx: &App) -> Option<String> {
+        (self.display_index == target_idx).then(|| self.text_input.read(cx).text().to_string())
+    }
+
+    pub(super) fn commit_pending_annotations_for_export(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_on_this_display = {
+            let s = self.session.read(cx);
+            s.pending_text_pos.is_some()
+                && s.pending_text_display_idx
+                    .is_none_or(|idx| idx == self.display_index)
+        };
+        if pending_on_this_display {
+            let existing = self.text_input.read(cx).text().to_string();
+            self.commit_text_annotation(existing, window, cx);
+        }
+        let img_rect = self.active_image_rect(window);
+        let (sx, _) = self.scale_xy_for(img_rect);
+        self.session.update(cx, |s, cx| {
+            if !s.polyline_points.is_empty() {
+                s.commit_polyline(sx);
+                cx.notify();
+            }
+        });
     }
 
     pub(super) fn commit_text_annotation(

@@ -35,7 +35,7 @@ use snipark_storage::{ClearRange, LocalUsageStats, StorageStats};
 
 use crate::shared::config_store::{
     AppConfigStore, DismissPanel, SettingsTab, cleanup_settings_window_closed,
-    resolve_adaptive_panel_dark, settings_window_background,
+    settings_window_background,
 };
 use crate::shared::event_wake::keystroke_to_chord;
 use crate::shared::icons::{Icon, icon};
@@ -315,12 +315,27 @@ impl SettingsWindowView {
             false,
             cx,
         );
-        let sync_peer_rename_input = make_sync_input(
-            t(locale, TextKey::SyncPeerRenamePlaceholder),
-            String::new(),
-            false,
-            cx,
-        );
+        let sync_peer_rename_input = cx.new(|cx| {
+            let mut input = TextInput::new(
+                t(locale, TextKey::SyncPeerRenamePlaceholder),
+                false,
+                settings.theme,
+                cx,
+            );
+            let vw_sub = view_weak.clone();
+            input.set_on_submit(move |_, window, cx| {
+                let _ = vw_sub.update(cx, |this, cx| this.submit_rename_sync_peer(window, cx));
+            });
+            let vw_esc = view_weak.clone();
+            input.set_on_escape(move |window, cx| {
+                let _ = vw_esc.update(cx, |this, cx| {
+                    this.sync_renaming_peer_id = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                });
+            });
+            input
+        });
 
         for inp in [
             &cap_save_dir_input,
@@ -473,6 +488,7 @@ impl SettingsWindowView {
             _subscriptions: vec![cfg_obs, bounds_sub, appearance_sub, act_sub],
         };
         view.refresh_window_glass(window, cx);
+        view.sync_input_dark_override(cx);
         window.focus(&view.focus_handle, cx);
         view
     }
@@ -750,7 +766,16 @@ impl SettingsWindowView {
         self.open_dropdown = None;
         self.cancel_hotkey_recording(cx);
         self.renaming_category_id = None;
+        self.sync_renaming_peer_id = None;
         self.status_banner = None;
+        let active_drag = {
+            let mut ctrl = self.drag.borrow_mut();
+            ctrl.pressed_btn = None;
+            ctrl.active.take()
+        };
+        if let Some(mut drag) = active_drag {
+            drag.drop_lens_image(None, cx);
+        }
         self.content_scroll.set_offset(point(px(0.0), px(0.0)));
         if tab == SettingsTab::Storage {
             self.refresh_storage_stats(cx);
@@ -812,6 +837,17 @@ impl SettingsWindowView {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         self.update_epoch = self.update_epoch.wrapping_add(1);
+        for (choice, cancel) in self.model_download_cancel.drain() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            let next_ep = self
+                .model_download_epoch
+                .get(&choice)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            self.model_download_epoch.insert(choice, next_ep);
+            self.model_download_state.remove(&choice);
+        }
     }
 
     fn close_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -822,16 +858,12 @@ impl SettingsWindowView {
         window.remove_window();
     }
 
-    fn sync_input_themes(&self, mode: ThemeMode, cx: &mut Context<Self>) {
-        self.cap_save_dir_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.new_cat_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.rename_cat_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        self.blacklist_input
-            .update(cx, |i, cx| i.set_theme_mode(mode, cx));
-        for inp in [
+    fn all_inputs(&self) -> [&Entity<TextInput>; 11] {
+        [
+            &self.cap_save_dir_input,
+            &self.new_cat_input,
+            &self.rename_cat_input,
+            &self.blacklist_input,
             &self.sync_device_name_input,
             &self.sync_pair_input,
             &self.sync_pair_code_input,
@@ -839,8 +871,33 @@ impl SettingsWindowView {
             &self.sync_rec_import_bundle_input,
             &self.sync_ft_save_dir_input,
             &self.sync_peer_rename_input,
-        ] {
-            inp.update(cx, |i, cx| i.set_theme_mode(mode, cx));
+        ]
+    }
+
+    fn effective_input_dark_override(&self, cx: &App) -> Option<bool> {
+        let cfg = self.config.read(cx);
+        let is_glass = cfg.settings.glass.engine != GlassEngine::Solid;
+        let uses_adaptive = is_glass
+            && (self.window_glass_img.is_some()
+                || cfg.settings_capture_excluded
+                || cfg.settings_monitor_backdrop.is_some());
+        uses_adaptive.then_some(self.resolved_dark)
+    }
+
+    fn sync_input_dark_override(&self, cx: &mut Context<Self>) {
+        let dark_override = self.effective_input_dark_override(cx);
+        for inp in self.all_inputs() {
+            inp.update(cx, |i, cx| i.set_resolved_dark_override(dark_override, cx));
+        }
+    }
+
+    fn sync_input_themes(&self, mode: ThemeMode, cx: &mut Context<Self>) {
+        let dark_override = self.effective_input_dark_override(cx);
+        for inp in self.all_inputs() {
+            inp.update(cx, |i, cx| {
+                i.set_theme_mode(mode, cx);
+                i.set_resolved_dark_override(dark_override, cx);
+            });
         }
     }
 
@@ -912,6 +969,7 @@ impl SettingsWindowView {
                         changed = true;
                     }
                     if changed {
+                        this.sync_input_dark_override(cx);
                         cx.notify();
                     }
                 });
@@ -1008,11 +1066,13 @@ impl SettingsWindowView {
         if !is_glass {
             drop_render_image(&mut self.window_glass_img, Some(window), cx);
             self.last_live_hash = None;
+            self.sync_input_dark_override(cx);
             return;
         }
 
         if capture_excluded {
             self.last_live_hash = None;
+            self.sync_input_dark_override(cx);
             self.spawn_live_capture_step(window, cx);
             return;
         }
@@ -1040,6 +1100,7 @@ impl SettingsWindowView {
                 )
             });
         replace_render_image(&mut self.window_glass_img, next_img, Some(window), cx);
+        self.sync_input_dark_override(cx);
     }
 
     fn visual_style(
@@ -1187,19 +1248,7 @@ impl SettingsWindowView {
     }
 
     fn clear_input_compositions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for inp in [
-            &self.cap_save_dir_input,
-            &self.new_cat_input,
-            &self.rename_cat_input,
-            &self.blacklist_input,
-            &self.sync_device_name_input,
-            &self.sync_pair_input,
-            &self.sync_pair_code_input,
-            &self.sync_rec_import_key_input,
-            &self.sync_rec_import_bundle_input,
-            &self.sync_ft_save_dir_input,
-            &self.sync_peer_rename_input,
-        ] {
+        for inp in self.all_inputs() {
             inp.update(cx, |i, cx| i.clear_composition(window, cx));
         }
     }
@@ -1242,6 +1291,7 @@ impl SettingsWindowView {
             .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window));
         if focused {
             self.renaming_category_id = None;
+            self.sync_renaming_peer_id = None;
             window.focus(&self.focus_handle, cx);
             cx.notify();
             true
@@ -2043,7 +2093,8 @@ fn traffic_light_dot(
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
             on_click(window, cx);
         })
         .child(
@@ -2246,7 +2297,7 @@ pub fn open_settings_window(
         move |window, cx| {
             let os_dark = ThemeTokens::is_dark_mode(theme_mode, window.appearance());
             let is_dark = if is_glass {
-                resolve_adaptive_panel_dark(theme_mode, initial_luma, os_dark, None)
+                resolve_adaptive_dark(theme_mode, initial_luma, os_dark, None)
             } else {
                 os_dark
             };

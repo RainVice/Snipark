@@ -7,8 +7,6 @@ use std::time::Instant;
 use gpui::{Keystroke, RenderImage};
 use snipark_domain::{KeyChord, Modifiers, normalize_key_name, unshift_key_symbol};
 
-pub use crate::shared::ui_kit::{drop_render_image, replace_render_image};
-
 /// Zero-dependency async wakeup primitive used so the background controller sleeps at 0 Hz
 /// when all windows are closed, while waking instantaneously on clipboard/hotkey/tray/capture events.
 #[derive(Clone, Default)]

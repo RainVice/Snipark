@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -88,28 +87,6 @@ impl ScreenRecordingPort for PlatformScreenRecording {
 
     fn request_mic_permission(&self) -> bool {
         true
-    }
-
-    fn open_mic_settings(&self) {
-        let target: Vec<u16> = OsString::from("ms-settings:privacy-microphone")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let op: Vec<u16> = OsString::from("open")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: Invokes standard Windows shell URI handler for microphone privacy settings.
-        unsafe {
-            let _ = windows::Win32::UI::Shell::ShellExecuteW(
-                None,
-                PCWSTR(op.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-            );
-        }
     }
 
     fn left_mouse_button_down(&self) -> bool {
@@ -903,6 +880,7 @@ fn run_windows_mp4_session(
 
         if config.max_duration_ms > 0 && elapsed_ms >= config.max_duration_ms {
             stop_reason = RecordingStopReason::MaxDuration;
+            control.stop_requested.store(true, Ordering::Release);
             break;
         }
 
@@ -912,6 +890,7 @@ fn run_windows_mp4_session(
                 && free < config.min_free_disk_bytes
             {
                 stop_reason = RecordingStopReason::LowDiskSpace;
+                control.stop_requested.store(true, Ordering::Release);
                 break;
             }
             let part_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);

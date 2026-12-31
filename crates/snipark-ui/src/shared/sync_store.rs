@@ -859,6 +859,10 @@ impl SharedSyncStore {
         file_path: &Path,
         cfg: &SyncSettings,
     ) -> Result<String, SyncError> {
+        let offline = self.runtime.lock().map(|r| r.offline_only).unwrap_or(true);
+        if offline {
+            return Err(SyncError::FileTransfer("offline mode is enabled".into()));
+        }
         if !cfg.file_transfer_enabled {
             return Err(SyncError::FileTransfer("file transfer is disabled".into()));
         }

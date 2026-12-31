@@ -123,8 +123,10 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
             .into_any_element()
     };
 
+    let ws_down = workspace.clone();
     let ws_click = workspace.clone();
     let ws_rclick = workspace;
+    let panel_down = panel.clone();
     let panel_click = panel.clone();
     let panel_rclick = panel;
     let entry_id_rclick = entry.id.clone();
@@ -164,11 +166,14 @@ pub(super) fn render_entry_row(props: EntryRowProps<'_>) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(9.0))
-        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            ws_click.update(cx, |ws, cx| ws.select_index(ix, cx));
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            ws_down.update(cx, |ws, cx| ws.select_index(ix, cx));
             // Always return focus from search_input to the list so Space/Delete/Arrows work immediately.
-            panel_click.update(cx, |this, cx| this.focus_list(window, cx));
-            if ev.click_count >= 2 {
+            panel_down.update(cx, |this, cx| this.focus_list(window, cx));
+        })
+        .on_click(move |ev, window, cx| {
+            if ev.click_count() >= 2 {
+                cx.stop_propagation();
                 panel_click.update(cx, |this, cx| this.release_panel_images(window, cx));
                 ws_click.update(cx, |ws, cx| {
                     ws.execute_paste_or_copy(false, true, false, Some(window), cx);

@@ -14,7 +14,6 @@ pub fn sync_group_key_account(epoch: u64) -> String {
 pub trait SecretStore: Send + Sync {
     fn get_secret(&self, account: &str) -> Result<Option<String>, StorageError>;
     fn set_secret(&self, account: &str, value: &str) -> Result<(), StorageError>;
-    fn delete_secret(&self, account: &str) -> Result<(), StorageError>;
 }
 
 pub fn is_os_keyring_available() -> bool {
@@ -43,15 +42,6 @@ impl SecretStore for OsKeyringSecretStore {
             .set_password(value)
             .map_err(|e| StorageError::SecretStore(e.to_string()))
     }
-
-    fn delete_secret(&self, account: &str) -> Result<(), StorageError> {
-        let entry = keyring::Entry::new(SERVICE_NAME, account)
-            .map_err(|e| StorageError::SecretStore(e.to_string()))?;
-        match entry.inner.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(StorageError::SecretStore(err.to_string())),
-        }
-    }
 }
 
 /// Deterministic in-memory secret store for automated tests and headless fallback.
@@ -75,15 +65,6 @@ impl SecretStore for MemorySecretStore {
             .lock()
             .map_err(|_| StorageError::SecretStore("lock poisoned".into()))?;
         guard.insert(account.to_string(), value.to_string());
-        Ok(())
-    }
-
-    fn delete_secret(&self, account: &str) -> Result<(), StorageError> {
-        let mut guard = self
-            .values
-            .lock()
-            .map_err(|_| StorageError::SecretStore("lock poisoned".into()))?;
-        guard.remove(account);
         Ok(())
     }
 }

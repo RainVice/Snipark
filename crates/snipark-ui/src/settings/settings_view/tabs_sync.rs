@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{AnyElement, Context, div, prelude::*, px};
+use gpui::{AnyElement, Context, Focusable, Window, div, prelude::*, px};
 use snipark_domain::{ResolvedLocale, SyncSettings};
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_storage::PeerStatus;
@@ -13,11 +13,31 @@ use crate::shared::ui_kit::{
 
 use super::SettingsWindowView;
 use super::controls::{
-    SegmentChoice, SettingsVisualStyle, card_control_row, form_field_row, section_label,
-    segmented_control, setting_card, stat_card_row, toggle_card_row,
+    SegmentChoice, SettingsVisualStyle, card_control_row, card_notice_row, form_field_row,
+    section_label, segmented_control, setting_card, stat_card_row, toggle_card_row,
 };
 
 impl SettingsWindowView {
+    pub(super) fn submit_rename_sync_peer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peer_id) = self.sync_renaming_peer_id.clone() else {
+            return;
+        };
+        let Some(store) = self.config.read(cx).sync_store.clone() else {
+            return;
+        };
+        let new_name = self
+            .sync_peer_rename_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if !new_name.is_empty() && store.rename_peer(&peer_id, &new_name).is_ok() {
+            self.sync_renaming_peer_id = None;
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
     fn apply_sync_settings(&mut self, next_sync: SyncSettings, cx: &mut Context<Self>) {
         let cfg = self.config.clone();
         let next = next_sync.clamped();
@@ -367,7 +387,13 @@ impl SettingsWindowView {
                 {
                     let ve = view.clone();
                     move |cx| {
+                        if offline {
+                            return;
+                        }
                         ve.update(cx, |this, cx| {
+                            if this.config.read(cx).settings.translation.offline_only {
+                                return;
+                            }
                             let mut next = this.config.read(cx).settings.sync.clone();
                             next.lan_enabled = !next.lan_enabled;
                             next.lan_history_choice_made = true;
@@ -631,15 +657,19 @@ impl SettingsWindowView {
                             None,
                             None,
                             theme,
-                            move |_, cx| {
+                            move |window, cx| {
                                 ve.update(cx, |this, cx| {
                                     if this.sync_renaming_peer_id.as_deref() == Some(id_c.as_str())
                                     {
                                         this.sync_renaming_peer_id = None;
+                                        window.focus(&this.focus_handle, cx);
                                     } else {
                                         this.sync_renaming_peer_id = Some(id_c.clone());
                                         this.sync_peer_rename_input
                                             .update(cx, |i, cx| i.set_text(cur_name.clone(), cx));
+                                        let fh =
+                                            this.sync_peer_rename_input.read(cx).focus_handle(cx);
+                                        window.focus(&fh, cx);
                                     }
                                     cx.notify();
                                 });
@@ -750,9 +780,9 @@ impl SettingsWindowView {
                     .min_w_0()
                     .child(top);
                 if is_renaming {
-                    let ss = sync_store.clone();
-                    let id_c = dev_id.clone();
-                    let ve = view.clone();
+                    let has_store = sync_store.is_some();
+                    let ve_save = view.clone();
+                    let ve_cancel = view.clone();
                     peer_row = peer_row.child(
                         div()
                             .flex()
@@ -770,23 +800,26 @@ impl SettingsWindowView {
                                 format!("peer-rename-save-{dev_id}"),
                                 t(locale, TextKey::SettingSave),
                                 SolidButtonTone::Primary,
-                                ss.is_some(),
+                                has_store,
                                 None,
                                 theme,
-                                move |_, cx| {
-                                    let Some(store) = ss.clone() else { return };
-                                    ve.update(cx, |this, cx| {
-                                        let new_name = this
-                                            .sync_peer_rename_input
-                                            .read(cx)
-                                            .text()
-                                            .trim()
-                                            .to_string();
-                                        if !new_name.is_empty()
-                                            && store.rename_peer(&id_c, &new_name).is_ok()
-                                        {
-                                            this.sync_renaming_peer_id = None;
-                                        }
+                                move |window, cx| {
+                                    ve_save.update(cx, |this, cx| {
+                                        this.submit_rename_sync_peer(window, cx);
+                                    });
+                                },
+                            ))
+                            .child(subtle_button(
+                                format!("peer-rename-cancel-{dev_id}"),
+                                t(locale, TextKey::PreviewCancel),
+                                true,
+                                None,
+                                None,
+                                theme,
+                                move |window, cx| {
+                                    ve_cancel.update(cx, |this, cx| {
+                                        this.sync_renaming_peer_id = None;
+                                        window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     });
                                 },
@@ -795,15 +828,11 @@ impl SettingsWindowView {
                 }
                 lan_rows.push(peer_row.into_any_element());
             }
-            lan_rows.push(
-                div()
-                    .px(px(16.0))
-                    .pb(px(10.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(t(locale, TextKey::SyncPeerRevokeWarn))
-                    .into_any_element(),
-            );
+            lan_rows.push(card_notice_row(
+                t(locale, TextKey::SyncPeerRevokeWarn),
+                theme.text_muted,
+                None,
+            ));
         }
 
         let last_sync_str = snap

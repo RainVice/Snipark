@@ -1053,7 +1053,8 @@ impl CaptureOverlayView {
                     snap.pin_shortcut.clone(),
                     true,
                 )
-                .on_click(cx.listener(move |v, _, _, cx| {
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    v.commit_pending_annotations_for_export(window, cx);
                     let coord = v.coordinator.clone();
                     coord.update(cx, |c, cx| {
                         c.pin_active_overlay_selection(true, cx);
@@ -1069,7 +1070,8 @@ impl CaptureOverlayView {
                     Some(SharedString::from(save_sc)),
                     true,
                 )
-                .on_click(cx.listener(|v, _, _, cx| {
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.commit_pending_annotations_for_export(window, cx);
                     if let Some(exported) = v.session.read(cx).build_exported_image() {
                         let coord = v.coordinator.clone();
                         coord.update(cx, |c, cx| c.handle_save_image(exported, true, cx));
@@ -1114,7 +1116,8 @@ impl CaptureOverlayView {
                             )
                         })
                     })
-                    .on_click(cx.listener(|v, _, _, cx| {
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.commit_pending_annotations_for_export(window, cx);
                         if let Some(exported) = v.session.read(cx).build_exported_image() {
                             let coord = v.coordinator.clone();
                             coord.update(cx, |c, cx| c.handle_copy_image(exported, true, cx));

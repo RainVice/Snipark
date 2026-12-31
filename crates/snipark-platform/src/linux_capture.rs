@@ -125,8 +125,6 @@ impl snipark_capture::ScreenRecordingPort for PlatformScreenRecording {
         false
     }
 
-    fn open_mic_settings(&self) {}
-
     fn left_mouse_button_down(&self) -> bool {
         false
     }

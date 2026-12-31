@@ -345,23 +345,6 @@ impl Storage {
         self.set_sync_state("active_key_epoch", &epoch.to_string())
     }
 
-    pub fn record_occurrence_origin(
-        &mut self,
-        occurrence_id: &str,
-        device_id: &str,
-        device_name: &str,
-    ) -> Result<(), StorageError> {
-        self.conn_ref().execute(
-            "INSERT INTO occurrence_origins (occurrence_id, device_id, device_name)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(occurrence_id) DO UPDATE SET
-               device_id = excluded.device_id,
-               device_name = excluded.device_name",
-            params![occurrence_id, device_id, device_name],
-        )?;
-        Ok(())
-    }
-
     pub fn list_known_devices(&self) -> Result<Vec<(String, String)>, StorageError> {
         let mut stmt = self.conn_ref().prepare(
             "SELECT device_id, MAX(device_name) FROM occurrence_origins
@@ -632,19 +615,6 @@ impl Storage {
         let count: i64 = self.conn_ref().query_row(
             "SELECT COUNT(*) FROM sync_outbox WHERE status = 'pending'",
             [],
-            |row| row.get(0),
-        )?;
-        Ok(count.max(0) as u64)
-    }
-
-    pub fn count_unacked_outbox_for_target(&self, target: &str) -> Result<u64, StorageError> {
-        let count: i64 = self.conn_ref().query_row(
-            "SELECT COUNT(*) FROM sync_outbox o
-             WHERE o.status = 'pending'
-               AND NOT EXISTS (
-                 SELECT 1 FROM sync_outbox_acks a WHERE a.event_id = o.event_id AND a.target = ?1
-               )",
-            params![target],
             |row| row.get(0),
         )?;
         Ok(count.max(0) as u64)

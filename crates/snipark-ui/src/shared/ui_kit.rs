@@ -183,10 +183,8 @@ where
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(|s| s.opacity(0.90))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_click(window, cx);
-                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| on_click(window, cx))
         })
         .when_some(leading_icon, |el, ic| {
             el.child(icon(ic, 12.5, theme.text_on_accent))
@@ -227,10 +225,8 @@ where
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(|s| s.bg(theme.row_hover_bg))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_click(window, cx);
-                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| on_click(window, cx))
         })
         .when_some(leading_icon, |el, ic| {
             el.child(icon(ic, 12.5, theme.text_secondary))
@@ -297,10 +293,8 @@ pub fn status_banner(
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(theme.row_hover_bg))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        close_cb(window, cx);
-                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| close_cb(window, cx))
                     .child(icon(Icon::Close, 11.0, fg)),
             )
         })
@@ -832,37 +826,6 @@ pub fn format_keycap_label_for_platform(raw_label: &str, is_macos: bool) -> Stri
         .replace("Enter", "↩")
         .replace("Backspace", "⌫")
         .replace("Delete", "⌦")
-}
-
-/// Renders a compact keycap + action label hint pair (used in MainPanel footer and HUD hints).
-pub fn keycap_hint(
-    theme: ThemeTokens,
-    key: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .child(
-            div()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(theme.keycap_bg)
-                .font_family("monospace")
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.text_secondary)
-                .child(key.into()),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(theme.text_tertiary)
-                .child(label.into()),
-        )
-        .into_any_element()
 }
 
 #[cfg(test)]

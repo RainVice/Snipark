@@ -20,8 +20,8 @@ use crate::shared::ui_kit::{
 
 use super::SettingsWindowView;
 use super::controls::{
-    SegmentChoice, SettingsVisualStyle, card_control_row, section_label, segmented_control,
-    setting_card, stat_card_row, toggle_card_row,
+    SegmentChoice, SettingsVisualStyle, card_body_row, card_control_row, card_notice_row,
+    section_label, segmented_control, setting_card, stat_card_row, toggle_card_row,
 };
 
 const GLOBAL_HOTKEY_COMMANDS: [(CommandId, bool); 4] = [
@@ -1373,25 +1373,11 @@ impl SettingsWindowView {
             ),
         );
 
-        let notice_row = div()
-            .flex()
-            .items_start()
-            .gap(px(8.0))
-            .text_size(px(11.5))
-            .line_height(px(17.0))
-            .text_color(theme.text_secondary)
-            .child(
-                div()
-                    .pt(px(2.0))
-                    .child(icon(Icon::Globe, 13.0, theme.accent)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(t(locale, TextKey::SettingTranslationFreeNotice)),
-            )
-            .into_any_element();
+        let notice_row = card_notice_row(
+            t(locale, TextKey::SettingTranslationFreeNotice),
+            theme.text_secondary,
+            Some((Icon::Globe, theme.accent)),
+        );
 
         let view_test = cx.entity();
         let can_test = !self.testing_translation && !ts.offline_only && ts.enabled;
@@ -1548,13 +1534,7 @@ impl SettingsWindowView {
                 .max()
                 .unwrap_or(1)
                 .max(1);
-            let mut src_col = div().w_full().flex().flex_col().gap(px(6.0)).child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_secondary)
-                    .child(t(locale, TextKey::SettingStatsTopSources)),
-            );
+            let mut src_items = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
             for src in &usage.top_sources {
                 let ratio = (src.entry_count as f32 / max_src as f32).clamp(0.08, 1.0);
                 let cnt_lbl = t_args(
@@ -1562,14 +1542,17 @@ impl SettingsWindowView {
                     TextKey::SettingStatsCountSuffix,
                     &[("count", &src.entry_count.to_string())],
                 );
-                src_col = src_col.child(
+                src_items = src_items.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1608,32 +1591,39 @@ impl SettingsWindowView {
                         ),
                 );
             }
+            let src_col = card_body_row()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_secondary)
+                        .child(t(locale, TextKey::SettingStatsTopSources)),
+                )
+                .child(src_items);
             usage_rows.push(src_col.into_any_element());
         }
 
         if !usage.frequent_phrases.is_empty() {
-            let mut phr_col = div().w_full().flex().flex_col().gap(px(5.0)).child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_secondary)
-                    .child(t(locale, TextKey::SettingStatsTopPhrases)),
-            );
+            let mut phr_items = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
             for phrase in &usage.frequent_phrases {
                 let cnt_lbl = t_args(
                     locale,
                     TextKey::SettingStatsCountSuffix,
                     &[("count", &phrase.copy_count.to_string())],
                 );
-                phr_col = phr_col.child(
+                phr_items = phr_items.child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .px(px(8.0))
-                        .py(px(4.5))
+                        .px(px(10.0))
+                        .py(px(6.0))
                         .rounded(px(RADIUS_CHIP))
                         .bg(theme.input_bg)
                         .child(
@@ -1654,15 +1644,25 @@ impl SettingsWindowView {
                         ),
                 );
             }
+            let phr_col = card_body_row()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_secondary)
+                        .child(t(locale, TextKey::SettingStatsTopPhrases)),
+                )
+                .child(phr_items);
             usage_rows.push(phr_col.into_any_element());
         } else {
-            usage_rows.push(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_tertiary)
-                    .child(t(locale, TextKey::SettingStatsEmpty))
-                    .into_any_element(),
-            );
+            usage_rows.push(card_notice_row(
+                t(locale, TextKey::SettingStatsEmpty),
+                theme.text_tertiary,
+                None,
+            ));
         }
 
         div()
@@ -1713,7 +1713,7 @@ impl SettingsWindowView {
                             cfg_freq.update(cx, |cfg, cx| {
                                 cfg.update_setting(
                                     |s| s.show_frequent_phrases = !s.show_frequent_phrases,
-                                    true,
+                                    false,
                                     cx,
                                 );
                             });

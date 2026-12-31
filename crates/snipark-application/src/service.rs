@@ -826,12 +826,6 @@ impl ClipboardService {
 
     // ---- Translation (Free Keyless Providers) ----
 
-    pub fn translate_text(&self, req: TranslationRequest) -> Result<TranslationResponse, AppError> {
-        let settings = self.settings().translation;
-        let resp = self.translator.translate(&settings, &req)?;
-        Ok(resp)
-    }
-
     pub fn translate_text_cancellable(
         &self,
         req: TranslationRequest,

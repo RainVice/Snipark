@@ -133,19 +133,6 @@ impl TranslationTargetLanguage {
         Self::KoKr,
     ];
 
-    pub fn resolve_name(self, ui_locale: ResolvedLocale) -> &'static str {
-        match self {
-            Self::FollowUi => match ui_locale {
-                ResolvedLocale::ZhCn => "Simplified Chinese",
-                ResolvedLocale::EnUs => "English",
-            },
-            Self::ZhCn => "Simplified Chinese",
-            Self::EnUs => "English",
-            Self::JaJp => "Japanese",
-            Self::KoKr => "Korean",
-        }
-    }
-
     pub fn code(self, ui_locale: ResolvedLocale) -> &'static str {
         match self {
             Self::FollowUi => ui_locale.code(),

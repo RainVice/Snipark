@@ -299,10 +299,8 @@ where
         .text_size(px(11.5))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(text_color)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx);
-        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| on_click(window, cx))
         .when_some(leading_icon, |el, ic| el.child(icon(ic, 12.0, icon_color)))
         .child(label.into())
         .into_any_element()

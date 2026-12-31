@@ -9,7 +9,6 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_app_kit::NSWorkspace;
 use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterStatus, AVAuthorizationStatus,
     AVCaptureAudioDataOutput, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDevice,
@@ -88,18 +87,6 @@ impl ScreenRecordingPort for PlatformScreenRecording {
             AVCaptureDevice::requestAccessForMediaType_completionHandler(media_type, &block);
             rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false)
         }
-    }
-
-    fn open_mic_settings(&self) {
-        autoreleasepool(|_| {
-            let url_str = NSString::from_str(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-            );
-            if let Some(url) = NSURL::URLWithString(&url_str) {
-                let ws = NSWorkspace::sharedWorkspace();
-                let _ = ws.openURL(&url);
-            }
-        });
     }
 
     fn left_mouse_button_down(&self) -> bool {

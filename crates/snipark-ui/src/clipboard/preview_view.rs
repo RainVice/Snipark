@@ -308,7 +308,7 @@ impl Render for PreviewBubbleView {
             has_backdrop,
             capture_excluded,
             anim_phase,
-            sync_epoch,
+            open_anim_epoch,
             close_anim_epoch,
             preview_side,
             json_preview_mode,
@@ -329,7 +329,7 @@ impl Render for PreviewBubbleView {
                 ws.has_panel_backdrop(),
                 ws.preview_capture_excluded,
                 ws.bubble_anim_phase,
-                ws.bubble_sync_epoch,
+                ws.bubble_open_anim_epoch,
                 ws.bubble_close_anim_epoch,
                 ws.preview_side,
                 ws.json_preview_mode,
@@ -462,7 +462,7 @@ impl Render for PreviewBubbleView {
             };
 
             root.with_animation(
-                ("bubble-open", sync_epoch),
+                ("bubble-open", open_anim_epoch),
                 Animation::new(dur).with_easing(easing),
                 move |el, delta| {
                     let opacity = (delta * 1.65).clamp(0.0, 1.0);
@@ -923,7 +923,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
                                         .text_size(px(10.5))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(theme.text_on_accent)
-                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             ws_paste.update(cx, |ws, cx| {
                                                 ws.execute_paste_or_copy(
@@ -957,7 +960,10 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElem
                                         .hover(move |s| s.bg(pill_hover))
                                         .text_size(px(10.5))
                                         .text_color(theme.text_primary)
-                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             ws_copy.update(cx, |ws, cx| {
                                                 ws.execute_paste_or_copy(
@@ -1431,19 +1437,19 @@ fn render_original_entry_content(
                                                             cx,
                                                         )
                                                     })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        move |_, window, cx| {
-                                                            cx.stop_propagation();
-                                                            request_open_ocr_window(
-                                                                &ws_expand,
-                                                                id_expand.clone(),
-                                                                ocr_txt_expand.clone(),
-                                                                Some(window),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        request_open_ocr_window(
+                                                            &ws_expand,
+                                                            id_expand.clone(),
+                                                            ocr_txt_expand.clone(),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    })
                                                     .child(icon(
                                                         Icon::Maximize,
                                                         10.5,

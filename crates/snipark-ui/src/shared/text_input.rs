@@ -60,6 +60,7 @@ pub struct TextInput {
     on_submit: Option<SubmitCallback>,
     on_escape: Option<EscapeCallback>,
     theme_mode: ThemeMode,
+    resolved_dark_override: Option<bool>,
     custom_font_size: Option<f32>,
     custom_text_color: Option<Hsla>,
     custom_bold: bool,
@@ -91,6 +92,7 @@ impl TextInput {
             on_submit: None,
             on_escape: None,
             theme_mode,
+            resolved_dark_override: None,
             custom_font_size: None,
             custom_text_color: None,
             custom_bold: false,
@@ -168,16 +170,12 @@ impl TextInput {
         cx.notify();
     }
 
-    pub fn is_masked(&self) -> bool {
-        self.masked
-    }
-
-    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
-        if self.masked != masked {
-            self.masked = masked;
-            self.scroll_offset_x = px(0.0);
-            cx.notify();
+    pub fn set_resolved_dark_override(&mut self, dark: Option<bool>, cx: &mut Context<Self>) {
+        if self.resolved_dark_override == dark {
+            return;
         }
+        self.resolved_dark_override = dark;
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -996,7 +994,11 @@ impl Element for InputTextElement {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = ThemeTokens::resolve(self.theme_mode, window.appearance());
+        let theme = match self.resolved_dark_override {
+            Some(true) => ThemeTokens::dark(),
+            Some(false) => ThemeTokens::light(),
+            None => ThemeTokens::resolve(self.theme_mode, window.appearance()),
+        };
         let focused = self.focus_handle.is_focused(window);
         let font_sz = self.custom_font_size.unwrap_or(13.0);
         let line_h = (font_sz * 1.32).max(18.0);

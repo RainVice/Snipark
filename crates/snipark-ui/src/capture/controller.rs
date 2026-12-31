@@ -56,6 +56,7 @@ use crate::capture::scroll_runner::{
     PermissionPromptView, PreviewSlot, ScrollWorkerControl, ScrollWorkerLaunch, ToolbarSlot,
     compute_scroll_preview_rect, spawn_scroll_stitch_worker,
 };
+use crate::capture::shared_annotation::apply_committed_text_annotation;
 use crate::shared::liquid_glass::MonitorGlassBackdrop;
 use crate::shared::translation::{
     InlineTranslationState, SharedTranslator, format_translation_error,
@@ -395,6 +396,12 @@ impl CaptureCoordinator {
     }
 
     fn start_overlay_capture(&mut self, recording_mode: bool, cx: &mut Context<Self>) {
+        if self.record_control.is_some()
+            || self.record_toolbar.is_some()
+            || self.record_frame.is_some()
+        {
+            return;
+        }
         if self.is_scroll_running() {
             self.cancel_scroll_capture();
             self.close_scroll_windows(cx);
@@ -1356,7 +1363,13 @@ impl CaptureCoordinator {
     ///   writes it to the OS clipboard & history, pins it 1:1 in-place, and closes the overlay.
     /// - When no screenshot overlay is open, falls back to [`Self::pin_from_os_clipboard`].
     pub fn handle_pin_hotkey(&mut self, cx: &mut Context<Self>) {
-        if self.active_session.is_some() {
+        if self.is_scroll_running() {
+            return;
+        }
+        if let Some(session) = self.active_session.as_ref() {
+            if session.read(cx).recording_mode {
+                return;
+            }
             let _ = self.pin_active_overlay_selection(true, cx);
         } else {
             self.pin_from_os_clipboard(cx);
@@ -1375,7 +1388,31 @@ impl CaptureCoordinator {
         let Some(session) = self.active_session.clone() else {
             return false;
         };
+        let pending_text = {
+            let s = session.read(cx);
+            if s.pending_text_pos.is_some() {
+                let target_idx = s.pending_text_display_idx.unwrap_or(s.active_display_idx);
+                self.overlays
+                    .iter()
+                    .find_map(|ov| ov.view.read(cx).pending_text_for_display(target_idx, cx))
+            } else {
+                None
+            }
+        };
         let payload = session.update(cx, |s, cx| {
+            if let Some(text) = pending_text {
+                apply_committed_text_annotation(
+                    &mut s.annotations,
+                    &mut s.editing_text_id,
+                    &mut s.pending_text_pos,
+                    text,
+                    s.active_color,
+                    s.active_stroke,
+                    s.active_font_size,
+                );
+                s.pending_text_display_idx = None;
+                cx.notify();
+            }
             if !s.polyline_points.is_empty() {
                 let scale = s
                     .displays
@@ -2551,6 +2588,17 @@ impl CaptureCoordinator {
                     }
                 }
                 let handle = gpui::Window::window_handle(window);
+                let coord_close = coord_frame.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    coord_close.update(cx, |c, cx| {
+                        if c.record_frame == Some(handle) {
+                            c.record_frame = None;
+                        }
+                        c.sync_ui_active(cx);
+                    });
+                    true
+                });
+
                 let still_active = coord_frame.update(cx, |c, cx| {
                     if c.record_epoch == expected_epoch {
                         c.record_frame = Some(handle);
@@ -2934,17 +2982,41 @@ impl CaptureCoordinator {
         };
         let (pw, ph) = compute_record_toolbar_pill_size(self.locale, phase);
         let next = compute_record_toolbar_rect(logical_rect, display_logical, pw, ph);
-        let view = tb.view.clone();
-        let _ = tb.handle.update(cx, |_, window, cx| {
-            view.update(cx, |v, _| v.sync_anchor_rect(next));
-            if is_windows() || is_macos() {
-                if let Some(raw) = raw_window_handle_of(window) {
-                    position_floating_window(raw, next, scale_factor);
+        let expected_epoch = self.record_epoch;
+        let expected_handle = tb.handle;
+        let coord_weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let target = coord_weak
+                .read_with(cx, |c, _| {
+                    if c.record_epoch != expected_epoch {
+                        return None;
+                    }
+                    c.record_toolbar
+                        .as_ref()
+                        .filter(|cur| cur.handle == expected_handle)
+                        .map(|cur| (cur.handle, cur.view.clone()))
+                })
+                .ok()
+                .flatten();
+            let Some((handle, view)) = target else {
+                return;
+            };
+            if let Err(err) = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.sync_anchor_rect(next);
+                    cx.notify();
+                });
+                if is_windows() || is_macos() {
+                    if let Some(raw) = raw_window_handle_of(window) {
+                        position_floating_window(raw, next, scale_factor);
+                    }
+                } else {
+                    window.resize(gpui::size(px(next.size.width), px(next.size.height)));
                 }
-            } else {
-                window.resize(gpui::size(px(next.size.width), px(next.size.height)));
+                window.bounds_changed(cx);
+            }) {
+                tracing::warn!("failed to reposition record toolbar window: {err}");
             }
-            window.bounds_changed(cx);
         });
     }
 

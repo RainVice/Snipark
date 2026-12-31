@@ -459,7 +459,6 @@ pub enum TextKey {
     SettingCapturePinDoubleClick,
     SettingCaptureOcrAutoCopy,
     SettingCaptureAutoOcrBg,
-    SettingCaptureOcrEngineNote,
     CaptureSideCornerRadius,
     CaptureSideAspectRatio,
     CaptureSideAspectLocked,
@@ -512,7 +511,6 @@ pub enum TextKey {
     RecordResultTruncatedSize,
     RecordResultTruncatedDisk,
     RecordResultMetaDropped,
-    ToastRecordSaved,
     ToastRecordRefCopied,
     ToastRecordFailed,
     ToastRecordMp4Unavailable,
@@ -525,7 +523,6 @@ pub enum TextKey {
     SettingOcrEnginePpSmallDesc,
     SettingOcrEnginePpMedium,
     SettingOcrEnginePpMediumDesc,
-    SettingOcrModelNotInstalled,
     SettingOcrModelInstalled,
     SettingOcrModelDownloading,
     SettingOcrModelDownloadBtn,
@@ -575,7 +572,6 @@ pub enum TextKey {
     SyncLanPairCodeHint,
     SyncLanPairUriPlaceholder,
     SyncLanPairJoinBtn,
-    SyncLanPeersTitle,
     SyncLanPeersEmpty,
     SyncPeerPause,
     SyncPeerResume,
@@ -1091,7 +1087,6 @@ impl TextKey {
         Self::SettingCapturePinDoubleClick,
         Self::SettingCaptureOcrAutoCopy,
         Self::SettingCaptureAutoOcrBg,
-        Self::SettingCaptureOcrEngineNote,
         Self::CaptureSideCornerRadius,
         Self::CaptureSideAspectRatio,
         Self::CaptureSideAspectLocked,
@@ -1144,7 +1139,6 @@ impl TextKey {
         Self::RecordResultTruncatedSize,
         Self::RecordResultTruncatedDisk,
         Self::RecordResultMetaDropped,
-        Self::ToastRecordSaved,
         Self::ToastRecordRefCopied,
         Self::ToastRecordFailed,
         Self::ToastRecordMp4Unavailable,
@@ -1157,7 +1151,6 @@ impl TextKey {
         Self::SettingOcrEnginePpSmallDesc,
         Self::SettingOcrEnginePpMedium,
         Self::SettingOcrEnginePpMediumDesc,
-        Self::SettingOcrModelNotInstalled,
         Self::SettingOcrModelInstalled,
         Self::SettingOcrModelDownloading,
         Self::SettingOcrModelDownloadBtn,
@@ -1207,7 +1200,6 @@ impl TextKey {
         Self::SyncLanPairCodeHint,
         Self::SyncLanPairUriPlaceholder,
         Self::SyncLanPairJoinBtn,
-        Self::SyncLanPeersTitle,
         Self::SyncLanPeersEmpty,
         Self::SyncPeerPause,
         Self::SyncPeerResume,
@@ -1774,9 +1766,6 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingCapturePinDoubleClick => "双击贴图关闭窗口",
         TextKey::SettingCaptureOcrAutoCopy => "截图 OCR 完成后自动复制文字",
         TextKey::SettingCaptureAutoOcrBg => "后台自动识别新增图片（默认关闭）",
-        TextKey::SettingCaptureOcrEngineNote => {
-            "默认使用零体积系统原生离线引擎：Windows.Media.Ocr / Apple Vision（原图不出设备）。"
-        }
         TextKey::CaptureSideCornerRadius => "圆角（点击开关 · 滚轮调节 0–48px）",
         TextKey::CaptureSideAspectRatio => "保持横纵比",
         TextKey::CaptureSideAspectLocked => "等比",
@@ -1829,7 +1818,6 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::RecordResultTruncatedSize => "已达体积上限，已自动保存",
         TextKey::RecordResultTruncatedDisk => "磁盘空间不足 500 MB，已自动保存",
         TextKey::RecordResultMetaDropped => "丢帧 {count}",
-        TextKey::ToastRecordSaved => "录制已保存并复制文件引用：{path}",
         TextKey::ToastRecordRefCopied => "已复制文件引用到剪贴板",
         TextKey::ToastRecordFailed => "录制失败：{error}",
         TextKey::ToastRecordMp4Unavailable => "当前平台不支持原生 MP4 录制",
@@ -1842,7 +1830,6 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SettingOcrEnginePpSmallDesc => "高准确率，支持 50 种语言（中/繁/英/日）",
         TextKey::SettingOcrEnginePpMedium => "PP-OCRv6 Medium（约 139 MB）",
         TextKey::SettingOcrEnginePpMediumDesc => "最高精度，CPU 推理较慢",
-        TextKey::SettingOcrModelNotInstalled => "未下载",
         TextKey::SettingOcrModelInstalled => "已安装 · {size}",
         TextKey::SettingOcrModelDownloading => "下载中 {pct}%…",
         TextKey::SettingOcrModelDownloadBtn => "下载",
@@ -1900,7 +1887,6 @@ fn lookup_zh_cn(key: TextKey) -> &'static str {
         TextKey::SyncLanPairCodeHint => "配对码：{code}（{secs} 秒后失效 · 单次有效）",
         TextKey::SyncLanPairUriPlaceholder => "输入对方地址:端口 或 snipark-pair:// 链接",
         TextKey::SyncLanPairJoinBtn => "配对",
-        TextKey::SyncLanPeersTitle => "已配对设备",
         TextKey::SyncLanPeersEmpty => "暂无已配对设备，未验证设备无法读取历史。",
         TextKey::SyncPeerPause => "暂停",
         TextKey::SyncPeerResume => "恢复",
@@ -2507,9 +2493,6 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingCaptureAutoOcrBg => {
             "Auto-run OCR on captured images in background (off by default)"
         }
-        TextKey::SettingCaptureOcrEngineNote => {
-            "Uses zero-bloat native offline engines by default: Windows.Media.Ocr / Apple Vision (images never leave device)."
-        }
         TextKey::CaptureSideCornerRadius => "Corner Radius (Click toggle · Scroll 0–48px)",
         TextKey::CaptureSideAspectRatio => "Lock Aspect Ratio",
         TextKey::CaptureSideAspectLocked => "Locked",
@@ -2562,7 +2545,6 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::RecordResultTruncatedSize => "Reached file size limit; auto-saved",
         TextKey::RecordResultTruncatedDisk => "Low disk space (<500 MB); auto-saved",
         TextKey::RecordResultMetaDropped => "{count} dropped",
-        TextKey::ToastRecordSaved => "Recording saved & file ref copied: {path}",
         TextKey::ToastRecordRefCopied => "File reference copied to clipboard",
         TextKey::ToastRecordFailed => "Recording failed: {error}",
         TextKey::ToastRecordMp4Unavailable => "Native MP4 recording is unavailable on this OS",
@@ -2577,7 +2559,6 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SettingOcrEnginePpSmallDesc => "High accuracy, 50 languages (ZH/EN/JA)",
         TextKey::SettingOcrEnginePpMedium => "PP-OCRv6 Medium (~139 MB)",
         TextKey::SettingOcrEnginePpMediumDesc => "Highest accuracy, slower on CPU",
-        TextKey::SettingOcrModelNotInstalled => "Not downloaded",
         TextKey::SettingOcrModelInstalled => "Installed · {size}",
         TextKey::SettingOcrModelDownloading => "Downloading {pct}%…",
         TextKey::SettingOcrModelDownloadBtn => "Download",
@@ -2639,7 +2620,6 @@ fn lookup_en_us(key: TextKey) -> &'static str {
         TextKey::SyncLanPairCodeHint => "Code: {code} ({secs}s left · single use)",
         TextKey::SyncLanPairUriPlaceholder => "Peer host:port or snipark-pair:// URI",
         TextKey::SyncLanPairJoinBtn => "Pair",
-        TextKey::SyncLanPeersTitle => "Paired Devices",
         TextKey::SyncLanPeersEmpty => {
             "No paired devices yet. Unverified devices cannot read history."
         }
