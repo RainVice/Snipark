@@ -8,6 +8,7 @@ pub mod raster;
 pub mod recording;
 pub mod scroll_stitch;
 pub mod selection;
+pub mod smart_mosaic;
 
 pub use annotation::{
     AdjustedAnnotationSize, AnnotationDocument, AnnotationHandle, AnnotationId, AnnotationItem,
@@ -51,3 +52,7 @@ pub use scroll_stitch::{
     frame_motion_diff,
 };
 pub use selection::{ResizeHandle, SelectionState, frontmost_window_at, hit_test_window_stack};
+pub use smart_mosaic::{
+    MosaicMode, SensitiveKind, SmartMosaicBox, build_smart_mosaic_boxes, hit_test_smart_box,
+    padded_mosaic_rect_virtual,
+};

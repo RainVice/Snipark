@@ -832,6 +832,18 @@ impl ClipboardService {
         Ok(resp)
     }
 
+    pub fn translate_text_cancellable(
+        &self,
+        req: TranslationRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<TranslationResponse, AppError> {
+        let settings = self.settings().translation;
+        let resp = self
+            .translator
+            .translate_cancellable(&settings, &req, cancel)?;
+        Ok(resp)
+    }
+
     pub fn test_translation_connection(
         &self,
         provider: TranslationProvider,

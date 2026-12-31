@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui::{App, Entity, KeyBinding, QuitMode, Window, prelude::*};
 use snipark_application::ClipboardService;
 use snipark_capture::PixelBuffer;
-use snipark_domain::{CategoryFilter, EntryId, IngestOutcome};
+use snipark_domain::{CategoryFilter, CommandId, EntryId, IngestOutcome};
 use snipark_i18n::{TextKey, resolve_locale, t};
 use snipark_platform::hotkey::GlobalHotkeyAction;
 use snipark_platform::{
@@ -277,8 +277,12 @@ impl SniparkAppController {
             cfg.ocr_model_manager = Some(ocr_model_manager.clone());
         });
 
+        let initial_pin_sc = config_store
+            .read(cx)
+            .keybindings
+            .primary_label(&CommandId::PinClipboard);
         let capture = cx.new(|_| {
-            CaptureCoordinator::new(
+            let mut coord = CaptureCoordinator::new(
                 crate::capture::controller::CapturePorts {
                     capture: capture_port,
                     ocr: ocr_engine.clone(),
@@ -292,13 +296,16 @@ impl SniparkAppController {
                 initial_theme,
                 initial_glass,
                 capture_callbacks,
-            )
+            );
+            coord.pin_shortcut_label = initial_pin_sc;
+            coord
         });
 
         // Wire AppConfigStore upward callbacks -> WorkspaceModel, CaptureCoordinator, SharedTranslator
         let config_callbacks = {
             let ws_settings = workspace.clone();
             let cap_settings = capture.clone();
+            let cap_keys = capture.clone();
             let tr_settings = shared_translator.clone();
             let ocr_settings = ocr_engine.clone();
             let ws_keys = workspace.clone();
@@ -335,6 +342,10 @@ impl SniparkAppController {
                     });
                 })),
                 on_keybindings_changed: Some(Rc::new(move |next, cx| {
+                    let pin_sc = next.primary_label(&CommandId::PinClipboard);
+                    cap_keys.update(cx, |c, cx| {
+                        c.set_pin_shortcut_label(pin_sc, cx);
+                    });
                     ws_keys.update(cx, |ws, cx| {
                         ws.sync_keybindings(next, cx);
                     });
@@ -821,7 +832,7 @@ impl SniparkAppController {
                                 }
                                 GlobalHotkeyAction::PinClipboard => {
                                     cap_poll.update(cx, |c, cx| {
-                                        c.pin_from_os_clipboard(cx);
+                                        c.handle_pin_hotkey(cx);
                                     });
                                 }
                                 GlobalHotkeyAction::OpenCategory(cid) => {

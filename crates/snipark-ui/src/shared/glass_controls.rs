@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnimationExt, AnyElement, App, BoxShadow, Context, ElementId, Hsla, MouseButton, ObjectFit,
-    RenderImage, SharedString, SpringAnimation, Window, div, img, prelude::*, px, rgb, rgba,
+    RenderImage, SharedString, SpringAnimation, SpringPlayback, Window, div, img, prelude::*, px,
+    rgb, rgba,
 };
 use snipark_domain::{GlassEngine, GlassSettings, Rect, ThemeMode};
 use snipark_platform::{BackdropRgba, capture_own_window_region_rgba};
@@ -13,13 +14,14 @@ use snipark_platform::{BackdropRgba, capture_own_window_region_rgba};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     DockGlassSpec, LENS_SHADOW_PAD, LensSpec, SPRING_GLASS_PRESS, SPRING_SLIDE_CAPSULE,
-    SliderBackdropStrip, spring_for_motion, synthesize_dock_glass_surface,
+    SPRING_SOLID_SNAP, SliderBackdropStrip, spring_for_motion, synthesize_dock_glass_surface,
     synthesize_segmented_lens_droplet, synthesize_slider_lens_droplet,
 };
 use crate::shared::theme::ThemeTokens;
 use crate::shared::ui_kit::{
-    TrackPillMetric, drop_render_image, raw_window_handle_of, replace_render_image,
-    resolve_adaptive_dark,
+    TrackPillMetric, drop_render_image, raw_window_handle_of, render_behind_text_glass_capsule,
+    render_snell_lens_overlay, replace_render_image, resolve_adaptive_dark,
+    resolve_track_drag_position,
 };
 
 /// Resolved Liquid Glass / Solid visual palette for interactive controls (tracks, resting pills,
@@ -306,45 +308,215 @@ where
         .into_any_element()
 }
 
-/// Shared layout metric store backing spring-animated Liquid Glass segmented controls.
-pub type SegmentRectsMap = Rc<RefCell<HashMap<String, Vec<TrackPillMetric>>>>;
+/// Measured track origin and span for a draggable Liquid Glass segmented control.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentTrackGeometry {
+    pub items_origin_x: f32,
+    pub items_origin_y: f32,
+    pub items_width: f32,
+}
+
+/// Callback invoked when a segmented control option is committed (either via click or drag release).
+pub type SegmentSelectHandler = Rc<dyn Fn(&mut App) + 'static>;
+
+/// Live press-drag-release session for a single Liquid Glass segmented control.
+pub struct ActiveGlassSegmentDrag {
+    pub control_id: String,
+    pub items_origin_x: f32,
+    pub rects: Vec<TrackPillMetric>,
+    pub initial_idx: usize,
+    pub hover_idx: usize,
+    pub center_x: f32,
+    pub pill_w: f32,
+    pub start_x: f32,
+    pub moved: bool,
+    pub commits: Vec<SegmentSelectHandler>,
+    pub lens: StripLensSession,
+}
+
+/// Shared layout metric & drag state controller backing draggable optical Liquid Glass segmented
+/// controls across OCR Result Window, Clipboard Preview Bubble, and MainPanel embedded preview.
+#[derive(Default)]
+pub struct SegmentedDragController {
+    pub rects: HashMap<String, Vec<TrackPillMetric>>,
+    pub tracks: HashMap<String, SegmentTrackGeometry>,
+    pub active: Option<ActiveGlassSegmentDrag>,
+    pub next_epoch: u64,
+}
+
+/// Reference-counted handle to [`SegmentedDragController`] owned by each window view.
+pub type SegmentedDragState = Rc<RefCell<SegmentedDragController>>;
+
+/// Creates a fresh [`SegmentedDragState`] for a window view.
+pub fn new_segmented_drag_state() -> SegmentedDragState {
+    Rc::new(RefCell::new(SegmentedDragController::default()))
+}
+
+impl SegmentedDragController {
+    /// Returns `true` while the user is actively dragging a segmented control in this view.
+    pub fn is_dragging(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Updates pointer drag geometry from window-local X coordinate. Returns `true` if visual
+    /// state changed and the window should refresh.
+    pub fn update_pointer_x(&mut self, pointer_x: f32) -> bool {
+        let Some(seg) = self.active.as_mut() else {
+            return false;
+        };
+        if !seg.moved && (pointer_x - seg.start_x).abs() >= 4.0 {
+            seg.moved = true;
+        }
+        let rel_x = pointer_x - seg.items_origin_x;
+        let total_w = seg
+            .rects
+            .last()
+            .map(|m| m.left + m.width)
+            .unwrap_or(seg.pill_w);
+        let snap = resolve_track_drag_position(
+            rel_x,
+            total_w,
+            &seg.rects,
+            seg.initial_idx,
+            seg.pill_w,
+            seg.moved,
+        );
+        let next_cx = snap.center_x();
+        if snap.hover_idx != seg.hover_idx
+            || (next_cx - seg.center_x).abs() > 0.4
+            || (snap.pill_width - seg.pill_w).abs() > 0.4
+        {
+            seg.hover_idx = snap.hover_idx;
+            seg.center_x = next_cx;
+            seg.pill_w = snap.pill_width;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends any active drag, frees its cached Snell droplet GPU texture, and defers the commit
+    /// callback for the landed segment (`hover_idx` after dragging, `initial_idx` on simple click).
+    /// Returns `true` if a drag was active.
+    pub fn finish_drag(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        let Some(mut seg) = self.active.take() else {
+            return false;
+        };
+        seg.lens.release(window, cx);
+        let target_idx = if seg.moved {
+            seg.hover_idx
+        } else {
+            seg.initial_idx
+        };
+        if let Some(cb) = seg.commits.get(target_idx).cloned() {
+            cx.defer(move |cx| cb(cx));
+        }
+        true
+    }
+
+    /// Cancels any in-flight drag without committing and frees cached GPU textures immediately.
+    pub fn cancel_and_release(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(mut seg) = self.active.take() {
+            seg.lens.release(window, cx);
+        }
+    }
+}
 
 /// Single option inside [`render_glass_segmented_control`].
 pub struct GlassSegmentItem {
     pub id: SharedString,
     pub label: SharedString,
     pub active: bool,
-    pub on_select: Box<dyn Fn(&mut App)>,
+    pub on_select: SegmentSelectHandler,
 }
 
-/// Layout and visual parameters for [`render_glass_segmented_control`].
+/// Layout, optical glass, and drag parameters for [`render_glass_segmented_control`].
 pub struct GlassSegmentedSpec<'a> {
     pub control_id: &'a str,
     pub height: f32,
     pub font_size: f32,
     pub item_px: f32,
-    pub is_glass: bool,
+    pub glass: GlassSettings,
     pub theme: ThemeTokens,
-    pub rects_cache: Option<SegmentRectsMap>,
+    pub capture_excluded: bool,
+    pub shadow_pad_logical: f32,
+    pub drag_state: Option<SegmentedDragState>,
 }
 
-/// Renders a compact macOS 26 Tahoe Liquid Glass segmented control: a recessed translucent glass
-/// groove with a hairline specular rim and a floating spring-animated Liquid Glass capsule that
-/// glides smoothly to the active option (shared across OCR Window and Clipboard Preview Bubble).
+/// Renders an interactive macOS 26 Tahoe Liquid Glass segmented control:
+/// - Recessed translucent glass track with specular hairline rim;
+/// - Spring-animated resting capsule (`glass_resting_pill`) when idle;
+/// - Press-and-drag lifts a real Snell's-law refractive water droplet (`StripLensSession` +
+///   `render_snell_lens_overlay` / `render_behind_text_glass_capsule`) that optically bends the
+///   underlying track and labels as the user slides across options, committing cleanly on release.
 pub fn render_glass_segmented_control(
     spec: GlassSegmentedSpec<'_>,
     items: Vec<GlassSegmentItem>,
+    cx: &mut App,
 ) -> AnyElement {
     const TRACK_PAD: f32 = 2.5;
+    const STRIP_PAD: f32 = 8.0;
+
     let theme = spec.theme;
-    let is_glass = spec.is_glass;
+    let glass = spec.glass.clamped();
+    let is_glass = glass.engine != GlassEngine::Solid;
+    let reduce_motion = snipark_platform::prefers_reduced_motion();
     let item_h = (spec.height - TRACK_PAD * 2.0).max(18.0);
+    let lens_h = (spec.height + 6.0).max(item_h + 10.0);
     let item_count = items.len();
     let active_idx = items.iter().position(|item| item.active);
     let palette = GlassControlPalette::resolve(theme.is_dark, is_glass);
 
-    let measured: Option<Vec<TrackPillMetric>> = spec.rects_cache.as_ref().and_then(|map| {
-        map.borrow()
+    struct ActiveSegRender {
+        center_x: f32,
+        pill_w: f32,
+        hover_idx: usize,
+        has_strip: bool,
+        hide_rest_pill: bool,
+        lens: Option<Arc<RenderImage>>,
+    }
+
+    let active_drag: Option<ActiveSegRender> = spec.drag_state.as_ref().and_then(|state| {
+        let mut ctrl = state.borrow_mut();
+        let seg = ctrl.active.as_mut()?;
+        if seg.control_id != spec.control_id {
+            return None;
+        }
+        let lens_w = (seg.pill_w + 10.0).max(34.0);
+        let lens = seg.lens.resolve_segmented_droplet(
+            LensSpec {
+                track_w: 0.0,
+                track_h: 0.0,
+                center_x: TRACK_PAD + seg.center_x,
+                center_y: spec.height * 0.5,
+                lens_w,
+                lens_h,
+                is_dark: theme.is_dark,
+                accent_rgb: None,
+                settings: glass,
+                center_magnify: true,
+            },
+            None,
+            cx,
+        );
+        Some(ActiveSegRender {
+            center_x: seg.center_x,
+            pill_w: seg.pill_w,
+            hover_idx: seg.hover_idx,
+            has_strip: seg.lens.has_strip(),
+            hide_rest_pill: seg.lens.should_hide_resting_pill(is_glass),
+            lens,
+        })
+    });
+
+    let is_dragging = active_drag.is_some();
+    let hide_rest_pill = active_drag.as_ref().is_some_and(|d| d.hide_rest_pill);
+    let highlighted_idx = active_drag.as_ref().map(|d| d.hover_idx).or(active_idx);
+
+    let measured: Option<Vec<TrackPillMetric>> = spec.drag_state.as_ref().and_then(|state| {
+        state
+            .borrow()
+            .rects
             .get(spec.control_id)
             .filter(|v| v.len() == item_count)
             .cloned()
@@ -356,7 +528,7 @@ pub fn render_glass_segmented_control(
     let track_bg: Hsla = if !is_glass {
         theme.input_bg
     } else if theme.is_dark {
-        rgba(0x00000050).into()
+        rgba(0x00000057).into()
     } else {
         rgba(0x0F172A12).into()
     };
@@ -365,17 +537,78 @@ pub fn render_glass_segmented_control(
     } else {
         theme.divider
     };
+    let seg_spring = spring_for_motion(
+        if is_glass {
+            SPRING_SLIDE_CAPSULE
+        } else {
+            SPRING_SOLID_SNAP
+        },
+        reduce_motion,
+    );
 
-    let rest_capsule = rest_metric.map(|metric| {
-        glass_resting_pill(RestingPillSpec {
-            id_prefix: spec.control_id,
-            x: metric.left,
-            width: metric.width,
-            height: item_h,
-            top_offset: 0.0,
-            dragging: false,
-            hide_when_dragging: false,
-            palette: &palette,
+    let rest_capsule = rest_metric.filter(|_| !hide_rest_pill).map(|metric| {
+        let (target_left, target_w) = if let Some(d) = active_drag.as_ref() {
+            (d.center_x - d.pill_w * 0.5, d.pill_w)
+        } else {
+            (metric.left, metric.width)
+        };
+        let playback = if is_dragging {
+            SpringPlayback::Completed
+        } else {
+            SpringPlayback::Running
+        };
+        let pill = div()
+            .absolute()
+            .top_0()
+            .h(px(item_h))
+            .when(is_glass, |el| el.rounded_full())
+            .when(!is_glass, |el| el.rounded(px(6.0)))
+            .bg(palette.pill_bg)
+            .border_1()
+            .border_color(palette.pill_border)
+            .shadow(palette.control_shadow.clone());
+
+        pill.with_spring(
+            SharedString::from(format!("{}-w", spec.control_id)),
+            SpringAnimation::new(seg_spring)
+                .to(target_w.max(20.0))
+                .playback(playback),
+            |el, w| el.w(px(w.max(18.0))),
+        )
+        .with_spring(
+            SharedString::from(format!("{}-x", spec.control_id)),
+            SpringAnimation::new(seg_spring)
+                .to(target_left.max(0.0))
+                .playback(playback),
+            |el, x| el.map_element(|d| d.left(px(x.max(0.0)))),
+        )
+        .into_any_element()
+    });
+
+    let lens_behind = active_drag.as_ref().filter(|d| !d.has_strip).and_then(|d| {
+        d.lens.clone().map(|img_arc| {
+            render_behind_text_glass_capsule(
+                SharedString::from(format!("seg-lens-pop-{}", spec.control_id)),
+                img_arc,
+                d.center_x,
+                item_h,
+                (d.pill_w + 10.0).max(34.0),
+                lens_h,
+                reduce_motion,
+            )
+        })
+    });
+    let lens_on_top = active_drag.as_ref().filter(|d| d.has_strip).and_then(|d| {
+        d.lens.clone().map(|img_arc| {
+            render_snell_lens_overlay(
+                SharedString::from(format!("seg-snell-pop-{}", spec.control_id)),
+                img_arc,
+                d.center_x,
+                item_h,
+                (d.pill_w + 10.0).max(34.0),
+                lens_h,
+                reduce_motion,
+            )
         })
     });
 
@@ -386,13 +619,19 @@ pub fn render_glass_segmented_control(
         .items_center()
         .gap(px(2.0));
 
-    if let Some(cache) = spec.rects_cache {
-        let key_owned = spec.control_id.to_string();
+    let control_id_owned = spec.control_id.to_string();
+    if let Some(state_prepaint) = spec.drag_state.clone() {
+        let key_owned = control_id_owned.clone();
         items_row = items_row.on_children_prepainted(move |bounds, window, _cx| {
             if bounds.is_empty() {
                 return;
             }
             let origin_x = bounds[0].origin.x.as_f32();
+            let origin_y = bounds[0].origin.y.as_f32();
+            let total_w = bounds
+                .last()
+                .map(|b| (b.origin.x.as_f32() + b.size.width.as_f32()) - origin_x)
+                .unwrap_or(0.0);
             let next: Vec<TrackPillMetric> = bounds
                 .iter()
                 .map(|b| TrackPillMetric {
@@ -401,21 +640,34 @@ pub fn render_glass_segmented_control(
                 })
                 .collect();
             let changed = {
-                let map = cache.borrow();
-                map.get(&key_owned).is_none_or(|prev| {
+                let mut ctrl = state_prepaint.borrow_mut();
+                ctrl.tracks.insert(
+                    key_owned.clone(),
+                    SegmentTrackGeometry {
+                        items_origin_x: origin_x,
+                        items_origin_y: origin_y,
+                        items_width: total_w,
+                    },
+                );
+                let differs = ctrl.rects.get(&key_owned).is_none_or(|prev| {
                     prev.len() != next.len()
                         || prev.iter().zip(next.iter()).any(|(a, b)| {
                             (a.left - b.left).abs() > 0.5 || (a.width - b.width).abs() > 0.5
                         })
-                })
+                });
+                if differs {
+                    ctrl.rects.insert(key_owned.clone(), next);
+                }
+                differs
             };
             if changed {
-                cache.borrow_mut().insert(key_owned.clone(), next);
                 window.refresh();
             }
         });
     }
 
+    let all_commits: Vec<SegmentSelectHandler> =
+        items.iter().map(|i| Rc::clone(&i.on_select)).collect();
     let pill_bg = palette.pill_bg;
     let pill_border = palette.pill_border;
     let hover_bg = theme.row_hover_bg;
@@ -423,10 +675,18 @@ pub fn render_glass_segmented_control(
     let text_secondary = theme.text_secondary;
     let font_size = spec.font_size;
     let item_px = spec.item_px;
+    let track_h = spec.height;
+    let capture_excluded = spec.capture_excluded;
+    let shadow_pad_logical = spec.shadow_pad_logical;
 
-    for item in items {
-        let active = item.active;
+    for (idx, item) in items.into_iter().enumerate() {
+        let active = highlighted_idx == Some(idx);
         let on_select = item.on_select;
+        let drag_opt = spec.drag_state.clone();
+        let rects_opt = measured.clone();
+        let commits_clone = all_commits.clone();
+        let ctrl_id_click = control_id_owned.clone();
+
         items_row = items_row.child(
             div()
                 .id(item.id)
@@ -440,18 +700,18 @@ pub fn render_glass_segmented_control(
                 .whitespace_nowrap()
                 .when(is_glass, |el| el.rounded_full())
                 .when(!is_glass, |el| el.rounded(px(6.0)))
-                .bg(if active && !has_slider {
+                .bg(if active && !has_slider && !hide_rest_pill {
                     pill_bg
                 } else {
                     gpui::transparent_black()
                 })
-                .when(active && !has_slider, |el| {
+                .when(active && !has_slider && !hide_rest_pill, |el| {
                     el.border_1()
                         .border_color(pill_border)
                         .shadow(theme.control_lift_shadow())
                 })
                 .hover(move |s| {
-                    if active {
+                    if active || is_dragging {
                         s
                     } else {
                         s.bg(hover_bg).text_color(text_primary)
@@ -464,9 +724,82 @@ pub fn render_glass_segmented_control(
                     gpui::FontWeight::MEDIUM
                 })
                 .text_color(if active { text_primary } else { text_secondary })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                     cx.stop_propagation();
-                    on_select(cx);
+                    if let Some(drag_state) = drag_opt.as_ref()
+                        && let Some(rects) = rects_opt.as_ref()
+                        && let Some(&metric) = rects.get(idx)
+                    {
+                        let center_x = metric.left + metric.width * 0.5;
+                        let (drag_epoch, items_origin_x, items_origin_y, items_width) = {
+                            let mut ctrl = drag_state.borrow_mut();
+                            ctrl.cancel_and_release(Some(window), cx);
+                            ctrl.next_epoch = ctrl.next_epoch.wrapping_add(1);
+                            let epoch = ctrl.next_epoch;
+                            let geom = ctrl.tracks.get(&ctrl_id_click).copied();
+                            let ox = geom
+                                .map(|g| g.items_origin_x)
+                                .unwrap_or_else(|| ev.position.x.as_f32() - center_x);
+                            let oy = geom
+                                .map(|g| g.items_origin_y)
+                                .unwrap_or_else(|| ev.position.y.as_f32() - item_h * 0.5);
+                            let iw = geom.map(|g| g.items_width).unwrap_or_else(|| {
+                                rects
+                                    .last()
+                                    .map(|m| m.left + m.width)
+                                    .unwrap_or(metric.width)
+                            });
+                            (epoch, ox, oy, iw)
+                        };
+
+                        let track_rect = Rect::new(
+                            items_origin_x - TRACK_PAD,
+                            items_origin_y - TRACK_PAD,
+                            items_width + TRACK_PAD * 2.0,
+                            track_h,
+                        );
+                        let drag_ready = Rc::clone(drag_state);
+                        let lens = StripLensSession::begin_capture_shared(
+                            StripCaptureParams {
+                                epoch: drag_epoch,
+                                track_rect,
+                                pad: STRIP_PAD,
+                                shadow_pad_logical,
+                                capture_excluded,
+                                is_glass,
+                            },
+                            window,
+                            move |epoch, captured, window, _cx| {
+                                let completed = {
+                                    let mut ctrl = drag_ready.borrow_mut();
+                                    ctrl.active
+                                        .as_mut()
+                                        .is_some_and(|s| s.lens.complete_capture(epoch, captured))
+                                };
+                                if completed {
+                                    window.refresh();
+                                }
+                            },
+                        );
+
+                        drag_state.borrow_mut().active = Some(ActiveGlassSegmentDrag {
+                            control_id: ctrl_id_click.clone(),
+                            items_origin_x,
+                            rects: rects.clone(),
+                            initial_idx: idx,
+                            hover_idx: idx,
+                            center_x,
+                            pill_w: metric.width,
+                            start_x: ev.position.x.as_f32(),
+                            moved: false,
+                            commits: commits_clone.clone(),
+                            lens,
+                        });
+                        window.refresh();
+                    } else {
+                        let cb = Rc::clone(&on_select);
+                        cx.defer(move |cx| cb(cx));
+                    }
                 })
                 .child(item.label),
         );
@@ -491,7 +824,9 @@ pub fn render_glass_segmented_control(
                 .flex()
                 .items_center()
                 .when_some(rest_capsule, |el, pill| el.child(pill))
-                .child(items_row),
+                .when_some(lens_behind, |el, lens| el.child(lens))
+                .child(items_row)
+                .when_some(lens_on_top, |el, lens| el.child(lens)),
         )
         .into_any_element()
 }
@@ -768,14 +1103,12 @@ pub struct StripCaptureParams {
 
 impl StripLensSession {
     /// Initializes a new drag session and schedules a 2-frame deferred own-window strip capture
-    /// on platforms that support custom glass backdrops (`Windows`).
-    /// The caller provides `on_ready` to attach the captured `BackdropRgba` back onto its active
-    /// drag state only if `drag_epoch` still matches.
-    pub fn begin_capture<V: 'static>(
+    /// on platforms that support custom glass backdrops (`Windows`), invoking `on_ready` directly
+    /// with `(epoch, captured, window, cx)`.
+    pub fn begin_capture_shared(
         params: StripCaptureParams,
         window: &mut Window,
-        cx: &mut Context<V>,
-        on_ready: impl FnOnce(&mut V, u64, Option<BackdropRgba>, &mut Context<V>) + 'static,
+        on_ready: impl FnOnce(u64, Option<BackdropRgba>, &mut Window, &mut App) + 'static,
     ) -> Self {
         let win_w = window.bounds().size.width.as_f32().max(1.0);
         let win_h = window.bounds().size.height.as_f32().max(1.0);
@@ -794,12 +1127,11 @@ impl StripLensSession {
         if needs_capture && let Some(raw_handle) = raw_window_handle_of(window) {
             let cap_rect = Rect::new(cap_x, cap_y, cap_w, cap_h);
             let scale = window.scale_factor();
-            let weak_self = cx.entity().downgrade();
             let epoch = params.epoch;
             let shadow_pad_logical = params.shadow_pad_logical;
             let capture_excluded = params.capture_excluded;
             window.on_next_frame(move |window, _cx| {
-                window.on_next_frame(move |_window, cx| {
+                window.on_next_frame(move |window, cx| {
                     let captured = capture_own_window_region_rgba(
                         raw_handle,
                         shadow_pad_logical,
@@ -807,9 +1139,7 @@ impl StripLensSession {
                         capture_excluded,
                         Some(cap_rect),
                     );
-                    let _ = weak_self.update(cx, |view, cx| {
-                        on_ready(view, epoch, captured, cx);
-                    });
+                    on_ready(epoch, captured, window, cx);
                 });
             });
         }
@@ -825,6 +1155,27 @@ impl StripLensSession {
             lens_key: None,
             lens_img: None,
         }
+    }
+
+    /// Initializes a new drag session tied to a GPUI view entity, forwarding the captured strip
+    /// back into `&mut V` only if the entity is still alive.
+    pub fn begin_capture<V: 'static>(
+        params: StripCaptureParams,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        on_ready: impl FnOnce(&mut V, u64, Option<BackdropRgba>, &mut Context<V>) + 'static,
+    ) -> Self {
+        let weak_self = cx.entity().downgrade();
+        Self::begin_capture_shared(params, window, move |epoch, captured, _window, cx| {
+            let _ = weak_self.update(cx, |view, cx| {
+                on_ready(view, epoch, captured, cx);
+            });
+        })
+    }
+
+    /// Returns `true` when an own-window backdrop strip has been captured for Snell refraction.
+    pub fn has_strip(&self) -> bool {
+        self.strip.is_some()
     }
 
     /// Completes the deferred strip capture if `epoch` matches this session.
@@ -1122,4 +1473,70 @@ pub fn synthetic_fallback_backdrop(width: u32, height: u32, is_dark: bool) -> Ve
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_drag(initial_idx: usize, start_x: f32) -> SegmentedDragController {
+        let rects = vec![
+            TrackPillMetric {
+                left: 0.0,
+                width: 60.0,
+            },
+            TrackPillMetric {
+                left: 60.0,
+                width: 60.0,
+            },
+            TrackPillMetric {
+                left: 120.0,
+                width: 80.0,
+            },
+        ];
+        let metric = rects[initial_idx];
+        SegmentedDragController {
+            active: Some(ActiveGlassSegmentDrag {
+                control_id: "trans-provider".to_string(),
+                items_origin_x: 100.0,
+                rects,
+                initial_idx,
+                hover_idx: initial_idx,
+                center_x: metric.left + metric.width * 0.5,
+                pill_w: metric.width,
+                start_x,
+                moved: false,
+                commits: Vec::new(),
+                lens: StripLensSession {
+                    drag_epoch: 1,
+                    strip_capture_pending: false,
+                    strip: None,
+                    strip_w: 200.0,
+                    strip_h: 32.0,
+                    pad_l: 8.0,
+                    pad_t: 8.0,
+                    lens_key: None,
+                    lens_img: None,
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn segmented_drag_ignores_micro_jitter_and_slides_across_slots() {
+        let mut ctrl = sample_drag(0, 130.0);
+        // Micro jitter (< 4px) keeps moved == false and stays on initial slot 0.
+        let _ = ctrl.update_pointer_x(132.0);
+        let seg = ctrl.active.as_ref().unwrap();
+        assert!(!seg.moved);
+        assert_eq!(seg.hover_idx, 0);
+
+        // Sliding right across slot 1 into slot 2 switches hover_idx and tracks pointer center.
+        assert!(ctrl.update_pointer_x(250.0));
+        let seg = ctrl.active.as_ref().unwrap();
+        assert!(seg.moved);
+        assert_eq!(seg.hover_idx, 2);
+        assert!(seg.center_x > 120.0);
+    }
 }

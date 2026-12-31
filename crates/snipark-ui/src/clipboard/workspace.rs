@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, Point as GpuiPoint, RenderImage,
-    Size as GpuiSize, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
+    Size as GpuiSize, Task, Window, WindowAppearance, WindowBounds, WindowKind, WindowOptions,
     prelude::*, px,
 };
 use snipark_application::{
@@ -140,6 +140,8 @@ pub struct WorkspaceModel {
 
     pub target_context: Option<TargetWindowContext>,
     pub translation: TranslationSession,
+    pub translation_cancel: Option<Arc<AtomicBool>>,
+    pub translation_task: Option<Task<()>>,
     pub toast: Option<ToastNotice>,
 
     // Dual-window coordination (P08 / Q05 / D13 / D14 / D15 / D17)
@@ -223,6 +225,8 @@ impl WorkspaceModel {
             force_load_large_image_id: None,
             target_context: None,
             translation: TranslationSession::new_open(),
+            translation_cancel: None,
+            translation_task: None,
             toast: None,
             panel_window: None,
             preview_window: None,
@@ -510,10 +514,21 @@ impl WorkspaceModel {
         let sel_info = self
             .selected_entry()
             .map(|e| (e.id.clone(), e.content_version));
+        let prev_state = self.translation.state().clone();
         match sel_info {
             Some((id, ver)) => self.translation.on_selection_changed(Some(id), ver),
             None => self.translation.on_selection_changed(None, 0),
         }
+        if prev_state != *self.translation.state() {
+            self.cancel_inflight_translation();
+        }
+    }
+
+    pub fn cancel_inflight_translation(&mut self) {
+        if let Some(flag) = self.translation_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.translation_task = None;
     }
 
     pub fn reload_data(&mut self, preserve_selected_id: bool) {
@@ -540,6 +555,7 @@ impl WorkspaceModel {
         if self.entries.is_empty() {
             self.selected_index = 0;
             self.selected_entry_id = None;
+            self.cancel_inflight_translation();
             self.translation.on_selection_changed(None, 0);
             cx.notify();
             schedule_preview_bubble_sync(cx.entity(), cx);
@@ -548,9 +564,13 @@ impl WorkspaceModel {
         let clamped = idx.min(self.entries.len() - 1);
         self.selected_index = clamped;
         let entry = &self.entries[clamped];
+        let prev_state = self.translation.state().clone();
         self.selected_entry_id = Some(entry.id.clone());
         self.translation
             .on_selection_changed(Some(entry.id.clone()), entry.content_version);
+        if prev_state != *self.translation.state() {
+            self.cancel_inflight_translation();
+        }
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
     }
@@ -905,6 +925,7 @@ impl WorkspaceModel {
     }
 
     pub fn return_translation_to_original(&mut self, cx: &mut Context<Self>) {
+        self.cancel_inflight_translation();
         self.translation.return_to_original();
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
@@ -1066,17 +1087,30 @@ impl WorkspaceModel {
         cx.notify();
         schedule_preview_bubble_sync(cx.entity(), cx);
 
+        self.cancel_inflight_translation();
         let service = self.service.clone();
-        cx.spawn(async move |this, cx| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let cancel_check = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { service.translate_text(req) })
+                .spawn(async move { service.translate_text_cancellable(req, &cancel_bg) })
                 .await;
 
+            if cancel_check.load(Ordering::Acquire) {
+                return;
+            }
             let mapped = result.map_err(|e| match e {
                 snipark_application::AppError::Translation(te) => te,
                 other => snipark_translation::TranslationError::Network(other.to_string()),
             });
+            if matches!(
+                mapped,
+                Err(snipark_translation::TranslationError::Cancelled)
+            ) {
+                return;
+            }
             let _ = this.update(cx, |model, cx| {
                 if model.translation.apply_response(
                     &session_id,
@@ -1085,12 +1119,15 @@ impl WorkspaceModel {
                     &req_id,
                     mapped,
                 ) {
+                    model.translation_task = None;
+                    model.translation_cancel = None;
                     cx.notify();
                     schedule_preview_bubble_sync(cx.entity(), cx);
                 }
             });
-        })
-        .detach();
+        });
+        self.translation_cancel = Some(cancel);
+        self.translation_task = Some(task);
     }
 
     pub fn accept_translation_consent_and_run(&mut self, cx: &mut Context<Self>) {
@@ -1101,7 +1138,8 @@ impl WorkspaceModel {
     }
 
     /// Switches the active free keyless machine translation provider directly from the
-    /// Clipboard Preview Bubble, persists it to settings, and immediately re-runs translation.
+    /// Clipboard Preview Bubble, persists it to settings, cancels any in-flight translation,
+    /// and immediately re-runs translation.
     pub fn switch_translation_provider(
         &mut self,
         provider: TranslationProvider,
@@ -1122,6 +1160,7 @@ impl WorkspaceModel {
                 | TranslationViewState::Loading { .. }
                 | TranslationViewState::Error { .. }
         );
+        self.cancel_inflight_translation();
         if !already_active {
             let mut next = self.settings.clone();
             next.translation.provider = provider;
@@ -1132,7 +1171,7 @@ impl WorkspaceModel {
     }
 
     /// Switches the active translation target language directly from the Clipboard Preview Bubble,
-    /// persists it to settings, and immediately re-runs translation.
+    /// persists it to settings, cancels any in-flight translation, and immediately re-runs translation.
     pub fn switch_translation_target_lang(
         &mut self,
         target: TranslationTargetLanguage,
@@ -1153,6 +1192,7 @@ impl WorkspaceModel {
                 | TranslationViewState::Loading { .. }
                 | TranslationViewState::Error { .. }
         );
+        self.cancel_inflight_translation();
         if !already_active {
             let mut next = self.settings.clone();
             next.translation.target_language = target;
@@ -1680,6 +1720,7 @@ pub fn close_panel_and_preview_from(
     ws.bubble_displayed_entry_id = None;
     ws.bubble_displayed_content_version = 0;
     ws.force_load_large_image_id = None;
+    ws.cancel_inflight_translation();
     ws.translation.close_session();
     ws.sync_window_open_flag();
 

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,12 +38,21 @@ pub enum TranslationError {
     RateLimited,
     #[error("translation request timed out")]
     Timeout,
+    #[error("translation request was cancelled")]
+    Cancelled,
     #[error("network error: {0}")]
     Network(String),
     #[error("provider error ({status}): {detail}")]
     ProviderError { status: u16, detail: String },
     #[error("empty translation response")]
     EmptyResponse,
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), TranslationError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(TranslationError::Cancelled);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +183,16 @@ impl FreeMachineTranslator {
         settings: &TranslationSettings,
         req: &TranslationRequest,
     ) -> Result<TranslationResponse, TranslationError> {
-        self.translate_with_override(settings, req, None)
+        self.translate_with_override(settings, req, None, None)
+    }
+
+    pub fn translate_cancellable(
+        &self,
+        settings: &TranslationSettings,
+        req: &TranslationRequest,
+        cancel: &AtomicBool,
+    ) -> Result<TranslationResponse, TranslationError> {
+        self.translate_with_override(settings, req, None, Some(cancel))
     }
 
     /// Tests connectivity strictly with synthetic text (`"Hello, Snipark!"`), respecting `offline_only`.
@@ -187,7 +206,7 @@ impl FreeMachineTranslator {
         }
         let req = TranslationRequest::new("Hello, Snipark!", settings, ui_locale, false, true);
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        self.dispatch_provider(req.provider, &req, timeout, None)
+        self.dispatch_provider(req.provider, &req, timeout, None, None)
     }
 
     fn translate_with_override(
@@ -195,7 +214,9 @@ impl FreeMachineTranslator {
         settings: &TranslationSettings,
         req: &TranslationRequest,
         endpoint_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<TranslationResponse, TranslationError> {
+        check_cancelled(cancel)?;
         if settings.offline_only {
             return Err(TranslationError::OfflineModeBlocked);
         }
@@ -218,7 +239,7 @@ impl FreeMachineTranslator {
         }
 
         let timeout = Duration::from_secs(settings.timeout_secs.clamp(3, 120));
-        self.dispatch_provider(req.provider, req, timeout, endpoint_override)
+        self.dispatch_provider(req.provider, req, timeout, endpoint_override, cancel)
     }
 
     fn dispatch_provider(
@@ -227,18 +248,27 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         endpoint_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<TranslationResponse, TranslationError> {
+        check_cancelled(cancel)?;
         let translated = match provider {
-            TranslationProvider::Bing => self.translate_bing(req, timeout, endpoint_override)?,
-            TranslationProvider::Google => {
-                self.translate_google(req, timeout, endpoint_override.unwrap_or(GOOGLE_GTX_URL))?
+            TranslationProvider::Bing => {
+                self.translate_bing(req, timeout, endpoint_override, cancel)?
             }
+            TranslationProvider::Google => self.translate_google(
+                req,
+                timeout,
+                endpoint_override.unwrap_or(GOOGLE_GTX_URL),
+                cancel,
+            )?,
             TranslationProvider::MyMemory => self.translate_mymemory(
                 req,
                 timeout,
                 endpoint_override.unwrap_or(MYMEMORY_GET_URL),
+                cancel,
             )?,
         };
+        check_cancelled(cancel)?;
 
         Ok(TranslationResponse {
             request_id: req.request_id.clone(),
@@ -253,11 +283,14 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         origin_override: Option<&str>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
         let target = bing_lang_code(&req.target_lang_code);
 
         for attempt in 0..2 {
-            let token = self.resolve_bing_token(timeout, origin_override, attempt > 0)?;
+            check_cancelled(cancel)?;
+            let token = self.resolve_bing_token(timeout, origin_override, attempt > 0, cancel)?;
+            check_cancelled(cancel)?;
             let iid_param = if token.iid.matches('.').count() >= 2 {
                 token.iid.clone()
             } else {
@@ -290,6 +323,7 @@ impl FreeMachineTranslator {
                 req_builder = req_builder.header("Cookie", &token.cookie_header);
             }
             let mut resp = req_builder.send(form_body).map_err(map_ureq_err)?;
+            check_cancelled(cancel)?;
 
             let status = resp.status().as_u16();
             if (status == 401 || status == 403) && attempt == 0 {
@@ -328,7 +362,9 @@ impl FreeMachineTranslator {
         timeout: Duration,
         origin_override: Option<&str>,
         force_refresh: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<BingSessionToken, TranslationError> {
+        check_cancelled(cancel)?;
         if !force_refresh
             && let Ok(slot) = self.bing_token.lock()
             && let Some(cached) = slot.as_ref()
@@ -345,6 +381,7 @@ impl FreeMachineTranslator {
 
         let mut last_err = TranslationError::Network("failed to fetch Bing translator page".into());
         for origin in candidates {
+            check_cancelled(cancel)?;
             match self.fetch_bing_token_from(origin, timeout) {
                 Ok(tok) => {
                     if let Ok(mut slot) = self.bing_token.lock() {
@@ -413,7 +450,9 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         base_url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
         let tl = google_lang_code(&req.target_lang_code);
         let url = format!("{base_url}?client=gtx&sl=auto&tl={tl}&dt=t&ie=UTF-8&oe=UTF-8");
         let form_body = form_urlencoded::Serializer::new(String::new())
@@ -429,6 +468,7 @@ impl FreeMachineTranslator {
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send(form_body)
             .map_err(map_ureq_err)?;
+        check_cancelled(cancel)?;
 
         check_http_status(&mut resp)?;
         let raw = resp
@@ -444,6 +484,7 @@ impl FreeMachineTranslator {
         req: &TranslationRequest,
         timeout: Duration,
         base_url: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<String, TranslationError> {
         let dst = mymemory_lang_code(&req.target_lang_code);
         let src = detect_source_lang_for_mymemory(&req.text, dst);
@@ -452,6 +493,7 @@ impl FreeMachineTranslator {
         let chunks = split_mymemory_chunks(&req.text, MYMEMORY_MAX_CHUNK_BYTES);
         let mut out = String::new();
         for (idx, chunk) in chunks.iter().enumerate() {
+            check_cancelled(cancel)?;
             let trimmed = chunk.trim();
             if trimmed.is_empty() {
                 if idx > 0 {
@@ -473,6 +515,7 @@ impl FreeMachineTranslator {
                 .build()
                 .call()
                 .map_err(map_ureq_err)?;
+            check_cancelled(cancel)?;
 
             check_http_status(&mut resp)?;
             let parsed: MyMemoryResponse = resp
@@ -908,7 +951,7 @@ mod tests {
             );
             let origin = format!("http://{addr}");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&origin))
+                .translate_with_override(&settings, &req, Some(&origin), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::Bing);
             assert_eq!(res.translated_text, "世界你好");
@@ -943,7 +986,7 @@ mod tests {
             );
             let url = format!("http://{addr}/translate_a/single");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&url))
+                .translate_with_override(&settings, &req, Some(&url), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::Google);
             assert_eq!(res.translated_text, "第一句。第二句。");
@@ -971,7 +1014,7 @@ mod tests {
             );
             let url = format!("http://{addr}/get");
             let res = tr
-                .translate_with_override(&settings, &req, Some(&url))
+                .translate_with_override(&settings, &req, Some(&url), None)
                 .unwrap();
             assert_eq!(res.provider, TranslationProvider::MyMemory);
             assert_eq!(res.translated_text, "你好世界");
@@ -998,7 +1041,7 @@ mod tests {
         let req = TranslationRequest::new("hello", &settings, ResolvedLocale::EnUs, false, false);
         let url = format!("http://{addr}/translate_a/single");
         assert_eq!(
-            tr.translate_with_override(&settings, &req, Some(&url)),
+            tr.translate_with_override(&settings, &req, Some(&url), None),
             Err(TranslationError::RateLimited)
         );
         let _ = srv.join().unwrap();
@@ -1014,5 +1057,22 @@ mod tests {
         let chunks = split_mymemory_chunks(&long_text, 450);
         assert!(chunks.len() >= 2);
         assert!(chunks.iter().all(|c| c.len() <= 450));
+    }
+
+    #[test]
+    fn cancelled_flag_aborts_translation_immediately() {
+        let tr = FreeMachineTranslator::new();
+        let settings = TranslationSettings {
+            enabled: true,
+            provider: TranslationProvider::Bing,
+            consent_accepted: true,
+            ..Default::default()
+        };
+        let req = TranslationRequest::new("hello", &settings, ResolvedLocale::ZhCn, false, false);
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            tr.translate_cancellable(&settings, &req, &cancel),
+            Err(TranslationError::Cancelled)
+        );
     }
 }

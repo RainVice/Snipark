@@ -1,16 +1,17 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, ObjectFit,
-    Render, RenderImage, SharedString, Subscription, Task, Window, div, img, prelude::*, px, rgb,
-    rgba,
+    App, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Render, RenderImage, SharedString, Subscription, Task, Window, div,
+    img, prelude::*, px, rgb, rgba,
 };
 use snipark_capture::{OcrResult, PixelBuffer};
-use snipark_domain::{EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode};
+use snipark_domain::{
+    EntryId, GlassEngine, GlassSettings, Rect, ResolvedLocale, ThemeMode, TranslationProvider,
+};
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
     configure_floating_window, has_native_liquid_glass, uses_custom_glass_backdrop,
@@ -20,7 +21,8 @@ use crate::capture::controller::CaptureCoordinator;
 use crate::shared::config_store::DismissPanel;
 use crate::shared::event_wake::bgra_to_render_image;
 use crate::shared::glass_controls::{
-    GlassButtonTone, GlassControlPalette, SegmentRectsMap, glass_action_button,
+    GlassButtonTone, GlassControlPalette, SegmentedDragState, glass_action_button,
+    new_segmented_drag_state,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
@@ -32,7 +34,7 @@ use crate::shared::theme::{
 };
 use crate::shared::translation::{
     InlineTranslationActions, InlineTranslationCardStyle, InlineTranslationState,
-    render_inline_translation_card,
+    TranslationPreflight, render_inline_translation_card,
 };
 use crate::shared::ui_kit::{
     BannerTone, LiveGlassFrameKey, LiveGlassFrameRequest, LiveGlassFrameResult, attach_window_drag,
@@ -51,6 +53,7 @@ const OCR_MAX_ZOOM: f32 = 2.5;
 const OCR_ZOOM_STEP: f32 = 0.25;
 
 type FallbackGlassKey = (i32, i32, i32, i32, GlassSettings, bool);
+type TranslationCacheKey = (u64, TranslationProvider, String);
 
 /// Computed logical geometry for the standalone top-image / bottom-text+translation OCR window.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,8 +126,8 @@ pub struct OcrWindowConfig {
 
 /// Standalone real-time Liquid Glass OCR & Translation window matching Snipark's `MainPanelView`
 /// and `SettingsWindowView`: crisp source image on top (with Liquid Glass zoom controls) and
-/// side-by-side translucent glass OCR text + translation cards with spring-animated segmented
-/// controls below.
+/// side-by-side translucent glass OCR text + translation cards with draggable Snell-refraction
+/// segmented controls below.
 pub struct OcrResultWindowView {
     coordinator: Entity<CaptureCoordinator>,
     source_image: Arc<PixelBuffer>,
@@ -144,14 +147,19 @@ pub struct OcrResultWindowView {
     theme_mode: ThemeMode,
     glass: GlassSettings,
     focus_handle: FocusHandle,
-    segment_rects: SegmentRectsMap,
+    seg_drag: SegmentedDragState,
 
     img_zoom: f32,
     ocr_loading: bool,
+    ocr_revision: u64,
     ocr_result: Option<OcrResult>,
     ocr_error: Option<String>,
     copied_flash: bool,
     translation_state: InlineTranslationState,
+    translation_epoch: u64,
+    translation_cancel: Option<Arc<AtomicBool>>,
+    translation_task: Option<Task<()>>,
+    translation_cache: HashMap<TranslationCacheKey, String>,
 
     _live_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -165,6 +173,7 @@ impl OcrResultWindowView {
             config.source_image.to_bgra8(),
         );
         let initial_dark = ThemeTokens::is_dark_mode(config.theme_mode, window.appearance());
+        let seg_drag = new_segmented_drag_state();
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             this.refresh_window_glass(window, cx);
@@ -172,6 +181,12 @@ impl OcrResultWindowView {
         let app_sub = cx.observe_window_appearance(window, |this, window, cx| {
             this.refresh_window_glass(window, cx);
             cx.notify();
+        });
+        let drag_act = seg_drag.clone();
+        let act_sub = cx.observe_window_activation(window, move |_, window, cx| {
+            if !window.is_window_active() {
+                drag_act.borrow_mut().cancel_and_release(Some(window), cx);
+            }
         });
 
         // 20 FPS real-time desktop-penetration Liquid Glass loop on Windows
@@ -217,15 +232,20 @@ impl OcrResultWindowView {
             theme_mode: config.theme_mode,
             glass: config.glass,
             focus_handle: cx.focus_handle(),
-            segment_rects: Rc::new(RefCell::new(HashMap::new())),
+            seg_drag,
             img_zoom: 1.0,
             ocr_loading: true,
+            ocr_revision: 0,
             ocr_result: None,
             ocr_error: None,
             copied_flash: false,
             translation_state: InlineTranslationState::Idle,
+            translation_epoch: 0,
+            translation_cancel: None,
+            translation_task: None,
+            translation_cache: HashMap::new(),
             _live_task: live_task,
-            _subscriptions: vec![bounds_sub, app_sub],
+            _subscriptions: vec![bounds_sub, app_sub, act_sub],
         };
         view.refresh_window_glass(window, cx);
         view
@@ -257,10 +277,21 @@ impl OcrResultWindowView {
         cx.notify();
     }
 
+    fn cancel_inline_translation(&mut self) {
+        self.translation_epoch = self.translation_epoch.wrapping_add(1);
+        if let Some(flag) = self.translation_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.translation_task = None;
+    }
+
     pub fn set_loading(&mut self, cx: &mut Context<Self>) {
+        self.cancel_inline_translation();
         self.ocr_loading = true;
+        self.ocr_revision = self.ocr_revision.wrapping_add(1);
         self.ocr_error = None;
         self.copied_flash = false;
+        self.translation_cache.clear();
         self.translation_state = InlineTranslationState::Idle;
         cx.notify();
     }
@@ -272,6 +303,8 @@ impl OcrResultWindowView {
         cx: &mut Context<Self>,
     ) {
         self.ocr_loading = false;
+        self.ocr_revision = self.ocr_revision.wrapping_add(1);
+        self.translation_cache.clear();
         match outcome {
             Ok(res) => {
                 let text_to_translate =
@@ -292,6 +325,10 @@ impl OcrResultWindowView {
     }
 
     pub fn release_gpu_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_inline_translation();
+        self.seg_drag
+            .borrow_mut()
+            .cancel_and_release(Some(window), cx);
         self._live_task = None;
         drop_render_image(&mut self.source_tex, Some(window), cx);
         drop_render_image(&mut self.window_glass_img, Some(window), cx);
@@ -463,12 +500,59 @@ impl OcrResultWindowView {
     }
 
     fn start_inline_translation(&mut self, text: String, cx: &mut Context<Self>) {
+        // Immediately cancel any previous in-flight translation so stale responses can never
+        // overwrite or bounce the currently selected provider/target language.
+        self.cancel_inline_translation();
+
+        let (preflight, provider, target_code) = {
+            let coord = self.coordinator.read(cx);
+            let ts = coord.translation_settings();
+            (
+                coord.translation_preflight(self.locale),
+                ts.provider,
+                ts.target_language.code(self.locale).to_string(),
+            )
+        };
+        if preflight == TranslationPreflight::Ready
+            && let Some(cached) =
+                self.translation_cache
+                    .get(&(self.ocr_revision, provider, target_code.clone()))
+        {
+            self.translation_state = InlineTranslationState::Translated {
+                text: cached.clone(),
+                provider,
+                target_lang_code: target_code,
+            };
+            cx.notify();
+            return;
+        }
+
+        let req_epoch = self.translation_epoch;
+        let ocr_rev = self.ocr_revision;
+        let cancel = Arc::new(AtomicBool::new(false));
         let weak_view = cx.entity().downgrade();
-        let initial = self.coordinator.update(cx, |c, cx| {
+        let (initial, task) = self.coordinator.update(cx, |c, cx| {
             c.start_translation_async(
                 text,
+                cancel.clone(),
                 move |state, cx| {
                     let _ = weak_view.update(cx, |v, cx| {
+                        if v.translation_epoch != req_epoch {
+                            return;
+                        }
+                        if let InlineTranslationState::Translated {
+                            text: ref translated,
+                            provider,
+                            ref target_lang_code,
+                        } = state
+                        {
+                            v.translation_cache.insert(
+                                (ocr_rev, provider, target_lang_code.clone()),
+                                translated.clone(),
+                            );
+                        }
+                        v.translation_task = None;
+                        v.translation_cancel = None;
                         v.translation_state = state;
                         cx.notify();
                     });
@@ -476,8 +560,40 @@ impl OcrResultWindowView {
                 cx,
             )
         });
+        if task.is_some() {
+            self.translation_cancel = Some(cancel);
+            self.translation_task = task;
+        }
         self.translation_state = initial;
         cx.notify();
+    }
+
+    fn handle_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.seg_drag.borrow().is_dragging() {
+            return;
+        }
+        if !event.dragging() {
+            self.finish_seg_drag(window, cx);
+            return;
+        }
+        if self
+            .seg_drag
+            .borrow_mut()
+            .update_pointer_x(event.position.x.as_f32())
+        {
+            window.refresh();
+        }
+    }
+
+    fn finish_seg_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seg_drag.borrow_mut().finish_drag(Some(window), cx) {
+            window.refresh();
+        }
     }
 
     fn copy_all(&mut self, cx: &mut Context<Self>) {
@@ -583,6 +699,7 @@ impl Focusable for OcrResultWindowView {
 
 impl Drop for OcrResultWindowView {
     fn drop(&mut self) {
+        self.cancel_inline_translation();
         self._live_task = None;
         self.source_tex = None;
         self.window_glass_img = None;
@@ -1154,11 +1271,13 @@ impl Render for OcrResultWindowView {
                     active_target,
                     locale,
                     theme,
-                    is_glass,
+                    glass,
+                    capture_excluded: self.capture_excluded,
+                    shadow_pad_logical: GLASS_SHADOW_PAD,
                     card_bg: card_surface_bg,
                     card_border,
                     id_prefix: "ocr-win-tr",
-                    segment_rects: Some(self.segment_rects.clone()),
+                    drag_state: Some(self.seg_drag.clone()),
                 },
                 InlineTranslationActions {
                     on_copy: Box::new(move |txt, cx| {
@@ -1199,11 +1318,13 @@ impl Render for OcrResultWindowView {
                     }),
                     on_close: Box::new(move |cx| {
                         let _ = weak_tr_close.update(cx, |v, cx| {
+                            v.cancel_inline_translation();
                             v.translation_state = InlineTranslationState::Idle;
                             cx.notify();
                         });
                     }),
                 },
+                cx,
             )
         } else {
             None
@@ -1334,6 +1455,19 @@ impl Render for OcrResultWindowView {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::handle_dismiss_action))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
             .child(glass_shell)
     }
 }

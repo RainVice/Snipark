@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Entity, Focusable, Point as GpuiPoint,
-    Size as GpuiSize, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, px,
+    Size as GpuiSize, Task, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    px,
 };
 use snipark_capture::{
     AnnotationDocument, AnnotationTool, ClickRipple, DEFAULT_PALETTE, DisplaySnapshot,
@@ -20,8 +21,9 @@ use snipark_capture::{
     parse_color_pin_text, sanitize_pin_text, suggested_recording_path,
 };
 use snipark_domain::{
-    CaptureSettings, EntryId, GlassSettings, RecordingFormat, RecordingSettings, Rect,
-    ResolvedLocale, ThemeMode, TranslationProvider, TranslationTargetLanguage,
+    CaptureSettings, CommandId, EntryId, GlassSettings, KeybindingProfile, RecordingFormat,
+    RecordingSettings, Rect, ResolvedLocale, ThemeMode, TranslationProvider,
+    TranslationTargetLanguage,
 };
 use snipark_i18n::{TextKey, t, t_args};
 use snipark_platform::{
@@ -38,7 +40,9 @@ use crate::capture::overlay_view::{
     CaptureOverlayConfig, CaptureOverlayView, CaptureSessionConfig, CaptureSessionState,
     EDITOR_GLASS_PAD,
 };
-use crate::capture::pin_view::{PinWindowConfig, PinWindowView};
+use crate::capture::pin_view::{
+    PinWindowConfig, PinWindowView, pin_outer_window_rect, resolve_pin_base_size,
+};
 use crate::capture::record_hud_view::{
     RecordFrameView, RecordResultPayload, RecordResultWindowConfig, RecordResultWindowView,
     RecordToolbarConfig, RecordToolbarView, compute_record_result_window_rect,
@@ -172,6 +176,7 @@ pub struct CaptureCoordinator {
     pub locale: ResolvedLocale,
     pub theme_mode: ThemeMode,
     pub glass: GlassSettings,
+    pub pin_shortcut_label: Option<String>,
 
     overlays: Vec<OverlayWindowEntry>,
     active_session: Option<Entity<CaptureSessionState>>,
@@ -216,6 +221,9 @@ impl CaptureCoordinator {
         glass: GlassSettings,
         callbacks: CaptureHostCallbacks,
     ) -> Self {
+        let pin_shortcut_label =
+            KeybindingProfile::default_for_platform(if is_macos() { "macos" } else { "windows" })
+                .primary_label(&CommandId::PinClipboard);
         Self {
             capture_port: ports.capture,
             ocr_engine: ports.ocr,
@@ -228,6 +236,7 @@ impl CaptureCoordinator {
             locale,
             theme_mode,
             glass,
+            pin_shortcut_label,
             overlays: Vec::new(),
             active_session: None,
             refresh_in_flight: false,
@@ -253,6 +262,13 @@ impl CaptureCoordinator {
             permission_window: None,
             overlay_epoch: 0,
             last_ui_active: false,
+        }
+    }
+
+    pub fn set_pin_shortcut_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        if self.pin_shortcut_label != label {
+            self.pin_shortcut_label = label;
+            cx.notify();
         }
     }
 
@@ -669,6 +685,7 @@ impl CaptureCoordinator {
                     }
                     if updated {
                         s.refresh_count = s.refresh_count.wrapping_add(1);
+                        s.invalidate_smart_mosaic();
                         s.magnifier_last_px = None;
                         let cur = s.cursor_phys;
                         s.update_magnifier_at(cur);
@@ -1286,6 +1303,70 @@ impl CaptureCoordinator {
         }
     }
 
+    /// Unified handler for the global Pin shortcut (`Ctrl+2` / `Ctrl+Shift+2` on macOS):
+    /// - When a screenshot overlay is open, exports the active selection (or hover-snapped window),
+    ///   writes it to the OS clipboard & history, pins it 1:1 in-place, and closes the overlay.
+    /// - When no screenshot overlay is open, falls back to [`Self::pin_from_os_clipboard`].
+    pub fn handle_pin_hotkey(&mut self, cx: &mut Context<Self>) {
+        if self.active_session.is_some() {
+            let _ = self.pin_active_overlay_selection(true, cx);
+        } else {
+            self.pin_from_os_clipboard(cx);
+        }
+    }
+
+    /// Exports the current screenshot overlay's selection (falling back to hover-snapped window
+    /// when no manual drag has started yet), optionally writes it to the OS clipboard + history,
+    /// creates an always-on-top pin 1:1 at the exact logical selection rect, and closes the overlay.
+    /// Returns `true` if a pin was created.
+    pub fn pin_active_overlay_selection(
+        &mut self,
+        write_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.active_session.clone() else {
+            return false;
+        };
+        let payload = session.update(cx, |s, cx| {
+            if !s.polyline_points.is_empty() {
+                let scale = s
+                    .displays
+                    .get(s.active_display_idx)
+                    .map(|d| d.scale_factor)
+                    .unwrap_or(1.0);
+                s.commit_polyline(scale);
+                cx.notify();
+            }
+            let target_rect = s
+                .selection
+                .rect
+                .filter(|r| !r.is_empty())
+                .or_else(|| (!s.editor_only).then_some(s.selection.hover_snap).flatten())
+                .filter(|r| !r.is_empty())?;
+            let exported = s.build_exported_image_for_rect(target_rect)?;
+            let anchor = if s.editor_only {
+                None
+            } else {
+                s.logical_rect_for_pixel_rect(target_rect)
+            };
+            Some((exported, anchor, s.source_entry_ref.clone()))
+        });
+        let Some((exported, anchor, src_ref)) = payload else {
+            return false;
+        };
+        if write_clipboard {
+            (self.callbacks.on_store_and_optionally_copy_image)(exported.clone(), true, cx);
+        }
+        let toast_key = if write_clipboard {
+            TextKey::ToastPinCopiedCreated
+        } else {
+            TextKey::ToastPinCreated
+        };
+        self.create_pin_with_toast(PinContent::Image(exported), anchor, src_ref, toast_key, cx);
+        self.close_all_overlays(cx);
+        true
+    }
+
     /// Reads OS clipboard directly (`Ctrl+2` / `Ctrl+Shift+2` on macOS) and pins image, color swatch, or text.
     pub fn pin_from_os_clipboard(&mut self, cx: &mut Context<Self>) {
         match self.capture_port.read_os_clipboard_for_pin() {
@@ -1334,37 +1415,27 @@ impl CaptureCoordinator {
         source_ref: Option<(EntryId, u64)>,
         cx: &mut Context<Self>,
     ) {
+        self.create_pin_with_toast(content, anchor, source_ref, TextKey::ToastPinCreated, cx);
+    }
+
+    fn create_pin_with_toast(
+        &mut self,
+        content: PinContent,
+        anchor: Option<Rect>,
+        source_ref: Option<(EntryId, u64)>,
+        toast_key: TextKey,
+        cx: &mut Context<Self>,
+    ) {
         let id = PinId(self.next_pin_id);
         self.next_pin_id = self.next_pin_id.saturating_add(1);
 
-        let (base_w, base_h) = match &content {
-            PinContent::Image(buf) => {
-                let max_w = 720.0f32;
-                let max_h = 540.0f32;
-                let mut w = buf.width as f32;
-                let mut h = buf.height as f32;
-                if w > max_w || h > max_h {
-                    let s = (max_w / w.max(1.0)).min(max_h / h.max(1.0));
-                    w = (w * s).round();
-                    h = (h * s).round();
-                }
-                (w.max(64.0), h.max(48.0))
-            }
-            PinContent::Text(t) => {
-                let lines = t.lines().count().clamp(1, 14) as f32;
-                let longest = t.lines().map(|l| l.chars().count()).max().unwrap_or(10) as f32;
-                (
-                    (longest * 8.5 + 32.0).clamp(180.0, 440.0),
-                    (lines * 21.0 + 28.0).clamp(72.0, 340.0),
-                )
-            }
-            PinContent::Color { .. } => (188.0, 128.0),
-        };
+        let (base_w, base_h) = resolve_pin_base_size(&content, anchor);
 
         let offset = (self.pins.len() as f32 % 6.0) * 24.0;
         let bounds_rect = anchor
             .map(|a| Rect::new(a.origin.x, a.origin.y, base_w, base_h))
             .unwrap_or_else(|| Rect::new(180.0 + offset, 160.0 + offset, base_w, base_h));
+        let outer_rect = pin_outer_window_rect(bounds_rect);
 
         let (src_id, src_ver) = match source_ref {
             Some((e, v)) => (Some(e), Some(v)),
@@ -1387,12 +1458,12 @@ impl CaptureCoordinator {
 
         let gpui_bounds = Bounds {
             origin: GpuiPoint {
-                x: px(bounds_rect.origin.x),
-                y: px(bounds_rect.origin.y),
+                x: px(outer_rect.origin.x),
+                y: px(outer_rect.origin.y),
             },
             size: GpuiSize {
-                width: px(bounds_rect.size.width),
-                height: px(bounds_rect.size.height),
+                width: px(outer_rect.size.width),
+                height: px(outer_rect.size.height),
             },
         };
         let defer_show = is_windows() || is_macos();
@@ -1419,7 +1490,7 @@ impl CaptureCoordinator {
         cx.open_window(options, move |window, cx| {
             if let Some(raw_handle) = raw_window_handle_of(window) {
                 configure_pin_window(raw_handle, 1.0, false);
-                position_floating_window(raw_handle, bounds_rect, window.scale_factor());
+                position_floating_window(raw_handle, outer_rect, window.scale_factor());
                 window.bounds_changed(cx);
                 if defer_cloak {
                     prepare_cloaked_floating_window(raw_handle);
@@ -1462,7 +1533,7 @@ impl CaptureCoordinator {
                     },
                 );
                 c.sync_ui_active(cx);
-                let msg = t(c.locale, TextKey::ToastPinCreated).to_string();
+                let msg = t(c.locale, toast_key).to_string();
                 (c.callbacks.on_toast)(msg, false, cx);
                 cx.notify();
             });
@@ -1470,7 +1541,7 @@ impl CaptureCoordinator {
                 window.refresh();
                 window.on_next_frame(move |window, cx| {
                     if let Some(raw_handle) = raw_window_handle_of(window) {
-                        position_floating_window(raw_handle, bounds_rect, window.scale_factor());
+                        position_floating_window(raw_handle, outer_rect, window.scale_factor());
                         window.bounds_changed(cx);
                         reveal_floating_window(raw_handle, false);
                     }
@@ -1738,31 +1809,79 @@ impl CaptureCoordinator {
         .detach();
     }
 
+    /// Runs local offline OCR silently on a background thread for Screenshot Overlay Smart Mosaic.
+    /// Never opens the OCR result window, copies text, or emits clipboard toasts; always invokes
+    /// `on_done` on the UI thread outside any `CaptureCoordinator` lease.
+    pub fn run_ocr_for_smart_mosaic(
+        &self,
+        image: PixelBuffer,
+        on_done: impl FnOnce(Result<OcrResult, String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.locale;
+        if self.settings.ocr_engine.is_downloadable()
+            && !matches!(
+                self.ocr_model_manager.status(self.settings.ocr_engine),
+                OcrModelInstallState::Installed { .. }
+            )
+        {
+            let msg = t(locale, TextKey::SettingOcrModelNotReadyHint).to_string();
+            cx.defer(move |cx| on_done(Err(msg), cx));
+            return;
+        }
+        let engine = self.ocr_engine.clone();
+        cx.spawn(async move |_this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { engine.recognize(&image) })
+                .await;
+            let mapped = match res {
+                Ok(ocr) => Ok(ocr),
+                Err(OcrError::Unavailable) => {
+                    Err(t(locale, TextKey::ToastOcrUnavailable).to_string())
+                }
+                Err(err) => Err(t_args(
+                    locale,
+                    TextKey::ToastOcrFailed,
+                    &[("error", &err.to_string())],
+                )),
+            };
+            cx.update(|cx| on_done(mapped, cx));
+        })
+        .detach();
+    }
+
     pub fn start_translation_async(
         &self,
         text: String,
+        cancel: Arc<AtomicBool>,
         on_async_done: impl FnOnce(InlineTranslationState, &mut App) + 'static,
         cx: &mut Context<Self>,
-    ) -> InlineTranslationState {
+    ) -> (InlineTranslationState, Option<Task<()>>) {
         let locale = self.locale;
         let (initial, should_spawn) = self.translator.initial_inline_state(locale);
         if !should_spawn {
-            return initial;
+            return (initial, None);
         }
 
         let provider = self.translator.settings().provider;
         let translator = self.translator.clone();
-        cx.spawn(async move |_this, cx| {
+        let cancel_bg = cancel.clone();
+        let task = cx.spawn(async move |_this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { translator.translate_blocking(text, locale) })
+                .spawn(async move { translator.translate_blocking(text, locale, &cancel_bg) })
                 .await;
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let final_state = match res {
                 Ok(resp) => InlineTranslationState::Translated {
                     text: resp.translated_text,
                     provider: resp.provider,
                     target_lang_code: resp.target_lang_code,
                 },
+                Err(snipark_translation::TranslationError::Cancelled) => return,
                 Err(err) => {
                     let (message, needs_config, retryable) = format_translation_error(&err, locale);
                     InlineTranslationState::Error {
@@ -1773,11 +1892,13 @@ impl CaptureCoordinator {
                     }
                 }
             };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             cx.update(|cx| on_async_done(final_state, cx));
-        })
-        .detach();
+        });
 
-        initial
+        (initial, Some(task))
     }
 
     pub fn accept_translation_consent(&self, cx: &mut Context<Self>) {
@@ -1802,6 +1923,17 @@ impl CaptureCoordinator {
 
     pub fn active_translation_target_language(&self) -> TranslationTargetLanguage {
         self.translator.settings().target_language
+    }
+
+    pub fn translation_settings(&self) -> snipark_domain::TranslationSettings {
+        self.translator.settings()
+    }
+
+    pub fn translation_preflight(
+        &self,
+        locale: ResolvedLocale,
+    ) -> crate::shared::translation::TranslationPreflight {
+        self.translator.preflight(locale)
     }
 
     pub fn open_settings_from_capture(&mut self, close_overlays: bool, cx: &mut Context<Self>) {

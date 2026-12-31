@@ -1,19 +1,17 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, ObjectFit, ScrollHandle, Subscription, Window, div, img, prelude::*, px, rgba,
-    sampled_easing,
+    Animation, AnimationExt, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ScrollHandle, Subscription,
+    Window, div, img, prelude::*, px, rgba, sampled_easing,
 };
 use snipark_application::TranslationViewState;
 use snipark_domain::{
-    CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, ParsedColor, PlacementSide,
-    ResolvedLocale, TextTransform, TranslationTargetLanguage, detect_code_language,
+    CodeLanguage, ContentKind, Entry, EntryId, GlassEngine, GlassSettings, ParsedColor,
+    PlacementSide, ResolvedLocale, TextTransform, TranslationTargetLanguage, detect_code_language,
     format_json_folded, parse_color, parse_structured_json, preview_unix_timestamp_hint,
     preview_url_decode_hint,
 };
@@ -26,7 +24,7 @@ use crate::clipboard::workspace::{
 };
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::{format_bytes, keystroke_to_chord};
-use crate::shared::glass_controls::SegmentRectsMap;
+use crate::shared::glass_controls::{SegmentedDragState, new_segmented_drag_state};
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
     GLASS_SHADOW_PAD, SPRING_BUBBLE_ENTER, SPRING_SOLID_SNAP, motion_duration_ms, spring_for_motion,
@@ -36,8 +34,8 @@ use crate::shared::theme::{
     RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_IMAGE_INNER, RADIUS_ROW, ThemeTokens,
 };
 use crate::shared::translation::{
-    SwitchProviderHandler, SwitchTargetLangHandler, localized_lang_name, localized_provider_name,
-    render_provider_switcher_bar, render_target_lang_switcher_bar,
+    SwitchProviderHandler, SwitchTargetLangHandler, SwitcherGlassContext, localized_lang_name,
+    localized_provider_name, render_provider_switcher_bar, render_target_lang_switcher_bar,
 };
 use crate::shared::ui_kit::{
     SolidButtonTone, format_keycap_label, render_glass_backdrop_outset, solid_button, subtle_button,
@@ -57,7 +55,7 @@ pub struct PreviewBubbleView {
     cached_entry_key: Option<(EntryId, u64)>,
     cached_file_exists: Vec<bool>,
     cached_image_exists: Option<bool>,
-    segment_rects: SegmentRectsMap,
+    seg_drag: SegmentedDragState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,6 +67,7 @@ impl PreviewBubbleView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let scroll_handle = ScrollHandle::new();
+        let seg_drag = new_segmented_drag_state();
 
         let ws_obs = cx.observe(&workspace, |this, _, cx| {
             this.sync_fs_caches(cx);
@@ -76,8 +75,12 @@ impl PreviewBubbleView {
         });
 
         let ws_act = workspace.clone();
+        let drag_act = seg_drag.clone();
         let act_obs = cx.observe_window_activation(window, move |_, window, cx| {
             let active = window.is_window_active();
+            if !active {
+                drag_act.borrow_mut().cancel_and_release(Some(window), cx);
+            }
             let ws_for_blur = ws_act.clone();
             ws_act.update(cx, |ws, _| {
                 ws.preview_active = active;
@@ -97,8 +100,10 @@ impl PreviewBubbleView {
         });
 
         let ws_close = workspace.clone();
+        let drag_close = seg_drag.clone();
         let bubble_handle = window.window_handle();
         window.on_window_should_close(cx, move |window, cx| {
+            drag_close.borrow_mut().cancel_and_release(Some(window), cx);
             let trim_gen = ws_close.update(cx, |ws, cx| {
                 if ws.preview_window == Some(bubble_handle) {
                     let _ = clear_bubble_state(ws, Some(window), cx);
@@ -122,7 +127,7 @@ impl PreviewBubbleView {
             cached_entry_key: None,
             cached_file_exists: Vec::new(),
             cached_image_exists: None,
-            segment_rects: Rc::new(RefCell::new(HashMap::new())),
+            seg_drag,
             _subscriptions: vec![ws_obs, act_obs, app_obs],
         };
         view.sync_fs_caches(cx);
@@ -249,6 +254,33 @@ impl PreviewBubbleView {
             }
         }
     }
+    fn handle_pointer_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.seg_drag.borrow().is_dragging() {
+            return;
+        }
+        if !event.dragging() {
+            self.finish_seg_drag(window, cx);
+            return;
+        }
+        if self
+            .seg_drag
+            .borrow_mut()
+            .update_pointer_x(event.position.x.as_f32())
+        {
+            window.refresh();
+        }
+    }
+
+    fn finish_seg_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seg_drag.borrow_mut().finish_drag(Some(window), cx) {
+            window.refresh();
+        }
+    }
 }
 
 impl Focusable for PreviewBubbleView {
@@ -273,6 +305,7 @@ impl Render for PreviewBubbleView {
             glass_image,
             resolved_dark,
             has_backdrop,
+            capture_excluded,
             anim_phase,
             sync_epoch,
             close_anim_epoch,
@@ -293,6 +326,7 @@ impl Render for PreviewBubbleView {
                 ws.bubble_glass_image.clone(),
                 ws.resolved_dark,
                 ws.has_panel_backdrop(),
+                ws.preview_capture_excluded,
                 ws.bubble_anim_phase,
                 ws.bubble_sync_epoch,
                 ws.bubble_close_anim_epoch,
@@ -322,6 +356,29 @@ impl Render for PreviewBubbleView {
             -1.0
         };
 
+        let body = render_preview_body(
+            PreviewBodyProps {
+                workspace: self.workspace.clone(),
+                theme,
+                glass: glass_settings,
+                capture_excluded,
+                shadow_pad_logical: GLASS_SHADOW_PAD,
+                locale,
+                hide_preview,
+                selected,
+                translation_state,
+                target_language,
+                seg_drag: Some(self.seg_drag.clone()),
+                force_load_id,
+                data_dir: &data_dir,
+                scroll_handle: Some(&self.scroll_handle),
+                cached_file_exists: Some(&self.cached_file_exists),
+                cached_image_exists: self.cached_image_exists,
+                json_preview_mode,
+            },
+            cx,
+        );
+
         let card = div()
             .id("preview-bubble-root")
             .track_focus(&self.focus_handle)
@@ -336,23 +393,7 @@ impl Render for PreviewBubbleView {
             .overflow_hidden()
             .bg(surface_bg)
             .when(is_solid, |el| el.border_1().border_color(theme.border))
-            .child(render_preview_body(PreviewBodyProps {
-                workspace: self.workspace.clone(),
-                theme,
-                is_glass: !is_solid,
-                locale,
-                hide_preview,
-                selected,
-                translation_state,
-                target_language,
-                segment_rects: Some(self.segment_rects.clone()),
-                force_load_id,
-                data_dir: &data_dir,
-                scroll_handle: Some(&self.scroll_handle),
-                cached_file_exists: Some(&self.cached_file_exists),
-                cached_image_exists: self.cached_image_exists,
-                json_preview_mode,
-            }));
+            .child(body);
 
         let glass_shell = div()
             .relative()
@@ -362,7 +403,23 @@ impl Render for PreviewBubbleView {
             .children(render_glass_backdrop_outset(glass_image, GLASS_SHADOW_PAD))
             .child(card);
 
-        let root = div().relative().size_full().child(glass_shell);
+        let root = div()
+            .relative()
+            .size_full()
+            .on_mouse_move(cx.listener(Self::handle_pointer_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_seg_drag(window, cx);
+                }),
+            )
+            .child(glass_shell);
 
         if anim_phase == BubbleAnimPhase::Closing {
             let close_ms = motion_duration_ms(55, reduce_motion);
@@ -445,13 +502,15 @@ pub fn content_kind_icon(kind: ContentKind) -> Icon {
 pub struct PreviewBodyProps<'a> {
     pub workspace: Entity<WorkspaceModel>,
     pub theme: ThemeTokens,
-    pub is_glass: bool,
+    pub glass: GlassSettings,
+    pub capture_excluded: bool,
+    pub shadow_pad_logical: f32,
     pub locale: ResolvedLocale,
     pub hide_preview: bool,
     pub selected: Option<Entry>,
     pub translation_state: TranslationViewState,
     pub target_language: TranslationTargetLanguage,
-    pub segment_rects: Option<SegmentRectsMap>,
+    pub seg_drag: Option<SegmentedDragState>,
     pub force_load_id: Option<EntryId>,
     pub data_dir: &'a Path,
     pub scroll_handle: Option<&'a ScrollHandle>,
@@ -462,17 +521,19 @@ pub struct PreviewBodyProps<'a> {
 
 /// Pure content-only preview body shared between the floating Liquid Glass bubble and the
 /// narrow-screen `Embedded` fallback inside `MainPanelView`.
-pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
+pub fn render_preview_body(props: PreviewBodyProps<'_>, cx: &mut App) -> AnyElement {
     let PreviewBodyProps {
         workspace,
         theme,
-        is_glass,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
         locale,
         hide_preview,
         selected,
         translation_state,
         target_language,
-        segment_rects,
+        seg_drag,
         force_load_id,
         data_dir,
         scroll_handle,
@@ -480,6 +541,7 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
         cached_image_exists,
         json_preview_mode,
     } = props;
+    let is_glass = glass.engine != GlassEngine::Solid;
 
     let Some(entry) = selected else {
         return div().flex_1().into_any_element();
@@ -525,6 +587,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             ws.switch_translation_target_lang(lang, cx);
         });
     });
+    let switcher_ctx = SwitcherGlassContext {
+        locale,
+        theme,
+        glass,
+        capture_excluded,
+        shadow_pad_logical,
+        id_prefix: "preview-trans",
+        drag_state: seg_drag,
+    };
 
     match translation_state {
         TranslationViewState::NeedsConsent { provider } => {
@@ -540,21 +611,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-consent",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-consent",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -698,21 +763,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-loading",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-loading",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -944,21 +1003,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                         .pb(px(6.0))
                         .child(render_provider_switcher_bar(
                             provider,
-                            locale,
-                            theme,
-                            is_glass,
-                            "preview-tr",
-                            segment_rects.clone(),
+                            &switcher_ctx,
                             on_switch_provider,
+                            cx,
                         ))
                         .child(render_target_lang_switcher_bar(
                             target_language,
-                            locale,
-                            theme,
-                            is_glass,
-                            "preview-tr",
-                            segment_rects,
+                            &switcher_ctx,
                             on_switch_target_lang,
+                            cx,
                         )),
                 )
                 .child(scroll_box)
@@ -982,21 +1035,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
                 .p(px(14.0))
                 .child(render_provider_switcher_bar(
                     provider,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-err",
-                    segment_rects.clone(),
+                    &switcher_ctx,
                     on_switch_provider,
+                    cx,
                 ))
                 .child(render_target_lang_switcher_bar(
                     target_language,
-                    locale,
-                    theme,
-                    is_glass,
-                    "preview-err",
-                    segment_rects,
+                    &switcher_ctx,
                     on_switch_target_lang,
+                    cx,
                 ))
                 .child(
                     div()
@@ -1079,13 +1126,15 @@ pub fn render_preview_body(props: PreviewBodyProps<'_>) -> AnyElement {
             &PreviewBodyProps {
                 workspace,
                 theme,
-                is_glass,
+                glass,
+                capture_excluded,
+                shadow_pad_logical,
                 locale,
                 hide_preview,
                 selected: None,
                 translation_state: TranslationViewState::Idle,
                 target_language,
-                segment_rects,
+                seg_drag: switcher_ctx.drag_state,
                 force_load_id,
                 data_dir,
                 scroll_handle,

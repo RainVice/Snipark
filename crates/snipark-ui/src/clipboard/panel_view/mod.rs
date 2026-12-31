@@ -31,8 +31,8 @@ use crate::clipboard::workspace::{
 use crate::shared::config_store::{DismissPanel, SettingsTab};
 use crate::shared::event_wake::keystroke_to_chord;
 use crate::shared::glass_controls::{
-    GlassControlPalette, RestingPillSpec, SegmentRectsMap, StripCaptureParams, StripLensSession,
-    glass_resting_pill,
+    GlassControlPalette, RestingPillSpec, SegmentedDragState, StripCaptureParams, StripLensSession,
+    glass_resting_pill, new_segmented_drag_state,
 };
 use crate::shared::icons::{Icon, icon};
 use crate::shared::liquid_glass::{
@@ -101,7 +101,7 @@ pub struct MainPanelView {
     cat_drag: Option<ActiveCategoryDrag>,
     next_cat_drag_id: u64,
     pressed_topbar_btn: Option<&'static str>,
-    segment_rects: SegmentRectsMap,
+    seg_drag: SegmentedDragState,
     _subscriptions: Vec<Subscription>,
     _live_glass_task: Task<()>,
 }
@@ -429,7 +429,7 @@ impl MainPanelView {
             cat_drag: None,
             next_cat_drag_id: 0,
             pressed_topbar_btn: None,
-            segment_rects: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            seg_drag: new_segmented_drag_state(),
             _subscriptions: vec![ws_obs, act_obs, bounds_obs],
             _live_glass_task: live_glass_task,
         }
@@ -458,6 +458,9 @@ impl MainPanelView {
         if let Some(mut prev) = self.cat_drag.take() {
             prev.lens.release(Some(window), cx);
         }
+        self.seg_drag
+            .borrow_mut()
+            .cancel_and_release(Some(window), cx);
     }
 
     fn clear_overlay_glass(&mut self, cx: &mut Context<Self>) {
@@ -627,6 +630,20 @@ impl MainPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.seg_drag.borrow().is_dragging() {
+            if !event.dragging() {
+                if self.seg_drag.borrow_mut().finish_drag(Some(window), cx) {
+                    window.refresh();
+                }
+            } else if self
+                .seg_drag
+                .borrow_mut()
+                .update_pointer_x(event.position.x.as_f32())
+            {
+                window.refresh();
+            }
+            return;
+        }
         if self.cat_drag.is_none() {
             return;
         }
@@ -687,6 +704,9 @@ impl MainPanelView {
     }
 
     fn handle_pointer_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.seg_drag.borrow_mut().finish_drag(Some(window), cx) {
+            window.refresh();
+        }
         self.finish_category_drag(window, cx);
     }
 
@@ -2603,6 +2623,29 @@ impl Render for MainPanelView {
         }
 
         let main_body = if show_embedded_preview {
+            let panel_capture_excluded = self.workspace.read(cx).panel_capture_excluded;
+            let embedded_body = render_preview_body(
+                PreviewBodyProps {
+                    workspace: self.workspace.clone(),
+                    theme,
+                    glass: glass_settings,
+                    capture_excluded: panel_capture_excluded,
+                    shadow_pad_logical: GLASS_SHADOW_PAD,
+                    locale,
+                    hide_preview,
+                    selected,
+                    translation_state,
+                    target_language: translation_target_language,
+                    seg_drag: Some(self.seg_drag.clone()),
+                    force_load_id,
+                    data_dir: &data_dir,
+                    scroll_handle: None,
+                    cached_file_exists: None,
+                    cached_image_exists: None,
+                    json_preview_mode,
+                },
+                cx,
+            );
             div()
                 .flex_1()
                 .min_h_0()
@@ -2619,23 +2662,7 @@ impl Render for MainPanelView {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .child(render_preview_body(PreviewBodyProps {
-                            workspace: self.workspace.clone(),
-                            theme,
-                            is_glass: glass_settings.engine != GlassEngine::Solid,
-                            locale,
-                            hide_preview,
-                            selected,
-                            translation_state,
-                            target_language: translation_target_language,
-                            segment_rects: Some(self.segment_rects.clone()),
-                            force_load_id,
-                            data_dir: &data_dir,
-                            scroll_handle: None,
-                            cached_file_exists: None,
-                            cached_image_exists: None,
-                            json_preview_mode,
-                        })),
+                        .child(embedded_body),
                 )
                 .into_any_element()
         } else {

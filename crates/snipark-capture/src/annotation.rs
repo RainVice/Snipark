@@ -771,6 +771,15 @@ impl AnnotationDocument {
         kind: AnnotationKind,
     ) -> AnnotationId {
         self.checkpoint();
+        self.add_item_without_checkpoint(color, stroke_width, kind)
+    }
+
+    pub fn add_item_without_checkpoint(
+        &mut self,
+        color: RgbaColor,
+        stroke_width: f32,
+        kind: AnnotationKind,
+    ) -> AnnotationId {
         let id = self.allocate_id();
         if let AnnotationKind::Counter { number, .. } = &kind {
             self.next_counter = self.next_counter.max(number.saturating_add(1));
@@ -783,6 +792,19 @@ impl AnnotationDocument {
         });
         self.selected_id = Some(id);
         id
+    }
+
+    pub fn remove_by_id(&mut self, id: AnnotationId) -> bool {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        self.checkpoint();
+        self.items.remove(pos);
+        if self.selected_id == Some(id) {
+            self.selected_id = None;
+        }
+        self.recompute_next_counter();
+        true
     }
 
     pub fn undo(&mut self) -> bool {
